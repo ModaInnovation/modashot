@@ -89,9 +89,30 @@ struct RecordingOptions {
     }
 }
 
+struct FrozenFrame {
+    let image: CGImage
+    let size: CGSize
+
+    func cropped(to region: CGRect?) throws -> CGImage {
+        guard let region else { return image }
+        let scale = CGAffineTransform(scaleX: CGFloat(image.width) / size.width, y: CGFloat(image.height) / size.height)
+        let pixels = region.applying(scale).integral
+        // 独立拷贝选区，避免小截图在历史记录中一直持有整屏像素。
+        guard let part = image.cropping(to: pixels), let context = Artwork.bitmap(part.width, part.height) else {
+            throw ShotError("无法裁切冻结画面。")
+        }
+        context.draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
+        guard let result = context.makeImage() else { throw ShotError("无法生成截图。") }
+        return result
+    }
+}
+
 struct CaptureSource {
     let filter: SCContentFilter
     let region: CGRect?
+    var frozen: FrozenFrame?
+    var windowFrame: Task<CGImage?, Never>?
+    var windowBounds: CGRect?
     var points: CGSize { region?.size ?? filter.contentRect.size }
 
     static func pixels(_ size: CGSize, scale: CGFloat, limit: Int?) -> (Int, Int) {
@@ -124,6 +145,8 @@ struct CaptureSource {
     func screenshot(includeCursor: Bool = false, shadow: Bool = false, transparent: Bool = true) async throws
         -> CGImage
     {
+        if let image = await windowFrame?.value { return image }
+        if let frozen { return try frozen.cropped(to: windowBounds ?? region) }
         let config = configuration()
         config.showsCursor = includeCursor
         if filter.style == .window {

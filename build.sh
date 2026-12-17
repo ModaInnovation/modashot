@@ -38,6 +38,7 @@ done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/modaShot.icns"
 cp -X Resources/Info.plist "$app/Contents/Info.plist"
 cp -X Resources/Lago.jpg "$app/Contents/Resources/"
+ditto --noextattr --norsrc Resources/Sounds "$app/Contents/Resources/Sounds"
 # 在输出目录暂存签名，避免云盘的 Finder 元数据进入应用包。
 assembled=$(mktemp -d "$output_dir/.package.XXXXXX")
 trap 'rm -rf "$work" "$assembled" "$sparkle"' EXIT

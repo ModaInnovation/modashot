@@ -25,12 +25,26 @@ final class SelectionPanel: NSPanel {
 
 @MainActor
 final class SelectionSession: ObservableObject {
-    @Published var mode: Mode
+    @Published var mode: Mode { didSet { refreshFrames() } }
     @Published var scope: Scope
-    @Published var delay = 0
-    @Published var shot: ShotOptions
+    @Published var delay = 0 { didSet { refreshFrames() } }
+    @Published var shot: ShotOptions {
+        didSet {
+            if oldValue.includeCursor != shot.includeCursor || oldValue.hideDesktopIcons != shot.hideDesktopIcons
+                || oldValue.scroll != shot.scroll {
+                refreshFrames()
+            } else if oldValue.windowClear != shot.windowClear || oldValue.windowShadow != shot.windowShadow {
+                prepareWindows()
+            }
+        }
+    }
     let choices: [ScreenshotAction]
     let instantShot: Bool
+    private let freezeScreen: Bool
+    private var frames: [CGDirectDisplayID: FrozenFrame] = [:]
+    private var windowFrames: [CGWindowID: Task<CGImage?, Never>] = [:]
+    private var refresh: Task<Void, Never>?
+    var freezes: Bool { freezeScreen && mode == .shot && delay == 0 && shot.scroll == nil }
     private var panels: [NSPanel] = []
     private let content: SCShareableContent
     private let windows: [SCWindow]
@@ -44,6 +58,7 @@ final class SelectionSession: ObservableObject {
     ) {
         self.mode = mode
         instantShot = settings.instantShot
+        freezeScreen = settings.freezeScreen
         choices = settings.choices
         shot = ShotOptions(
             action: settings.action, includeCursor: settings.includeCursor,
@@ -52,17 +67,96 @@ final class SelectionSession: ObservableObject {
         self.scope = scope
         self.content = content
         self.completion = completion
-        let own = ProcessInfo.processInfo.processIdentifier
+        windows = Self.orderedWindows(content, excluding: ProcessInfo.processInfo.processIdentifier)
+    }
+    static func orderedWindows(_ content: SCShareableContent, excluding own: pid_t) -> [SCWindow] {
         let available = content.windows.filter {
-            $0.owningApplication?.processID != own && $0.windowLayer == 0 && $0.isOnScreen && $0.frame.width > 12
-                && $0.frame.height > 12
+            $0.owningApplication?.processID != own && $0.windowLayer >= 0 && $0.isOnScreen && $0.frame.width > 12
+                && $0.frame.height > 12 && $0.windowLayer < CGWindowLevelForKey(.screenSaverWindow)
         }
+        let byID = Dictionary(uniqueKeysWithValues: available.map { ($0.windowID, $0) })
+        return visibleWindowIDs().compactMap { byID[$0] }
+    }
+    private static func visibleWindowIDs() -> [CGWindowID] {
         let ordered =
             CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
-        let ids = ordered.compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
-        let order = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
-        windows = available.sorted { (order[$0.windowID] ?? .max) < (order[$1.windowID] ?? .max) }
+        return ordered.compactMap { info -> CGWindowID? in
+            guard (info[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { return nil }
+            return info[kCGWindowNumber as String] as? CGWindowID
+        }
+    }
+    func prepareFrames() async throws {
+        guard freezes else { return }
+        prepareWindows()
+        let cursor = shot.includeCursor
+        try await withThrowingTaskGroup(of: (CGDirectDisplayID, FrozenFrame).self) { group in
+            for display in content.displays {
+                guard let screen = NSScreen.screens.first(where: { $0.displayID == display.displayID }) else { continue }
+                let source = CaptureSource(filter: displayFilter(display), region: nil)
+                let id = display.displayID
+                let size = screen.frame.size
+                group.addTask {
+                    let image = try await source.screenshot(includeCursor: cursor)
+                    return (id, FrozenFrame(image: image, size: size))
+                }
+            }
+            var captured: [CGDirectDisplayID: FrozenFrame] = [:]
+            for try await (id, frame) in group { captured[id] = frame }
+            try Task.checkCancellation()
+            frames = captured
+        }
+    }
+    private func clearWindows() {
+        for task in windowFrames.values { task.cancel() }
+        windowFrames.removeAll()
+    }
+    private func prepareWindows() {
+        clearWindows()
+        guard freezes, scope == .window, !closed else { return }
+        // 从前到后跳过完全被遮挡的窗口，浮层消失后仍能取到它自己的透明图像。
+        let visible = panels.isEmpty ? nil : Set(Self.visibleWindowIDs())
+        var covered: [CGRect] = []
+        for window in windows {
+            guard visible?.contains(window.windowID) != false else { continue }
+            guard !covered.contains(where: { $0.contains(window.frame) }) else { continue }
+            covered.append(window.frame)
+            windowFrames[window.windowID] = Self.freezeWindow(window, shot: shot)
+        }
+    }
+    static func freezeWindow(_ window: SCWindow, shot: ShotOptions) -> Task<CGImage?, Never> {
+        let source = CaptureSource(filter: SCContentFilter(desktopIndependentWindow: window), region: nil)
+        return Task {
+            guard !Task.isCancelled else { return nil }
+            return try? await source.screenshot(
+                includeCursor: shot.includeCursor, shadow: shot.windowShadow, transparent: shot.windowClear)
+        }
+    }
+    private func refreshFrames() {
+        guard !panels.isEmpty, !closed else { return }
+        refresh?.cancel()
+        refresh = nil
+        frames.removeAll()
+        redraw()
+        clearWindows()
+        guard freezes else { return }
+        refresh = Task {
+            do {
+                try await prepareFrames()
+                refresh = nil
+                redraw()
+            } catch {
+                guard !Task.isCancelled else { return }
+                cancel()
+                Studio.shared.error(error)
+            }
+        }
+    }
+    private func redraw() {
+        for panel in panels { panel.contentView?.needsDisplay = true }
+    }
+    func frame(for display: SCDisplay) -> FrozenFrame? {
+        frames[display.displayID]
     }
     func show() {
         for screen in NSScreen.screens {
@@ -70,12 +164,12 @@ final class SelectionSession: ObservableObject {
                 continue
             }
             let panel = SelectionPanel(
-                contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             panel.isFloatingPanel = true
             panel.hidesOnDeactivate = false
             panel.isOpaque = false
             panel.backgroundColor = .clear
-            panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 2)
+            panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
             panel.isReleasedWhenClosed = false
             panel.hasShadow = false
             panel.acceptsMouseMovedEvents = true
@@ -104,11 +198,19 @@ final class SelectionSession: ObservableObject {
         view.reset()
     }
     func select(_ newScope: Scope) {
+        let enteringWindow = scope != .window && newScope == .window
         scope = newScope
         if scope != .area { shot.scroll = nil }
+        if newScope != .window {
+            clearWindows()
+        } else if enteringWindow && refresh == nil && !frames.isEmpty {
+            prepareWindows()
+        }
         active?.reset()
     }
-    func window(at point: CGPoint) -> SCWindow? { windows.first { $0.frame.contains(point) } }
+    func window(at point: CGPoint) -> SCWindow? {
+        windows.first { (mode == .shot || $0.windowLayer == 0) && $0.frame.contains(point) }
+    }
     func cancel() { close(source: nil) }
     func displayFilter(_ display: SCDisplay) -> SCContentFilter {
         let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
@@ -125,12 +227,25 @@ final class SelectionSession: ObservableObject {
     }
     func confirm() {
         guard let view = active else { return }
+        if let refresh {
+            Task { [weak self] in
+                await refresh.value
+                if !refresh.isCancelled { self?.confirm() }
+            }
+            return
+        }
         if scope == .window {
             guard let window = view.hovered else {
                 NSSound.beep()
                 return
             }
-            close(source: CaptureSource(filter: SCContentFilter(desktopIndependentWindow: window), region: nil))
+            let frozen = frame(for: view.display)
+            let filter = frozen == nil ? SCContentFilter(desktopIndependentWindow: window) : displayFilter(view.display)
+            let source = CaptureSource(
+                filter: filter, region: nil,
+                frozen: frozen, windowFrame: windowFrames.removeValue(forKey: window.windowID),
+                windowBounds: view.selection)
+            close(source: source)
         } else {
             if scope == .area && (view.selection.width < 4 || view.selection.height < 4) {
                 NSSound.beep()
@@ -138,12 +253,16 @@ final class SelectionSession: ObservableObject {
             }
             let filter = displayFilter(view.display)
             let box = scope == .area ? view.selection.integral.intersection(view.bounds) : nil
-            close(source: CaptureSource(filter: filter, region: box))
+            close(source: CaptureSource(filter: filter, region: box, frozen: frame(for: view.display)))
         }
     }
     private func close(source: CaptureSource?) {
         guard !closed else { return }
         closed = true
+        clearWindows()
+        refresh?.cancel()
+        refresh = nil
+        frames.removeAll()
         let screen = active?.screen
         for panel in panels {
             panel.orderOut(nil)
@@ -313,8 +432,16 @@ final class SelectionView: NSView {
     }
     override func draw(_ dirtyRect: NSRect) {
         guard let session else { return }
-        NSColor.white.withAlphaComponent(0.008).setFill()
-        bounds.fill(using: .copy)
+        if let frame = session.frame(for: display), let context = NSGraphicsContext.current?.cgContext {
+            context.saveGState()
+            context.translateBy(x: 0, y: bounds.height)
+            context.scaleBy(x: 1, y: -1)
+            context.draw(frame.image, in: bounds)
+            context.restoreGState()
+        } else {
+            NSColor.white.withAlphaComponent(0.008).setFill()
+            bounds.fill(using: .copy)
+        }
         drawSelection(selection, within: bounds, knob: session.scope == .area ? 9 : 0)
         let label: String
         if session.scope == .area && selection.isEmpty {

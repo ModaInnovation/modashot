@@ -640,7 +640,6 @@ extension Studio {
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                 try Task.checkCancellation()
-                loading = nil
                 let picker = SelectionSession(
                     mode: mode, scope: scope, content: content, settings: settings
                 ) {
@@ -669,8 +668,11 @@ extension Studio {
                     picker.shot.action = settings.workflow(shortcut)
                     picker.shot.folder = settings.saveFolder(shortcut)
                 }
+                try await picker.prepareFrames()
+                try Task.checkCancellation()
+                loading = nil
                 selection = picker
-                NSApp.activate(ignoringOtherApps: true)
+                if mode.isMovie { NSApp.activate(ignoringOtherApps: true) }
                 picker.show()
             } catch {
                 if !Task.isCancelled {
@@ -742,7 +744,8 @@ extension Studio {
                 }
                 try await wait(delay, screen: screen)
                 try Task.checkCancellation()
-                if let previousApp, previousApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                if let previousApp, !previousApp.isActive,
+                    previousApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
                     previousApp.activate()
                 }
                 if mode == .shot {
@@ -756,6 +759,7 @@ extension Studio {
                             transparent: shot.windowClear)
                     }
                     try Task.checkCancellation()
+                    settings.playCaptureSound()
                     loading = nil
                     restoreWindows()
                     if let region = source.region, let id = screen.displayID { lastRegion = (id, region) }

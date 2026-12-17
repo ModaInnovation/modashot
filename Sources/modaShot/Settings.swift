@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
@@ -105,6 +106,63 @@ final class ScreenshotSettings: ObservableObject {
         didSet { defaults.set(dismissAfterAction, forKey: "previewDismiss") }
     }
     @Published var instantShot: Bool { didSet { defaults.set(instantShot, forKey: "instantShot") } }
+    @Published var freezeScreen: Bool { didSet { defaults.set(freezeScreen, forKey: "freezeScreen") } }
+    @Published var captureSound: Bool {
+        didSet {
+            defaults.set(captureSound, forKey: "captureSound")
+            if !captureSound { playingSound?.stop() }
+        }
+    }
+    private let soundDirectory: URL
+    @Published private(set) var customSounds: [CaptureTone]
+    var selectedSound: CaptureTone? {
+        (CaptureTone.builtIn + CaptureTone.system + customSounds).first { $0.id == soundName }
+    }
+
+    func importSound(_ source: URL) async throws {
+        let directory = soundDirectory
+        let id = try await Task.detached(priority: .userInitiated) {
+            try CaptureTone.importFile(source, into: directory)
+        }.value
+        customSounds = CaptureTone.custom(in: directory)
+        soundName = id
+    }
+
+    func removeSound() throws {
+        guard let sound = customSounds.first(where: { $0.id == soundName }) else { return }
+        try FileManager.default.removeItem(at: sound.url)
+        soundName = "Pop"
+        customSounds.removeAll { $0.id == sound.id }
+    }
+    @Published var soundName: String {
+        didSet {
+            defaults.set(soundName, forKey: "captureSoundName")
+            playingSound?.stop()
+            playingSound = nil
+        }
+    }
+    @Published var soundVolume: Double {
+        didSet {
+            defaults.set(soundVolume, forKey: "captureSoundVolume")
+            playingSound?.volume = Float(soundVolume)
+        }
+    }
+    private var playingSound: AVAudioPlayer?
+
+    func playCaptureSound() {
+        guard captureSound, soundVolume > 0 else { return }
+        if playingSound == nil, let tone = selectedSound {
+            playingSound = try? AVAudioPlayer(contentsOf: tone.url)
+            if playingSound == nil, soundName != "Pop" {
+                soundName = "Pop"
+                if let fallback = selectedSound { playingSound = try? AVAudioPlayer(contentsOf: fallback.url) }
+            }
+        }
+        guard let sound = playingSound else { return }
+        sound.currentTime = 0
+        sound.volume = Float(soundVolume)
+        sound.play()
+    }
     @Published var includeCursor: Bool { didSet { defaults.set(includeCursor, forKey: "shotCursor") } }
     @Published var windowShadow: Bool { didSet { defaults.set(windowShadow, forKey: "windowShadow") } }
     @Published var windowClear: Bool { didSet { defaults.set(windowClear, forKey: "windowClear") } }
@@ -139,8 +197,11 @@ final class ScreenshotSettings: ObservableObject {
         inks = [:]
     }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, soundDirectory: URL = CaptureTone.directory) {
         self.defaults = defaults
+        self.soundDirectory = soundDirectory
+        let imported = CaptureTone.custom(in: soundDirectory)
+        customSounds = imported
         windowShadow = defaults.bool(forKey: "windowShadow")
         windowClear = defaults.object(forKey: "windowClear") as? Bool ?? true
         folders = defaults.dictionary(forKey: "workflowFolders") as? [String: String] ?? [:]
@@ -181,6 +242,13 @@ final class ScreenshotSettings: ObservableObject {
         alwaysShowTools = defaults.bool(forKey: "previewTools")
         dismissAfterAction = defaults.bool(forKey: "previewDismiss")
         instantShot = defaults.object(forKey: "instantShot") as? Bool ?? true
+        freezeScreen = defaults.object(forKey: "freezeScreen") as? Bool ?? true
+        captureSound = defaults.object(forKey: "captureSound") as? Bool ?? true
+        let name = defaults.string(forKey: "captureSoundName") ?? "Pop"
+        let sounds = CaptureTone.builtIn + CaptureTone.system + imported
+        soundName = sounds.contains { $0.id == name } ? name : "Pop"
+        let volume = defaults.object(forKey: "captureSoundVolume") as? Double ?? 1
+        soundVolume = min(1, max(0, volume))
         includeCursor = defaults.bool(forKey: "shotCursor")
         let toolKey = defaults.string(forKey: "firstTool")
         firstTool = DrawingTool.allCases.first { $0.key == toolKey } ?? .arrow
@@ -406,6 +474,11 @@ struct ScreenshotSettingsView: View {
                                 .truncationMode(.middle)
                         }.help(settings.folder.path)
                     }
+                }
+                Toggle("截图时冻结画面", isOn: $settings.freezeScreen)
+                Toggle("截图后播放提示音", isOn: $settings.captureSound)
+                if settings.captureSound {
+                    CaptureToneControls(settings: settings)
                 }
                 Toggle("松开鼠标立即截取选区", isOn: $settings.instantShot)
                 Toggle("截图中包含鼠标指针", isOn: $settings.includeCursor)

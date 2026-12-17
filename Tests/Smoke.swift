@@ -120,6 +120,27 @@ struct Smoke {
         let prefs = ScreenshotSettings(defaults: defaults)
         let date = Date(timeIntervalSince1970: 1700000000.125)
         try check(prefs.rememberStyles && !prefs.hideDesktopIcons, "新偏好初始值错误。")
+        try check(prefs.freezeScreen && prefs.captureSound, "截图冻结和提示音应默认开启。")
+        try check(prefs.soundName == "Pop" && prefs.soundVolume == 1, "默认提示音或音量错误。")
+        prefs.soundName = "Glass"
+        prefs.soundVolume = 0.35
+        prefs.freezeScreen = false
+        prefs.captureSound = false
+        let silent = ScreenshotSettings(defaults: defaults)
+        try check(!silent.freezeScreen && !silent.captureSound, "截图冻结或提示音偏好丢失。")
+        try check(silent.soundName == "Glass" && silent.soundVolume == 0.35, "关闭提示音后音效或音量丢失。")
+        defaults.set("missing-sound", forKey: "captureSoundName")
+        defaults.set(2.0, forKey: "captureSoundVolume")
+        let fallback = ScreenshotSettings(defaults: defaults)
+        try check(fallback.soundName == "Pop" && fallback.soundVolume == 1, "无效提示音设置未恢复。")
+        guard let bitmap = Artwork.bitmap(80, 60) else { throw ShotError("测试画布创建失败。") }
+        bitmap.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        bitmap.fill(CGRect(x: 8, y: 40, width: 20, height: 16))
+        let frame = FrozenFrame(image: bitmap.makeImage()!, size: CGSize(width: 40, height: 30))
+        let crop = try frame.cropped(to: CGRect(x: 4, y: 2, width: 10, height: 8))
+        let color = NSBitmapImageRep(cgImage: crop).colorAt(x: 0, y: 0)?.usingColorSpace(.sRGB)
+        try check(crop.width == 20 && crop.height == 16 && color?.redComponent == 1 && color?.alphaComponent == 1,
+                  "冻结画面的裁切方向或倍率错误。")
         prefs.hideDesktopIcons = true
         prefs.nameTemplate = "../测试:{类型}_{日期}_{时间}_{毫秒}"
         let name = prefs.fileName("动图", date: date)
@@ -470,8 +491,83 @@ struct Smoke {
             print("浮窗", name, card.size)
         }
     }
+    @MainActor static func checkPopup(over window: NSWindow) async throws {
+        let popup = NSPanel(contentRect: CGRect(x: window.frame.midX, y: window.frame.midY, width: 125, height: 80),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        popup.level = .popUpMenu
+        popup.isReleasedWhenClosed = false
+        popup.backgroundColor = .systemBlue
+        popup.orderFrontRegardless()
+        defer { popup.close() }
+        try await Task.sleep(for: .milliseconds(180))
+        let content = try await SCShareableContent.currentProcess
+        let candidates = SelectionSession.orderedWindows(content, excluding: -1)
+        guard let top = candidates.first(where: { $0.windowID == popup.windowNumber }),
+            let base = candidates.first(where: { $0.windowID == window.windowNumber }) else {
+            throw ShotError("缺少测试弹窗或底层窗口。")
+        }
+        let point = CGPoint(x: top.frame.midX, y: top.frame.midY)
+        try check(base.frame.contains(point) && candidates.first(where: { $0.frame.contains(point) }) === top,
+                  "窗口选择未命中顶层弹窗。")
+        var source = try await ownSource(popup)
+        let shot = ShotOptions(action: .preview, includeCursor: false, hideDesktopIcons: false)
+        let frame = SelectionSession.freezeWindow(top, shot: shot)
+        guard let frozen = await frame.value else { throw ShotError("冻结弹窗失败。") }
+        source.windowFrame = frame
+        popup.orderOut(nil)
+        let result = try await source.screenshot()
+        try check(result === frozen, "弹窗消失后未使用冻结画面。")
+        source.windowFrame = nil
+        source.frozen = FrozenFrame(image: frozen, size: popup.frame.size)
+        source.windowBounds = CGRect(x: 10, y: 10, width: 25, height: 20)
+        let fallback = try await source.screenshot()
+        try check(fallback.width == frozen.width / 5 && fallback.height == frozen.height / 4,
+                  "切换到窗口截图后，弹窗区域裁切错误。")
+        print("弹窗层级和冻结取图通过")
+    }
+
+    @MainActor static func checkCaptureSounds() async throws {
+        let suite = "modaShot.sounds." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        let root = url(suite)
+        let folder = root.appendingPathComponent("Sounds")
+        let manager = FileManager.default
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? manager.removeItem(at: root)
+        }
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        let prefs = ScreenshotSettings(defaults: defaults, soundDirectory: folder)
+        for preset in CaptureTone.builtIn {
+            let path = URL(fileURLWithPath: "Resources/Sounds").appendingPathComponent(preset.url.lastPathComponent)
+            let player = try AVAudioPlayer(contentsOf: path)
+            try check(player.duration > 0 && player.duration < 1, "预置音效无法解码或过长。")
+        }
+        let source = root.appendingPathComponent("自定义.wav")
+        try manager.copyItem(at: URL(fileURLWithPath: "Resources/Sounds/Tap.wav"), to: source)
+        try await prefs.importSound(source)
+        let first = prefs.soundName
+        try await prefs.importSound(source)
+        try check(prefs.customSounds.count == 2 && prefs.soundName != first, "同名音效被覆盖。")
+        try prefs.removeSound()
+        try check(manager.fileExists(atPath: source.path) && prefs.soundName == "Pop", "移除音效影响了原文件。")
+        prefs.soundName = first
+        try Data("损坏的音频".utf8).write(to: source)
+        let accepted: Void? = try? await prefs.importSound(source)
+        try check(accepted == nil && prefs.soundName == first, "损坏的提示音改变了当前选择。")
+        try manager.removeItem(at: source)
+        let restored = ScreenshotSettings(defaults: defaults, soundDirectory: folder)
+        guard let sound = restored.selectedSound, sound.id == first, restored.customSounds.count == 1 else {
+            throw ShotError("重启后自定义提示音未恢复。")
+        }
+        let player = try AVAudioPlayer(contentsOf: sound.url)
+        try check(player.duration > 0, "移动原文件后音效不可用。")
+        print("音效预设、导入、重名、移除、损坏文件和重启恢复通过")
+    }
+
     @MainActor static func run() async throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try await checkCaptureSounds()
         NSApp.applicationIconImage = NSImage(contentsOfFile: "Resources/modaShot.png")
         let icon = Studio.shared.statusIcon()
         guard let iconData = icon.tiffRepresentation, let bitmap = NSBitmapImageRep(data: iconData),
@@ -562,6 +658,7 @@ struct Smoke {
         model.selection = 2
         try await Task.sleep(for: .milliseconds(200))
         let source = try await ownSource(win)
+        try await checkPopup(over: win)
         let opaque = try await source.screenshot(shadow: true, transparent: false)
         try check(opaque.width > 0 && opaque.height > 0, "带阴影的窗口截图失败。")
         let screenshot = try await source.screenshot()
@@ -681,6 +778,16 @@ struct Smoke {
             let picker = SelectionSession(mode: .video, scope: .area, content: shared, settings: prefs) {
                 _, _, _, _, _ in
             }
+            try check(!picker.freezes, "录制应使用实时画面。")
+            picker.mode = .shot
+            try check(picker.freezes, "普通截图应冻结。")
+            picker.delay = 3
+            try check(!picker.freezes, "倒计时应在结束时取帧。")
+            picker.delay = 0
+            picker.shot.scroll = .right
+            try check(!picker.freezes, "滚动截图应使用实时画面。")
+            picker.shot.scroll = nil
+            picker.mode = .video
             let overlay = SelectionView(session: picker, display: display, screen: screen)
             let demo = NSImageView(frame: win.contentView!.bounds)
             demo.image = NSImage(cgImage: input, size: demo.frame.size)
