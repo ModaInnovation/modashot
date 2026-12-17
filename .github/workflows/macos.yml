@@ -1,0 +1,84 @@
+name: macOS
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*.*.*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: 运行无需屏幕录制权限的测试
+        run: Tests/run.sh --ci
+      - name: 使用临时签名验证打包
+        env:
+          MODASHOT_SIGNING_DIR: ${{ runner.temp }}/ci-signing
+        run: |
+          ./setup-signing.sh
+          ./build.sh
+
+  release:
+    needs: ci
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'ModaInnovation/modashot'
+    runs-on: macos-26
+    timeout-minutes: 20
+    environment: macos-release
+    concurrency:
+      group: macos-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      MODASHOT_SIGNING_DIR: ${{ github.workspace }}/.build/signing
+      MODASHOT_OUTPUT_DIR: ${{ github.workspace }}/.build/release
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: 校验标签并递增构建号
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_REF}^{commit}")"
+          gh release download --pattern appcast.xml --dir "$RUNNER_TEMP"
+          bash Scripts/release-version.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/appcast.xml"
+      - name: 准备签名身份
+        env:
+          KEYCHAIN_BASE64: ${{ secrets.MODASHOT_KEYCHAIN_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.MODASHOT_KEYCHAIN_PASSWORD }}
+          SPARKLE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          umask 077
+          : "${KEYCHAIN_BASE64:?缺少签名钥匙串}"
+          : "${KEYCHAIN_PASSWORD:?缺少钥匙串密码}"
+          : "${SPARKLE_KEY:?缺少更新签名密钥}"
+          mkdir -p "$MODASHOT_SIGNING_DIR"
+          cd "$MODASHOT_SIGNING_DIR"
+          printf '%s' "$KEYCHAIN_BASE64" | /usr/bin/base64 -D > modaShot.keychain-db
+          printf '%s' "$KEYCHAIN_PASSWORD" > unlock
+          printf '%s' "$SPARKLE_KEY" > sparkle.ed25519
+          security find-certificate -c 'modaShot Build Signing' -p "$PWD/modaShot.keychain-db" |
+            /usr/bin/openssl x509 -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':' > identity.sha1
+      - name: 构建并校验应用、安装包和更新清单
+        run: |
+          ./build.sh
+          bash Scripts/appcast.sh
+      - name: 清理签名文件
+        if: always()
+        run: rm -rf -- "$MODASHOT_SIGNING_DIR"
+      - name: 发布已校验的 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash Scripts/publish.sh

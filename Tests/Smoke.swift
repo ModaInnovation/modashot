@@ -479,6 +479,14 @@ struct Smoke {
         else { throw ShotError("菜单栏图标无法渲染。") }
         try Artwork.write(template, to: url("template.png"))
         let input = try Artwork.load(URL(fileURLWithPath: "Resources/Lago.jpg"))
+        if CommandLine.arguments.contains("--ci") {
+            let suite = "modaShot.ci." + UUID().uuidString
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            try checkGeneral(input, defaults: defaults)
+            try await professionalChecks(live: false)
+            return
+        }
         guard let display = NSScreen.main else { throw ShotError("没有测试显示器。") }
         try await professionalChecks()
         try await checkSettings(input, on: display)

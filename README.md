@@ -36,7 +36,22 @@ cd modashot
 
 ## 发布更新
 
-发布时递增 `CFBundleVersion` 和 `CFBundleShortVersionString`，构建后运行 `bash Scripts/appcast.sh`。脚本使用签名目录中的 `sparkle.ed25519`（Base64 编码的 32 字节 Ed25519 种子）对安装包和更新清单签名。将 DMG 和 `appcast.xml` 一同上传到对应的 `v版本号` GitHub 正式发布中。独立发行的分支需在首次构建前配置自己的 `SUFeedURL` 与 `SUPublicEDKey`。
+每次推送分支或提交 PR 时，GitHub Actions 在 Apple 芯片 macOS 上运行 `Tests/run.sh --ci`，并用临时证书验证打包。从已推送到 `main` 的提交创建正式版本标签，例如：
+
+```bash
+git tag v0.8.2
+git push origin v0.8.2
+```
+
+标签使用递增的 `v主版本.次版本.修订号`。工作流在构建目录写入标签版本号，读取最新 Release 的 `appcast.xml` 并递增构建号。签名和校验通过后，工作流将 DMG 与更新清单上传到草稿，核对两个文件的 SHA-256 后发布为最新版。上传中断时可重新运行失败任务。
+
+仓库的 `macos-release` 环境仅允许版本标签部署。需要配置三个环境密钥：
+
+- `MODASHOT_KEYCHAIN_BASE64` 为专用签名钥匙串的 Base64 编码。
+- `MODASHOT_KEYCHAIN_PASSWORD` 为该钥匙串的解锁密码。
+- `SPARKLE_PRIVATE_KEY` 为与应用内置公钥配对的 Base64 编码 Ed25519 种子。
+
+本地手动发版时递增两个版本字段，构建后运行 `bash Scripts/appcast.sh`。独立发行的分支需在首次构建前配置自己的 `SUFeedURL` 与 `SUPublicEDKey`。
 
 ## 权限与数据
 

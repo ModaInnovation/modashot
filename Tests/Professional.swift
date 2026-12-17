@@ -80,7 +80,7 @@ extension Smoke {
         try Artwork.write(image, to: url(axis == .right ? "live-wide.png" : "live-long.png"))
         print("ScreenCaptureKit 连续采样通过", axis.rawValue, image.width, image.height)
     }
-    @MainActor static func professionalChecks() async throws {
+    @MainActor static func professionalChecks(live: Bool = true) async throws {
         for axis in ScrollAxis.allCases {
             let full = try page(axis)
             let mosaic = ScrollMosaic(axis)
@@ -99,7 +99,7 @@ extension Smoke {
                 "\(axis.rawValue)像素不一致。")
             try Artwork.write(result, to: url(axis == .right ? "wide.png" : "long.png"))
             print(axis.rawValue, result.width, result.height, "逐像素一致")
-            try await liveScroll(axis, page: full)
+            if live { try await liveScroll(axis, page: full) }
         }
         let page = try page(.down)
         let lines = try await Task.detached { try TextScan.read(page) }.value

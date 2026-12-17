@@ -15,4 +15,4 @@ done
 swiftc -target arm64-apple-macos15.0 -parse-as-library -F "$sparkle" -framework Sparkle \
     -Xlinker -rpath -Xlinker "$sparkle" \
     "${files[@]}" Tests/Smoke.swift Tests/Professional.swift -o "$sparkle/Smoke"
-"$sparkle/Smoke" "$qa/proof"
+"$sparkle/Smoke" "$qa/proof" "$@"
