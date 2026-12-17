@@ -5,14 +5,44 @@ import SwiftUI
 typealias ViewState<Value> = SwiftUI.State<Value>
 
 enum Theme {
+    static let ink = Color(nsColor: NSColor(hex: 0x252939))
     static let tint = NSColor(hex: 0x515add)
-    static let workspace = NSColor(hex: 0xf6f6f8)
+    static let workspace = NSColor(hex: 0xf5f7fb)
     static let accent = Color(nsColor: tint)
     static let rule = Color.black.opacity(0.12)
     static let spectrum = AngularGradient(
         colors: [.red, .orange, .yellow, .green, .cyan, .blue, .purple, .pink, .red], center: .center)
     static let secondary = Color.secondary
-    static let text = Color.primary
+    static let text = ink
+}
+
+struct BrandName: View {
+    var size: CGFloat = 25
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text(verbatim: "moda").foregroundStyle(Theme.ink)
+            Text(verbatim: "Shot").foregroundStyle(Theme.accent)
+        }
+        .font(.custom("Outfit-Thin_SemiBold", size: size))
+        .accessibilityElement(children: .ignore).accessibilityLabel("modaShot")
+    }
+}
+
+private struct MosaicIcon: View {
+    var body: some View {
+        Canvas { context, size in
+            let shades = [0.28, 0.68, 0.44, 0.94, 0.8, 0.42, 1, 0.32,
+                          0.52, 1, 0.26, 0.7, 0.94, 0.36, 0.74, 0.48]
+            let side = size.width / 4
+            for (index, shade) in shades.enumerated() {
+                let rect = CGRect(x: CGFloat(index % 4) * side, y: CGFloat(index / 4) * side,
+                                  width: side, height: side)
+                context.opacity = shade
+                context.fill(Path(rect), with: .foreground)
+            }
+        }.frame(width: 20, height: 20).clipShape(RoundedRectangle(cornerRadius: 3))
+    }
 }
 
 extension View {
@@ -50,7 +80,7 @@ private struct FloatingActionStyle: ButtonStyle {
 }
 
 struct ToolButton: View {
-    let symbol: String
+    let symbol: String?
     let title: String
     var active = false
     var size: CGFloat = 17
@@ -63,15 +93,17 @@ struct ToolButton: View {
             Group {
                 if symbol == "textformat" {
                     Text("T").font(.system(size: 19, weight: .semibold, design: .serif))
-                } else {
+                } else if let symbol {
                     Image(systemName: symbol).font(.system(size: size, weight: .medium))
+                } else {
+                    MosaicIcon()
                 }
             }
             .frame(width: 35, height: 35).contentShape(Circle())
-            .foregroundStyle(active ? Theme.accent : .primary)
+            .foregroundStyle(active ? Color.white : Theme.ink)
             .opacity(enabled ? 1 : 0.33)
             .background(
-                active ? Theme.accent.opacity(0.14) : Color.primary.opacity(hover && enabled ? 0.07 : 0),
+                active ? Theme.accent : Color.primary.opacity(hover && enabled ? 0.07 : 0),
                 in: Circle())
         }.buttonStyle(.plain).help(title).accessibilityLabel(title)
             .accessibilityAddTraits(active ? .isSelected : [])
@@ -112,16 +144,16 @@ struct EditorView: View {
     private var annotationBar: some View {
         HStack(spacing: 8) {
             HStack(spacing: 1) {
-                ToolButton(symbol: "arrow.uturn.backward", title: "撤销　⌘Z", size: 15) { model.undo() }.disabled(
+                ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销　⌘Z"), size: 15) { model.undo() }.disabled(
                     !model.canUndo)
-                ToolButton(symbol: "arrow.uturn.forward", title: "重做　⇧⌘Z", size: 15) { model.undo(true) }.disabled(
+                ToolButton(symbol: "arrow.uturn.forward", title: tr("重做　⇧⌘Z"), size: 15) { model.undo(true) }.disabled(
                     !model.canRedo)
             }.padding(6).floatingSurface(Capsule()).frame(maxWidth: .infinity, alignment: .leading)
             if let area = model.cropping {
                 HStack(spacing: 14) {
                     Text("\(Int(area.width)) × \(Int(area.height)) px").monospacedDigit()
-                    Button("取消") { model.choose(.select) }.buttonStyle(.plain)
-                    Button("完成裁剪") { model.applyCrop() }.primaryAction().disabled(area.width < 2 || area.height < 2)
+                    Button(tr("取消")) { model.choose(.select) }.buttonStyle(.plain)
+                    Button(tr("完成裁剪")) { model.applyCrop() }.primaryAction().disabled(area.width < 2 || area.height < 2)
                 }.padding(.leading, 17).padding([.vertical, .trailing], 6).floatingSurface(Capsule()).fixedSize()
             } else {
                 drawingTools
@@ -135,7 +167,7 @@ struct EditorView: View {
             ForEach(DrawingTool.allCases, id: \.self) { tool in
                 if tool == .pen || tool == .text { Separator() }
                 ToolButton(
-                    symbol: tool.symbol, title: tool.rawValue + "　" + tool.key.uppercased(),
+                    symbol: tool.symbol, title: tr(tool.rawValue) + "　" + tool.key.uppercased(),
                     active: model.tool == tool
                 ) {
                     if model.tool == tool { model.inspectorVisible.toggle() } else { model.choose(tool) }
@@ -146,7 +178,9 @@ struct EditorView: View {
                 model.inspectorVisible.toggle()
             } label: {
                 HStack(spacing: 9) {
-                    if [.select, .crop, .mosaic].contains(model.activeTool) {
+                    if model.activeTool == .mosaic {
+                        MosaicIcon()
+                    } else if [.select, .crop].contains(model.activeTool) {
                         Image(systemName: "square.on.square.dashed").font(.system(size: 16)).frame(width: 23)
                     } else {
                         Circle().fill(Color(nsColor: model.ink.color)).frame(width: 15, height: 15)
@@ -157,23 +191,23 @@ struct EditorView: View {
                 }.padding(.horizontal, 10).frame(height: 35).contentShape(Capsule())
                     .foregroundStyle(model.inspectorVisible ? Theme.accent : .primary)
                     .background(Theme.accent.opacity(model.inspectorVisible ? 0.13 : 0), in: Capsule())
-            }.buttonStyle(.plain).accessibilityLabel("样式与背景").help("显示或隐藏样式与背景")
+            }.buttonStyle(.plain).accessibilityLabel(tr("样式与背景")).help(tr("显示或隐藏样式与背景"))
         }.padding(6).floatingSurface(Capsule()).fixedSize()
     }
 
     private var zoomBar: some View {
         HStack(spacing: 0) {
-            ToolButton(symbol: "minus", title: "缩小　⌘−", size: 13) { model.setZoom(model.scale / 1.25) }
+            ToolButton(symbol: "minus", title: tr("缩小　⌘−"), size: 13) { model.setZoom(model.scale / 1.25) }
             Menu {
-                Button("适合窗口　⌘0") { model.setZoom(0) }
+                Button(tr("适合窗口　⌘0")) { model.setZoom(0) }
                 Divider()
                 ForEach([25, 50, 75, 100, 150, 200, 300], id: \.self) { n in
                     Button("\(n)%") { model.setZoom(CGFloat(n) / 100) }
                 }
             } label: {
                 Text("\(Int((model.scale*100).rounded()))%").monospacedDigit().foregroundStyle(.primary)
-            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 45).help("缩放比例与适合窗口")
-            ToolButton(symbol: "plus", title: "放大　⌘+", size: 13) { model.setZoom(model.scale * 1.25) }
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 45).help(tr("缩放比例与适合窗口"))
+            ToolButton(symbol: "plus", title: tr("放大　⌘+"), size: 13) { model.setZoom(model.scale * 1.25) }
         }.padding(6).floatingSurface(Capsule()).fixedSize()
     }
 }
@@ -189,9 +223,9 @@ struct Inspector: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Picker("设置", selection: $model.background) {
-                    Text("标注样式").tag(false)
-                    Text("背景").tag(true)
+                Picker(tr("设置"), selection: $model.background) {
+                    Text(tr("标注样式")).tag(false)
+                    Text(tr("背景")).tag(true)
                 }.pickerStyle(.segmented).labelsHidden().controlSize(.large)
                 Button {
                     model.inspectorVisible = false
@@ -200,7 +234,7 @@ struct Inspector: View {
                         width: 28, height: 28
                     )
                     .background(.primary.opacity(0.065), in: Circle())
-                }.buttonStyle(.plain).help("收起面板").accessibilityLabel("收起面板")
+                }.buttonStyle(.plain).help(tr("收起面板")).accessibilityLabel(tr("收起面板"))
             }.padding(16)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -211,7 +245,7 @@ struct Inspector: View {
                 Button {
                     if model.background { model.updateBorder(BorderStyle()) } else { model.updateInk(Ink(tool)) }
                 } label: {
-                    Label("恢复默认", systemImage: "arrow.counterclockwise")
+                    Label(tr("恢复默认"), systemImage: "arrow.counterclockwise")
                 }.buttonStyle(.plain).disabled(!model.background && [.select, .crop].contains(tool))
                 Spacer()
                 Button {
@@ -219,36 +253,36 @@ struct Inspector: View {
                 } label: {
                     Image(systemName: "keyboard").font(.system(size: 17))
                 }
-                .buttonStyle(.plain).help("快捷键")
+                .buttonStyle(.plain).help(tr("快捷键"))
             }.padding(.horizontal, 20).frame(height: 48).foregroundStyle(.secondary).font(.system(size: 12))
         }.floatingSurface(RoundedRectangle(cornerRadius: 24))
     }
     @ViewBuilder var stylePanel: some View {
         if tool == .select {
-            Label("选择与移动", systemImage: "cursorarrow")
-            Text("点选标注来修改样式，拖动可移动。双击文字可编辑内容。").font(.system(size: 13)).foregroundStyle(Theme.secondary).lineSpacing(
+            Label(tr("选择与移动"), systemImage: "cursorarrow")
+            Text(tr("点选标注来修改样式，拖动可移动。双击文字可编辑内容。")).font(.system(size: 13)).foregroundStyle(Theme.secondary).lineSpacing(
                 4)
-            Button("清空标注") {
+            Button(tr("清空标注")) {
                 var state = model.edits
                 state.marks = []
                 model.replace(state)
             }.disabled(model.edits.marks.isEmpty)
         } else if tool == .crop {
-            Label("裁剪", systemImage: "crop")
-            Text("拖动选择保留的区域，按回车键完成裁剪。").foregroundStyle(Theme.secondary).lineSpacing(4)
+            Label(tr("裁剪"), systemImage: "crop")
+            Text(tr("拖动选择保留的区域，按回车键完成裁剪。")).foregroundStyle(Theme.secondary).lineSpacing(4)
             if let box = model.cropping { Text("\(Int(box.width)) × \(Int(box.height)) px").monospacedDigit() }
         } else if tool == .mosaic {
-            numberField("马赛克大小", model.ink.width, 3...40) { change(\.width, $0, slider: true) }
+            numberField(tr("马赛克大小"), model.ink.width, 3...40) { change(\.width, $0, slider: true) }
         } else {
             if tool == .arrow { arrowPicker }
             HStack {
-                Text("颜色")
+                Text(tr("颜色"))
                 Spacer()
                 Button {
                     NSColorSampler().show { color in if let color { change(\.color, color) } }
                 } label: {
                     Image(systemName: "eyedropper").font(.system(size: 14))
-                }.buttonStyle(.plain).help("从屏幕取色")
+                }.buttonStyle(.plain).help(tr("从屏幕取色"))
             }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: 6), spacing: 13) {
                 ForEach(Ink.palette.indices, id: \.self) { i in
@@ -264,51 +298,51 @@ struct Inspector: View {
                                         ? (i == 10 ? Theme.accent : Color(nsColor: color)) : .clear, lineWidth: 1.8
                                 ).padding(-3))
                     }.buttonStyle(.plain).accessibilityLabel(
-                        ["红色", "橙色", "黄色", "绿色", "青色", "蓝色", "紫色", "粉色", "黑色", "灰色", "白色"][i])
+                        [tr("红色"), tr("橙色"), tr("黄色"), tr("绿色"), tr("青色"), tr("蓝色"), tr("紫色"), tr("粉色"), tr("黑色"), tr("灰色"), tr("白色")][i])
                 }
                 ColorPicker(
-                    "自定义颜色",
+                    tr("自定义颜色"),
                     selection: Binding(
                         get: { Color(nsColor: model.ink.color) }, set: { change(\.color, NSColor($0)) }),
                     supportsOpacity: false
                 ).labelsHidden().controlSize(.large).frame(width: 23, height: 23)
                     .clipShape(Circle()).contentShape(Circle())
                     .overlay(Circle().strokeBorder(Theme.spectrum, lineWidth: 4).allowsHitTesting(false))
-                    .help("自定义颜色")
+                    .help(tr("自定义颜色"))
             }.padding(.bottom, 4)
             Divider()
             if [.text, .number].contains(tool) {
-                numberField(tool == .number ? "直径" : "字号", model.ink.fontSize, 10...64) {
+                numberField(tool == .number ? tr("直径") : tr("字号"), model.ink.fontSize, 10...64) {
                     change(\.fontSize, $0, slider: true)
                 }
             } else {
-                numberField("粗细", model.ink.width, 1...(tool == .marker ? 36 : 14)) {
+                numberField(tr("粗细"), model.ink.width, 1...(tool == .marker ? 36 : 14)) {
                     change(\.width, $0, slider: true)
                 }
             }
-            numberField("不透明度", model.ink.opacity * 100, 5...100, unit: "%") {
+            numberField(tr("不透明度"), model.ink.opacity * 100, 5...100, unit: "%") {
                 change(\.opacity, $0 / 100, slider: true)
             }
             Divider()
             if tool == .text {
-                Picker("字体", selection: Binding(get: { model.ink.font }, set: { change(\.font, $0) })) {
-                    ForEach(AnnotationFont.allCases, id: \.self) { font in Text(font.rawValue).tag(font) }
+                Picker(tr("字体"), selection: Binding(get: { model.ink.font }, set: { change(\.font, $0) })) {
+                    ForEach(AnnotationFont.allCases, id: \.self) { font in Text(tr(font.rawValue)).tag(font) }
                 }
-                toggle("加粗", \.bold)
-                toggle("底色标签", \.label)
+                toggle(tr("加粗"), \.bold)
+                toggle(tr("底色标签"), \.label)
             }
-            if [.rect, .oval].contains(tool) { toggle("填充", \.fill) }
-            if [.rect, .oval, .line].contains(tool) { toggle("虚线", \.dashed) }
-            toggle("阴影", \.shadow)
-            if tool != .text || model.ink.label { toggle("白色描边", \.outline) }
+            if [.rect, .oval].contains(tool) { toggle(tr("填充"), \.fill) }
+            if [.rect, .oval, .line].contains(tool) { toggle(tr("虚线"), \.dashed) }
+            toggle(tr("阴影"), \.shadow)
+            if tool != .text || model.ink.label { toggle(tr("白色描边"), \.outline) }
         }
         if model.tool == .select && model.selected != nil {
-            Button("删除标注", role: .destructive, action: model.delete)
+            Button(tr("删除标注"), role: .destructive, action: model.delete)
         }
     }
     var arrowPicker: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("箭头样式")
+            Text(tr("箭头样式"))
             HStack(spacing: 0) {
                 ForEach(ArrowShape.allCases, id: \.self) { shape in
                     let selected = model.ink.arrow == shape
@@ -333,7 +367,7 @@ struct Inspector: View {
                             .background(selected ? Color.white : .clear, in: Capsule())
                             .shadow(color: .black.opacity(selected ? 0.08 : 0), radius: 2, y: 1)
                             .contentShape(Capsule())
-                    }.buttonStyle(.plain).help(shape.rawValue + "箭头").accessibilityLabel(shape.rawValue + "箭头")
+                    }.buttonStyle(.plain).help(tr(shape.rawValue + "箭头")).accessibilityLabel(tr(shape.rawValue + "箭头"))
                         .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }.padding(3).background(Color.primary.opacity(0.055), in: Capsule())
@@ -366,7 +400,7 @@ struct Inspector: View {
     }
     @ViewBuilder var borderPanel: some View {
         BackgroundPresets(model: model)
-        Text("背景样式")
+        Text(tr("背景样式"))
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: 3), spacing: 9) {
             ForEach(BorderStyle.themes.indices, id: \.self) { i in
                 Button {
@@ -387,13 +421,13 @@ struct Inspector: View {
                         RoundedRectangle(cornerRadius: 8).stroke(
                             model.edits.border.index == i ? Theme.accent : Theme.rule,
                             lineWidth: model.edits.border.index == i ? 2 : 1))
-                }.buttonStyle(.plain).help(i == 0 ? "无背景" : "背景 \(i)")
+                }.buttonStyle(.plain).help(i == 0 ? tr("无背景") : tr("背景 %ld", i))
             }
         }
         Divider()
-        borderField("边距", \.margin, 180)
-        borderField("圆角", \.radius, 70)
-        borderField("阴影", \.shadow, 100)
+        borderField(tr("边距"), \.margin, 180)
+        borderField(tr("圆角"), \.radius, 70)
+        borderField(tr("阴影"), \.shadow, 100)
     }
     func borderField(_ title: String, _ key: WritableKeyPath<BorderStyle, CGFloat>, _ max: CGFloat) -> some View {
         numberField(title, model.edits.border[keyPath: key], 0...max) { value in

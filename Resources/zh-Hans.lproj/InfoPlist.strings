@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "打开麦克风时，将你的声音录入视频。";
+"NSScreenCaptureUsageDescription" = "截取选区、窗口或整个屏幕，录制 GIF 和视频。";
+"图片" = "图片";

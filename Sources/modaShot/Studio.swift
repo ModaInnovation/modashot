@@ -125,16 +125,12 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         let menu = NSMenu()
         menu.delegate = self
         status.menu = menu
-        let menuBar = NSMenu()
-        let editItem = NSMenuItem(title: "编辑", action: nil, keyEquivalent: "")
-        let edit = NSMenu(title: "编辑")
-        for (name, action, key) in [
-            ("剪切", "cut:", "x"), ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a"),
-            ("撤销", "undo:", "z"),
-        ] { edit.addItem(withTitle: name, action: NSSelectorFromString(action), keyEquivalent: key) }
-        editItem.submenu = edit
-        menuBar.addItem(editItem)
-        NSApp.mainMenu = menuBar
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(refreshLanguage), name: AppLocale.changed, object: AppLocale.shared)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(systemLocaleChanged), name: NSLocale.currentLocaleDidChangeNotification,
+            object: nil)
+        buildEditMenu()
         keys.start()
         UpdateCenter.shared.start()
         NotificationCenter.default.addObserver(
@@ -145,6 +141,27 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         if !didOpen && launchType != keyAELaunchedAsLogInItem && launchType != keyAELaunchedAsServiceItem {
             showStart()
         }
+    }
+    @objc private func systemLocaleChanged() { AppLocale.shared.refresh() }
+
+    @objc private func refreshLanguage() {
+        buildEditMenu()
+        updateStatus()
+        settingsWindow?.title = tr("modaShot 设置")
+        for window in windows { window.configureToolbar() }
+    }
+
+    private func buildEditMenu() {
+        let menuBar = NSMenu()
+        let editItem = NSMenuItem(title: tr("编辑"), action: nil, keyEquivalent: "")
+        let edit = NSMenu(title: tr("编辑"))
+        for (name, action, key) in [
+            (tr("剪切"), "cut:", "x"), (tr("复制"), "copy:", "c"), (tr("粘贴"), "paste:", "v"), (tr("全选"), "selectAll:", "a"),
+            (tr("撤销"), "undo:", "z"),
+        ] { edit.addItem(withTitle: name, action: NSSelectorFromString(action), keyEquivalent: key) }
+        editItem.submenu = edit
+        menuBar.addItem(editItem)
+        NSApp.mainMenu = menuBar
     }
     func statusIcon() -> NSImage {
         let icon = NSImage(size: NSSize(width: 20, height: 20), flipped: true) { _ in
@@ -173,9 +190,9 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         let button = status?.button
         button?.image =
             recorder == nil
-            ? icon : NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "正在录制")
+            ? icon : NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: tr("正在录制"))
         button?.contentTintColor = recorder == nil ? nil : .systemRed
-        button?.toolTip = recorder == nil ? "modaShot　截图与录屏" : "modaShot　正在录制，点按以暂停或停止"
+        button?.toolTip = recorder == nil ? tr("modaShot　截图与录屏") : tr("modaShot　正在录制，点按以暂停或停止")
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
@@ -185,29 +202,29 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             menu.addItem(MenuAction(name + suffix, sf, action: action))
         }
         if let recorder {
-            item("停止录制　" + durationText(recorder.seconds), "stop.circle", .stop) { recorder.stop() }
-            item(recorder.state == .paused ? "继续录制" : "暂停录制", "pause.circle", .pause) { recorder.toggle() }
+            item(tr("停止录制　") + durationText(recorder.seconds), "stop.circle", .stop) { recorder.stop() }
+            item(recorder.state == .paused ? tr("继续录制") : tr("暂停录制"), "pause.circle", .pause) { recorder.toggle() }
             return
         }
         if loading != nil || selection != nil {
-            item("取消捕捉", "xmark") { self.cancelCapture() }
+            item(tr("取消捕捉"), "xmark") { self.cancelCapture() }
             return
         }
-        item("区域截图", "rectangle.dashed", .screenshot) { self.begin(.shot) }
+        item(tr("区域截图"), "rectangle.dashed", .screenshot) { self.begin(.shot) }
         for axis in ScrollAxis.allCases {
-            item(axis.rawValue + "截图", axis.symbol) { self.begin(.shot, scroll: axis) }
+            item(tr(axis.rawValue + "截图"), axis.symbol) { self.begin(.shot, scroll: axis) }
         }
-        item("重复上次选区", "repeat", .repeatArea) { self.handle(.repeatArea) }
-        item("窗口截图", "macwindow", .window) { self.begin(.shot, scope: .window) }
-        item("全屏截图", "display", .display) { self.begin(.shot, scope: .display) }
+        item(tr("重复上次选区"), "repeat", .repeatArea) { self.handle(.repeatArea) }
+        item(tr("窗口截图"), "macwindow", .window) { self.begin(.shot, scope: .window) }
+        item(tr("全屏截图"), "display", .display) { self.begin(.shot, scope: .display) }
         menu.addItem(.separator())
-        item("录 GIF", Mode.gif.symbol, .gif) { self.begin(.gif) }
-        item("录视频", Mode.video.symbol, .movie) { self.begin(.video) }
+        item(tr("录 GIF"), Mode.gif.symbol, .gif) { self.begin(.gif) }
+        item(tr("录视频"), Mode.video.symbol, .movie) { self.begin(.video) }
         menu.addItem(.separator())
-        item("打开图片…", "folder", nil, openFile)
-        item("标注剪贴板图片", "clipboard", nil, paste)
-        if !previews.isEmpty { item("关闭全部浮窗", "xmark.circle", nil, closePreviews) }
-        let after = NSMenuItem(title: "截图后", action: nil, keyEquivalent: "")
+        item(tr("打开图片…"), "folder", nil, openFile)
+        item(tr("标注剪贴板图片"), "clipboard", nil, paste)
+        if !previews.isEmpty { item(tr("关闭全部浮窗"), "xmark.circle", nil, closePreviews) }
+        let after = NSMenuItem(title: tr("截图后"), action: nil, keyEquivalent: "")
         after.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: nil)
         let choices = NSMenu()
         for action in settings.choices {
@@ -218,7 +235,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         after.submenu = choices
         menu.addItem(after)
         if !history.isEmpty {
-            let recent = NSMenuItem(title: "最近捕捉", action: nil, keyEquivalent: "")
+            let recent = NSMenuItem(title: tr("最近捕捉"), action: nil, keyEquivalent: "")
             recent.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
             let list = NSMenu()
             for entry in history { list.addItem(MenuAction(entry.name, entry.symbol) { self.reopen(entry) }) }
@@ -226,18 +243,18 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             menu.addItem(recent)
         }
         menu.addItem(.separator())
-        item("打开 modaShot", "viewfinder", nil, showStart)
-        let preferences = MenuAction("设置…", "gearshape", action: showSettings)
+        item(tr("打开 modaShot"), "viewfinder", nil, showStart)
+        let preferences = MenuAction(tr("设置…"), "gearshape", action: showSettings)
         preferences.keyEquivalent = ","
         menu.addItem(preferences)
-        item("快捷键…", "keyboard", nil, showShortcuts)
-        let updateTitle = UpdateCenter.shared.availableVersion.map { "更新至 \($0)…" } ?? "检测更新"
+        item(tr("快捷键…"), "keyboard", nil, showShortcuts)
+        let updateTitle = UpdateCenter.shared.availableVersion.map { tr("更新至 %@…", $0) } ?? tr("检测更新")
         item(updateTitle, "arrow.triangle.2.circlepath", nil, showUpdates)
-        item("使用帮助", "questionmark.circle", nil, shortcuts)
-        item("modaShot 官网", "globe") { NSWorkspace.shared.open(ProductLinks.website) }
-        item("GitHub 仓库", "arrow.up.right.square") { NSWorkspace.shared.open(ProductLinks.repository) }
+        item(tr("使用帮助"), "questionmark.circle", nil, shortcuts)
+        item(tr("modaShot 官网"), "globe") { NSWorkspace.shared.open(ProductLinks.website) }
+        item(tr("GitHub 仓库"), "arrow.up.right.square") { NSWorkspace.shared.open(ProductLinks.repository) }
         menu.addItem(.separator())
-        item("退出 modaShot", "power") { NSApp.terminate(nil) }
+        item(tr("退出 modaShot"), "power") { NSApp.terminate(nil) }
     }
     func showStart() {
         guard recorder == nil, selection == nil, loading == nil else { return }
@@ -282,16 +299,18 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     func shortcuts() {
         let alert = NSAlert()
-        alert.messageText = "modaShot　快捷键"
-        let selectionHelp = settings.instantShot ? "截图时松手即可完成，按住 ⇧ 松手可微调。" : "拖动选区后可微调，按回车截图。"
+        alert.messageText = tr("modaShot　快捷键")
+        let selectionHelp = settings.instantShot ? tr("截图时松手即可完成，按住 ⇧ 松手可微调。") : tr("拖动选区后可微调，按回车截图。")
         let keySummary = Shortcut.allCases.map { key in
-            key.title + "　" + (keys.bindings[key] == nil ? "未设置" : keys.hint(key))
+            key.title + "　" + (keys.bindings[key] == nil ? tr("未设置") : keys.hint(key))
         }.joined(separator: "\n")
         let text =
-            "\(keySummary)\n\n\(selectionHelp)空格切换窗口，回车确认，Esc 取消。\n\nV 选择　P 画笔　H 荧光笔　L 直线　A 箭头\nR 矩形　O 椭圆　T 文字　N 序号　M 马赛克　C 裁剪\n\n⌘, 设置　⌘C 复制　⌘S 保存　⌘V 粘贴　⌘Z 撤销　⌘0 适合窗口\n双指缩放，放大后按空格拖动画布。\n\n关闭窗口后可从菜单栏重新打开。截图原图保留时间可在「输出」中设置，退出前请导出录制文件。"
+            [keySummary, selectionHelp, tr("空格切换窗口，回车确认，Esc 取消。"),
+             DrawingTool.allCases.map { $0.key.uppercased() + " " + tr($0.rawValue) }.joined(separator: "　")]
+            .joined(separator: "\n\n")
         alert.informativeText = text
-        alert.addButton(withTitle: "完成")
-        alert.addButton(withTitle: "打开示例")
+        alert.addButton(withTitle: tr("完成"))
+        alert.addButton(withTitle: tr("打开示例"))
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertSecondButtonReturn { example() }
     }
@@ -300,7 +319,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         a.messageText = "modaShot"
         a.informativeText = error.localizedDescription
         a.alertStyle = .warning
-        a.addButton(withTitle: "好")
+        a.addButton(withTitle: tr("好"))
         NSApp.activate(ignoringOtherApps: true)
         a.runModal()
     }
@@ -334,7 +353,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         win.appearance = NSAppearance(named: .aqua)
         win.isMovableByWindowBackground = true
         win.minSize = minimum
-        let host = NSHostingView(rootView: view)
+        let host = NSHostingView(rootView: view.appLocale())
         host.sizingOptions = []
         win.contentView = host
         win.setFrame(rect, display: true)
@@ -495,7 +514,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                         image, name: entry.name, folder: folder, type: type,
                         scale: output.saveAtOne ? entry.scale : 1)
                 } catch {
-                    self.error(ShotError("自动保存失败，截图可从「最近捕捉」重新打开。\n" + error.localizedDescription))
+                    self.error(ShotError(tr("自动保存失败，截图可从「最近捕捉」重新打开。\n") + error.localizedDescription))
                 }
             }
         }
@@ -552,7 +571,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             do {
                 let image = try await Task.detached(priority: .userInitiated) { try Artwork.load(url) }.value
                 addImage(
-                    image, name: example ? "示例 · 布莱埃斯湖" : url.deletingPathExtension().lastPathComponent,
+                    image, name: example ? tr("示例 · 布莱埃斯湖") : url.deletingPathExtension().lastPathComponent,
                     exampleURL: example ? url : nil)
             } catch { self.error(error) }
         }
@@ -565,7 +584,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         picker.allowsMultipleSelection = true
         if picker.runModal() == .OK { for url in picker.urls { load(url) } }
     }
-    func paste() { if !importPasteboard(.general) { error(ShotError("剪贴板中没有可标注的图片。")) } }
+    func paste() { if !importPasteboard(.general) { error(ShotError(tr("剪贴板中没有可标注的图片。"))) } }
     func importPasteboard(_ board: NSPasteboard) -> Bool {
         if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
             as? [URL], let url = urls.first
@@ -576,18 +595,18 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         guard let ns = NSImage(pasteboard: board),
             let image = ns.cgImage(forProposedRect: nil, context: nil, hints: nil)
         else { return false }
-        addImage(image, name: settings.fileName("粘贴"))
+        addImage(image, name: settings.fileName(tr("粘贴")))
         return true
     }
     func markExported(_ clip: Clip) { unsaved.subtract(clip.files) }
     var updateBlocker: String? {
-        if recorder != nil || selection != nil || loading != nil { return "请先结束捕捉，再安装更新。" }
+        if recorder != nil || selection != nil || loading != nil { return tr("请先结束捕捉，再安装更新。") }
         if savingScreenshots > 0 || windows.contains(where: { $0.clip?.progress != nil || $0.editor?.busy == true }) {
-            return "请等待保存或导出完成，再安装更新。"
+            return tr("请等待保存或导出完成，再安装更新。")
         }
-        if !unsaved.isEmpty { return "请先导出录制，再安装更新。" }
+        if !unsaved.isEmpty { return tr("请先导出录制，再安装更新。") }
         if windows.contains(where: { $0.editor?.hasPendingEdits == true }) {
-            return "请保存标注或关闭编辑窗口，再安装更新。"
+            return tr("请保存标注或关闭编辑窗口，再安装更新。")
         }
         return nil
     }
@@ -598,15 +617,15 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }
         if savingScreenshots > 0 || windows.contains(where: { $0.clip?.progress != nil || $0.editor?.busy == true })
         {
-            error(ShotError("正在写入文件，请完成或取消导出后退出。"))
+            error(ShotError(tr("正在写入文件，请完成或取消导出后退出。")))
             return .terminateCancel
         }
         if !unsaved.isEmpty {
             let a = NSAlert()
-            a.messageText = "还有未导出的录制"
-            a.informativeText = "退出会清除本次运行的临时文件。你可以在最近捕捉中打开并导出。"
-            a.addButton(withTitle: "取消")
-            a.addButton(withTitle: "放弃并退出")
+            a.messageText = tr("还有未导出的录制")
+            a.informativeText = tr("退出会清除本次运行的临时文件。你可以在最近捕捉中打开并导出。")
+            a.addButton(withTitle: tr("取消"))
+            a.addButton(withTitle: tr("放弃并退出"))
             if a.runModal() != .alertSecondButtonReturn { return .terminateCancel }
         }
         return .terminateNow
@@ -661,7 +680,7 @@ extension Studio {
                         let display = content.displays.first(where: { $0.displayID == id }),
                         CGRect(origin: .zero, size: screen.frame.size).contains(box)
                     else {
-                        throw ShotError("请先在当前显示器上框选一次截图区域。")
+                        throw ShotError(tr("请先在当前显示器上框选一次截图区域。"))
                     }
                     let source = CaptureSource(filter: picker.displayFilter(display), region: box)
                     capture(.shot, source: source, screen: screen, delay: 0, shot: picker.shot)
@@ -725,7 +744,7 @@ extension Studio {
             countdown?.close()
             let content = VStack(spacing: 6) {
                 Text(String(n)).font(.system(size: 44, weight: .medium))
-                Button("取消") { [weak self] in self?.cancelCapture() }.buttonStyle(.plain)
+                Button(tr("取消")) { [weak self] in self?.cancelCapture() }.buttonStyle(.plain)
             }.frame(width: 116, height: 124).floatingSurface(RoundedRectangle(cornerRadius: 28))
             countdown = floatingPanel(content, size: CGSize(width: 116, height: 124), origin: p)
             try await Task.sleep(for: .seconds(1))
@@ -767,12 +786,12 @@ extension Studio {
                     restoreWindows()
                     if let region = source.region, let id = screen.displayID { lastRegion = (id, region) }
                     addImage(
-                        image, name: settings.fileName("截屏"), capture: (screen, shot),
+                        image, name: settings.fileName(tr("截屏")), capture: (screen, shot),
                         scale: CGFloat(source.filter.pointPixelScale))
                 } else {
                     let rec = Recorder(
                         mode, source: source, options: options, screen: screen, directory: sessionURL,
-                        name: settings.fileName(mode == .gif ? "动图" : "录屏")
+                        name: settings.fileName(mode == .gif ? tr("动图") : tr("录屏"))
                     ) { clip, error in
                         self.recorder = nil
                         self.updateStatus()
@@ -803,13 +822,13 @@ extension Studio {
     }
     private func permission(mic: Bool) {
         let a = NSAlert()
-        a.messageText = mic ? "允许 modaShot 访问麦克风" : "允许 modaShot 捕捉屏幕"
+        a.messageText = mic ? tr("允许 modaShot 访问麦克风") : tr("允许 modaShot 捕捉屏幕")
         a.informativeText =
             mic
-            ? "在「隐私与安全性」的「麦克风」中允许 modaShot，或在录制栏关闭麦克风。"
-            : "在「隐私与安全性」的「屏幕与系统音频录制」中打开 modaShot。按系统提示重新打开应用，之后可以从菜单栏开始捕捉。"
-        a.addButton(withTitle: "打开系统设置")
-        a.addButton(withTitle: "稍后")
+            ? tr("在「隐私与安全性」的「麦克风」中允许 modaShot，或在录制栏关闭麦克风。")
+            : tr("在「隐私与安全性」的「屏幕与系统音频录制」中打开 modaShot。按系统提示重新打开应用，之后可以从菜单栏开始捕捉。")
+        a.addButton(withTitle: tr("打开系统设置"))
+        a.addButton(withTitle: tr("稍后"))
         NSApp.activate(ignoringOtherApps: true)
         if a.runModal() == .alertFirstButtonReturn,
             let url = URL(

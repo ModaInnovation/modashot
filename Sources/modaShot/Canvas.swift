@@ -57,7 +57,7 @@ func drawSelection(_ box: CGRect, within mask: CGRect? = nil, knob: CGFloat = 7,
     NSColor.white.setStroke()
     border.lineWidth = 3
     border.stroke()
-    NSColor(hex: 0x555dca).setStroke()
+    Theme.tint.setStroke()
     border.lineWidth = 1.5
     border.stroke()
     for (i, p) in box.handles.enumerated() where !selected || i % 2 == 0 {
@@ -461,7 +461,7 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         let input = NSTextField(string: index.map { model.edits.marks[$0].text } ?? "")
         let ink = index.map { model.edits.marks[$0].ink } ?? model.newInk
         input.font = ink.font.font(size: 17, bold: ink.bold)
-        input.placeholderString = "输入标注，回车确认"
+        input.placeholderString = tr("输入标注，回车确认")
         input.isBezeled = true
         input.bezelStyle = .roundedBezel
         input.delegate = self

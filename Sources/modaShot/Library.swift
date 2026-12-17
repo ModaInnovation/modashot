@@ -132,16 +132,16 @@ enum ImageActions {
             let data = NSMutableData()
             guard
                 let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
-            else { throw ShotError("无法编码图片。") }
+            else { throw ShotError(tr("无法编码图片。")) }
             CGImageDestinationAddImage(destination, image, nil)
-            guard CGImageDestinationFinalize(destination) else { throw ShotError("无法编码图片。") }
+            guard CGImageDestinationFinalize(destination) else { throw ShotError(tr("无法编码图片。")) }
             return data as Data
         }.value
         // 连续截图时，较慢的旧图不能覆盖新一次复制。
         guard latestCopy == request else { throw CancellationError() }
         let board = pasteboard ?? NSPasteboard.general
         board.clearContents()
-        guard board.setData(data, forType: .png) else { throw ShotError("剪贴板不可用，请重试。") }
+        guard board.setData(data, forType: .png) else { throw ShotError(tr("剪贴板不可用，请重试。")) }
     }
 }
 
@@ -155,7 +155,7 @@ extension EditorModel {
             defer { busy = false }
             do {
                 try await ImageActions.copy(snapshot, scale: settings?.output.copyAtOne == true ? sourceScale : 1)
-                notify("已复制到剪贴板")
+                notify(tr("已复制到剪贴板"))
             } catch is CancellationError {
                 return
             } catch { Studio.shared.error(error) }
@@ -174,7 +174,7 @@ extension EditorModel {
                 try await ImageActions.save(
                     snapshot, to: url, type: type, scale: settings?.output.saveAtOne == true ? sourceScale : 1)
                 savedEdits = snapshot.edits
-                notify("已保存 \(url.lastPathComponent)")
+                notify(tr("已保存 %@", url.lastPathComponent))
             } catch { Studio.shared.error(error) }
         }
     }
@@ -234,7 +234,7 @@ final class PreviewCard: NSObject, ObservableObject {
                 do {
                     let output = try Artwork(image).render(scale: scale)
                     let data = NSBitmapImageRep(cgImage: output).representation(using: .png, properties: [:])
-                    done(data, data == nil ? ShotError("无法生成拖出的图片。") : nil)
+                    done(data, data == nil ? ShotError(tr("无法生成拖出的图片。")) : nil)
                 } catch { done(nil, error) }
             }
             return nil
@@ -341,10 +341,10 @@ struct PreviewView: View {
                 .overlay(shape.strokeBorder(.white.opacity(0.88), lineWidth: 2))
                 .overlay(shape.strokeBorder(.black.opacity(0.12), lineWidth: 0.5))
                 .contentShape(shape)
-        }.buttonStyle(.plain).accessibilityLabel("打开截图并标注")
+        }.buttonStyle(.plain).accessibilityLabel(tr("打开截图并标注"))
             .onDrag { card.dragProvider() }
             .contextMenu {
-                Button("关闭全部浮窗") { card.closeAll?() }
+                Button(tr("关闭全部浮窗")) { card.closeAll?() }
             }
             .overlay(alignment: .topLeading) {
                 if showingTools {
@@ -352,7 +352,7 @@ struct PreviewView: View {
                         Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
                             .frame(width: 27, height: 27).contentShape(Circle())
                     }.buttonStyle(.plain).floatingSurface(Circle()).padding(9)
-                        .accessibilityLabel("关闭预览").help("关闭预览")
+                        .accessibilityLabel(tr("关闭预览")).help(tr("关闭预览"))
                 }
             }
             .overlay(alignment: vertical ? .bottomTrailing : .bottom) {
@@ -365,9 +365,9 @@ struct PreviewView: View {
                 if let notice = card.notice, !showingTools {
                     HStack(spacing: 5) {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                        if !vertical { Text(notice.rawValue).font(.callout.weight(.medium)) }
+                        if !vertical { Text(tr(notice.rawValue)).font(.callout.weight(.medium)) }
                     }.padding(.horizontal, 10).frame(height: 28).floatingSurface(Capsule())
-                        .padding(9).accessibilityLabel(notice.rawValue).allowsHitTesting(false)
+                        .padding(9).accessibilityLabel(tr(notice.rawValue)).allowsHitTesting(false)
                 }
             }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: card.hovering)
@@ -380,13 +380,13 @@ struct PreviewView: View {
         return layout {
             ToolButton(
                 symbol: card.notice == .copied ? "checkmark.circle.fill" : "square.on.square",
-                title: "复制", active: card.notice == .copied, size: 15
+                title: tr("复制"), active: card.notice == .copied, size: 15
             ) {
                 card.action(copy: true)
             }.disabled(card.working)
             ToolButton(
                 symbol: card.notice == .saved ? "checkmark.circle.fill" : "square.and.arrow.down",
-                title: "保存…", active: card.notice == .saved, size: 15
+                title: tr("保存…"), active: card.notice == .saved, size: 15
             ) {
                 card.action(copy: false)
             }.disabled(card.working)
@@ -394,7 +394,7 @@ struct PreviewView: View {
                 Image(systemName: "pencil").font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white).frame(width: 34, height: 34)
                     .background(Theme.accent, in: Circle()).contentShape(Circle())
-            }.buttonStyle(.plain).accessibilityLabel("标注").help("标注")
+            }.buttonStyle(.plain).accessibilityLabel(tr("标注")).help(tr("标注"))
         }.padding(5).floatingSurface(Capsule())
     }
 }

@@ -17,7 +17,7 @@ func floatingPanel<Content: View>(_ content: Content, size: CGSize, origin: CGPo
     panel.level = .floating
     panel.isMovableByWindowBackground = true
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-    let view = NSHostingView(rootView: content.preferredColorScheme(.light))
+    let view = NSHostingView(rootView: content.appLocale().preferredColorScheme(.light))
     view.sizingOptions = []
     panel.contentView = view
     panel.setFrame(CGRect(origin: origin, size: size), display: true)
@@ -114,7 +114,7 @@ final class Recorder: ObservableObject {
                 guard duration.isNumeric, duration.seconds > 0,
                     try await !asset.loadTracks(withMediaType: .video).isEmpty
                 else {
-                    throw ShotError("这段录制时间太短，未收到有效画面。")
+                    throw ShotError(tr("这段录制时间太短，未收到有效画面。"))
                 }
                 files.append(url)
                 if pausing && !stopAfterTransition { state = .paused } else { finish(error: external) }
@@ -154,16 +154,16 @@ struct RecordBar: View {
                 recorder.toggle()
             } label: {
                 Label(
-                    recorder.state == .paused ? "继续" : "暂停",
+                    recorder.state == .paused ? tr("继续") : tr("暂停"),
                     systemImage: recorder.state == .paused ? "play.fill" : "pause.fill"
                 ).frame(height: 34)
                     .contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(recorder.changing).help("暂停或继续　" + Studio.shared.keys.hint(.pause))
+            }.buttonStyle(.plain).disabled(recorder.changing).help(tr("暂停或继续　") + Studio.shared.keys.hint(.pause))
             Button {
                 recorder.stop()
             } label: {
-                Label("停止", systemImage: "stop.fill")
-            }.primaryAction(.red).disabled(recorder.changing).help("停止　" + Studio.shared.keys.hint(.stop))
+                Label(tr("停止"), systemImage: "stop.fill")
+            }.primaryAction(.red).disabled(recorder.changing).help(tr("停止　") + Studio.shared.keys.hint(.stop))
         }.padding(.leading, 22).padding(.trailing, 10).frame(maxWidth: .infinity, maxHeight: .infinity)
             .floatingSurface(Capsule()).environment(\.appearsActive, true)
     }
@@ -198,7 +198,7 @@ final class ClipModel: ObservableObject {
                 let time = try await asset.load(.duration)
                 guard time.isNumeric, time.seconds > 0,
                     let track = try await asset.loadTracks(withMediaType: .video).first
-                else { throw ShotError("无法读取这段录制。") }
+                else { throw ShotError(tr("无法读取这段录制。")) }
                 let size = try await track.load(.naturalSize)
                 try Task.checkCancellation()
                 if size.height > 0 { ratio = size.width / size.height }
@@ -280,7 +280,7 @@ final class ClipModel: ObservableObject {
                     [weak owner = self] n in
                     Task { @MainActor [weak owner] in if owner?.progress != nil { owner?.progress = n } }
                 }
-                note = "已导出 \(url.lastPathComponent)"
+                note = tr("已导出 %@", url.lastPathComponent)
                 Studio.shared.markExported(clip)
             } catch { if !Task.isCancelled { Studio.shared.error(error) } }
         }
@@ -381,7 +381,7 @@ struct ClipView: View {
                         .font(.system(size: 18)).frame(width: 39, height: 39)
                         .background(Color.primary.opacity(0.06), in: Circle()).contentShape(Circle())
                 }.buttonStyle(.plain).disabled(model.duration == 0).keyboardShortcut(.space, modifiers: [])
-                    .help(model.playing ? "暂停　空格" : "播放　空格")
+                    .help(model.playing ? tr("暂停　空格") : tr("播放　空格"))
                 TrimBar(model: model).disabled(model.duration == 0 || model.progress != nil)
                 VStack(alignment: .trailing, spacing: 4) {
                     Text(durationText(model.position - model.start, fine: true)).font(.body.weight(.medium))
@@ -399,14 +399,14 @@ struct ClipView: View {
                 .buttonStyle(.plain).disabled(
                     (model.start == 0 && model.end == model.duration) || model.progress != nil
                 )
-                .help("还原裁剪").accessibilityLabel("还原裁剪")
+                .help(tr("还原裁剪")).accessibilityLabel(tr("还原裁剪"))
             }.padding(.horizontal, 19).padding(.vertical, 13).floatingSurface(RoundedRectangle(cornerRadius: 26))
                 .padding(.horizontal, 20).padding(.bottom, 18)
         }.overlay(alignment: .bottom) {
             if let progress = model.progress {
                 HStack {
                     ProgressView(value: progress).frame(width: 150)
-                    Button("取消导出", action: model.cancelExport)
+                    Button(tr("取消导出"), action: model.cancelExport)
                 }.padding(12).floatingSurface(Capsule()).padding(.bottom, 118)
             } else if !model.note.isEmpty {
                 Text(model.note).lineLimit(2).padding(14).floatingSurface(Capsule()).padding(.bottom, 118)

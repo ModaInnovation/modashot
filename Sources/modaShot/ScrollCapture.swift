@@ -21,7 +21,7 @@ private struct StripSamples {
                 data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
                 space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
             let buffer = g.data
-        else { throw ShotError("无法分析截图。") }
+        else { throw ShotError(tr("无法分析截图。")) }
         g.interpolationQuality = .medium
         g.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         let pixels = buffer.assumingMemoryBound(to: UInt8.self)
@@ -96,14 +96,14 @@ actor ScrollMosaic {
             guard shift > 0 else { return offset + sample.length }
             let length = offset + shift + sample.length
             let cross = horizontal ? image.height : image.width
-            guard length <= 60000, length * cross <= 64_000_000 else { throw ShotError("已达到长图尺寸上限，请完成截图。") }
+            guard length <= 60000, length * cross <= 64_000_000 else { throw ShotError(tr("已达到长图尺寸上限，请完成截图。")) }
             // 在重叠区域中部切换帧，保留开头和结尾各一次，跳过固定标题栏。
             let cut = (sample.length + shift) / 2
             guard let part = last.cropping(to: rect(start, cut - start, last)),
                 let bitmap = Artwork.bitmap(part.width, part.height)
-            else { throw ShotError("无法拼接图片。") }
+            else { throw ShotError(tr("无法拼接图片。")) }
             bitmap.draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
-            guard let copy = bitmap.makeImage() else { throw ShotError("无法保存图片片段。") }
+            guard let copy = bitmap.makeImage() else { throw ShotError(tr("无法保存图片片段。")) }
             pieces.append(copy)
             start = cut - shift
             offset += shift
@@ -113,12 +113,12 @@ actor ScrollMosaic {
         return offset + sample.length
     }
     func finish() throws -> CGImage {
-        guard let last, let previous else { throw ShotError("没有可用的截图。") }
+        guard let last, let previous else { throw ShotError(tr("没有可用的截图。")) }
         if pieces.isEmpty { return last }
         let bounds = rect(0, offset + previous.length, last)
         guard let g = Artwork.bitmap(Int(bounds.width), Int(bounds.height)),
             let tail = last.cropping(to: rect(start, previous.length - start, last))
-        else { throw ShotError("无法分配长图内存。") }
+        else { throw ShotError(tr("无法分配长图内存。")) }
         g.translateBy(x: 0, y: bounds.height)
         g.scaleBy(x: 1, y: -1)
         var position = 0
@@ -127,14 +127,14 @@ actor ScrollMosaic {
             g.drawUpright(image, in: rect(position, size, image))
             position += size
         }
-        guard let image = g.makeImage() else { throw ShotError("长图生成失败。") }
+        guard let image = g.makeImage() else { throw ShotError(tr("长图生成失败。")) }
         return image
     }
 }
 
 @MainActor
 final class ScrollCapture: ObservableObject {
-    @Published var status = "准备中…"
+    @Published var status = tr("准备中…")
     @Published var ready = false
     let axis: ScrollAxis
     var done = false
@@ -160,12 +160,12 @@ final class ScrollCapture: ObservableObject {
                         status = "\(length) px"
                         ready = true
                     } else {
-                        status = "未匹配，请稍回滚"
+                        status = tr("未匹配，请稍回滚")
                     }
                 } catch {
                     if !ready { throw error }
                     paused = true
-                    status = "已停止，请完成"
+                    status = tr("已停止，请完成")
                 }
             }
             try await Task.sleep(for: .milliseconds(220))
@@ -179,14 +179,14 @@ struct ScrollControls: View {
     @ObservedObject var session: ScrollCapture
     var body: some View {
         HStack(spacing: 10) {
-            ToolButton(symbol: "xmark", title: "取消") {
+            ToolButton(symbol: "xmark", title: tr("取消")) {
                 session.cancelled = true
                 session.done = true
             }
-            Label(session.axis.rawValue, systemImage: session.axis.symbol)
+            Label(tr(session.axis.rawValue), systemImage: session.axis.symbol)
             Text(session.status).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
             Spacer()
-            Button("完成") { session.done = true }.primaryAction(Theme.accent).disabled(!session.ready)
+            Button(tr("完成")) { session.done = true }.primaryAction(Theme.accent).disabled(!session.ready)
         }.padding(9).frame(width: 364).floatingSurface(Capsule()).preferredColorScheme(.light)
     }
 }

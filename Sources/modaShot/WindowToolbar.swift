@@ -87,15 +87,15 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             }
         }
         switch id {
-        case .shot: set("截图", Mode.shot.symbol)
+        case .shot: set(tr("截图"), Mode.shot.symbol)
         case .gif: set("GIF")
-        case .movie: set("录视频", Mode.video.symbol)
-        case .photoTools: set("识别文字、智能打码与置顶", "text.viewfinder")
-        case .recent: set("最近捕捉与打开图片", "clock.arrow.circlepath")
-        case .copyImage: set("复制", "square.on.square", help: "复制图片　⌘C")
-        case .saveImage: set("保存", help: "保存图片　⌘S，点按箭头选择格式")
-        case .recordAgain: set("重录", "arrow.counterclockwise", help: "重新录制")
-        case .exportClip: set(clip?.clip.mode == .gif ? "导出 GIF" : "导出 MP4", help: "导出选定片段　⌘S")
+        case .movie: set(tr("录视频"), Mode.video.symbol)
+        case .photoTools: set(tr("识别文字、智能打码与置顶"), "text.viewfinder")
+        case .recent: set(tr("最近捕捉与打开图片"), "clock.arrow.circlepath")
+        case .copyImage: set(tr("复制"), "square.on.square", help: tr("复制图片　⌘C"))
+        case .saveImage: set(tr("保存"), help: tr("保存图片　⌘S，点按箭头选择格式"))
+        case .recordAgain: set(tr("重录"), "arrow.counterclockwise", help: tr("重新录制"))
+        case .exportClip: set(clip?.clip.mode == .gif ? tr("导出 GIF") : tr("导出 MP4"), help: tr("导出选定片段　⌘S"))
         default: return nil
         }
         let captureKeys: [NSToolbarItem.Identifier: Shortcut] = [.shot: .screenshot, .gif: .gif, .movie: .movie]
@@ -143,13 +143,13 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         switch NSToolbarItem.Identifier(key) {
         case .shot:
             for scope in Scope.allCases {
-                menu.addItem(MenuAction(scope.rawValue + "截图", scope.symbol) { studio.begin(.shot, scope: scope) })
+                menu.addItem(MenuAction(tr(scope.rawValue + "截图"), scope.symbol) { studio.begin(.shot, scope: scope) })
             }
             for axis in ScrollAxis.allCases {
-                menu.addItem(MenuAction(axis.rawValue + "截图", axis.symbol) { studio.begin(.shot, scroll: axis) })
+                menu.addItem(MenuAction(tr(axis.rawValue + "截图"), axis.symbol) { studio.begin(.shot, scroll: axis) })
             }
         case .saveImage:
-            menu.addItem(.sectionHeader(title: "保存格式"))
+            menu.addItem(.sectionHeader(title: tr("保存格式")))
             for format in [UTType.png, .jpeg, .heic] {
                 let name = (format.preferredFilenameExtension ?? "").uppercased()
                 let action = MenuAction(name) { [weak self] in self?.editor?.format = format }
@@ -158,24 +158,24 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             }
         case .photoTools:
             guard let editor else { return }
-            menu.addItem(MenuAction("识别并复制文字", "text.viewfinder") { editor.scan(redact: false) })
-            menu.addItem(MenuAction("遮挡手机号与邮箱", "eye.slash") { editor.scan(redact: true) })
-            menu.addItem(MenuAction("置顶图片", "pin") { editor.pin() })
+            menu.addItem(MenuAction(tr("识别并复制文字"), "text.viewfinder") { editor.scan(redact: false) })
+            menu.addItem(MenuAction(tr("遮挡手机号与邮箱"), "eye.slash") { editor.scan(redact: true) })
+            menu.addItem(MenuAction(tr("置顶图片"), "pin") { editor.pin() })
         case .recent:
-            menu.addItem(MenuAction("打开图片…", "folder", action: studio.openFile))
-            menu.addItem(MenuAction("从剪贴板打开", "clipboard", action: studio.paste))
+            menu.addItem(MenuAction(tr("打开图片…"), "folder", action: studio.openFile))
+            menu.addItem(MenuAction(tr("从剪贴板打开"), "clipboard", action: studio.paste))
             if !studio.history.isEmpty {
                 menu.addItem(.separator())
-                menu.addItem(.sectionHeader(title: "最近捕捉"))
+                menu.addItem(.sectionHeader(title: tr("最近捕捉")))
                 for entry in studio.history {
                     menu.addItem(MenuAction(entry.name, entry.symbol) { studio.reopen(entry) })
                 }
             }
             menu.addItem(.separator())
-            menu.addItem(MenuAction("打开示例", "photo", action: studio.example))
-            menu.addItem(MenuAction("设置…", "gearshape", action: studio.showSettings))
-            menu.addItem(MenuAction("快捷键…", "keyboard", action: studio.showShortcuts))
-            menu.addItem(MenuAction("使用帮助", "questionmark.circle", action: studio.shortcuts))
+            menu.addItem(MenuAction(tr("打开示例"), "photo", action: studio.example))
+            menu.addItem(MenuAction(tr("设置…"), "gearshape", action: studio.showSettings))
+            menu.addItem(MenuAction(tr("快捷键…"), "keyboard", action: studio.showShortcuts))
+            menu.addItem(MenuAction(tr("使用帮助"), "questionmark.circle", action: studio.shortcuts))
         default: break
         }
     }

@@ -8,18 +8,18 @@ struct ProductLinks: View {
     var body: some View {
         HStack(spacing: 16) {
             Link(destination: Self.website) {
-                Label("官网", systemImage: "globe")
-            }.help("访问 modaShot 官网")
+                Label(tr("官网"), systemImage: "globe")
+            }.help(tr("访问 modaShot 官网"))
             Link(destination: Self.repository) {
                 Label("GitHub", systemImage: "arrow.up.right")
-            }.help("查看 modaShot 开源仓库")
+            }.help(tr("查看 modaShot 开源仓库"))
         }.font(.callout).buttonStyle(.borderless).tint(Theme.accent)
     }
 }
 
 final class StartWindow: NSWindow {
     init(studio: Studio) {
-        let host = NSHostingView(rootView: StartView(studio: studio, keys: studio.keys))
+        let host = NSHostingView(rootView: StartView(studio: studio, keys: studio.keys).appLocale())
         super.init(
             contentRect: CGRect(origin: .zero, size: host.fittingSize),
             styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
@@ -52,15 +52,15 @@ private struct StartView: View {
     var body: some View {
         VStack(spacing: 16) {
             HStack(spacing: 10) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 48, height: 48)
+                Image(nsImage: NSApp.applicationIconImage).resizable().scaledToFit().frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("modaShot").font(.system(size: 23, weight: .semibold, design: .rounded))
+                    BrandName()
                     ProductLinks()
                 }
                 Spacer()
                 Button(action: studio.showSettings) {
                     Image(systemName: "gearshape").font(.title3).frame(width: 30, height: 30)
-                }.buttonStyle(.plain).help("设置").keyboardShortcut(",")
+                }.buttonStyle(.plain).help(tr("设置")).keyboardShortcut(",")
             }
             VStack(spacing: 2) {
                 action(.screenshot, "rectangle.dashed")
@@ -72,12 +72,12 @@ private struct StartView: View {
             }
             Divider()
             HStack {
-                Button("打开图片标注…", systemImage: "folder", action: studio.openFile).keyboardShortcut("o")
+                Button(tr("打开图片标注…"), systemImage: "folder", action: studio.openFile).keyboardShortcut("o")
                 Spacer()
                 if let version = updates.availableVersion {
-                    Button("更新至 \(version)", action: studio.showUpdates)
+                    Button(tr("更新至 %@", version), action: studio.showUpdates)
                 } else {
-                    Button("快捷键", systemImage: "keyboard", action: studio.showShortcuts)
+                    Button(tr("快捷键"), systemImage: "keyboard", action: studio.showShortcuts)
                 }
             }.buttonStyle(.borderless).padding(.horizontal, 6)
         }
@@ -91,7 +91,7 @@ private struct StartView: View {
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: symbol).font(.system(size: 17)).frame(width: 24).foregroundStyle(Theme.accent)
-                Text(shortcut.title).font(.system(size: 14, weight: .medium))
+                Text(shortcut.title).font(.custom("Outfit-Thin_SemiBold", size: 15)).foregroundStyle(Theme.ink)
                 Spacer()
                 Text(keys.hint(shortcut)).foregroundStyle(.secondary)
             }.padding(.horizontal, 12).frame(height: 42).contentShape(Rectangle())

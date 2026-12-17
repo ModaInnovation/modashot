@@ -21,7 +21,7 @@ final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate, SPUUse
     @Published private(set) var canCheck = false
     @Published private(set) var lastCheck: Date?
     @Published private(set) var automatic = false
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? tr("开发版")
 
     var availableVersion: String? {
         if case .available(let version) = phase { return version }
@@ -86,7 +86,7 @@ final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate, SPUUse
                          reply: @escaping (SPUUserUpdateChoice) -> Void) {
         cancellation = nil
         guard !item.isInformationOnlyUpdate else {
-            phase = .failed("请前往 GitHub 发布页查看此版本。")
+            phase = .failed(tr("请前往 GitHub 发布页查看此版本。"))
             reply(.dismiss)
             return
         }
@@ -168,11 +168,14 @@ struct UpdatePreferences: View {
     @ObservedObject var center = UpdateCenter.shared
 
     var body: some View {
-        Section("软件更新") {
+        Section(tr("软件更新")) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("modaShot \(center.version)")
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            BrandName(size: 16)
+                            Text(center.version).foregroundStyle(.secondary).monospacedDigit()
+                        }
                         status.font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
@@ -183,7 +186,7 @@ struct UpdatePreferences: View {
                 }
                 if let reason = center.blocker { Text(reason).font(.caption).foregroundStyle(.secondary) }
             }
-            Toggle("每天自动检测更新", isOn: Binding(get: { center.automatic }, set: center.setAutomatic))
+            Toggle(tr("每天自动检测更新"), isOn: Binding(get: { center.automatic }, set: center.setAutomatic))
             ProductLinks()
         }
     }
@@ -192,16 +195,16 @@ struct UpdatePreferences: View {
         switch center.phase {
         case .idle:
             if let lastCheck = center.lastCheck {
-                Text("上次检测　\(lastCheck.formatted(date: .abbreviated, time: .shortened))")
+                Text(tr("上次检测　%@", lastCheck.formatted(.dateTime.year().month().day().hour().minute().locale(Locale(identifier: AppLocale.shared.language.rawValue)))))
             }
-        case .checking: Text("正在检测更新…")
-        case .current: Label("已是最新版本", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-        case .available(let version): Text("发现新版本 \(version)").foregroundStyle(Theme.accent)
-        case .downloading: Text("正在下载更新…")
-        case .extracting: Text("正在准备安装…")
-        case .ready: Text("更新已就绪")
-        case .installing: Text("正在安装更新…")
-        case .installed: Text("更新已安装")
+        case .checking: Text(tr("正在检测更新…"))
+        case .current: Label(tr("已是最新版本"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+        case .available(let version): Text(tr("发现新版本 %@", version)).foregroundStyle(Theme.accent)
+        case .downloading: Text(tr("正在下载更新…"))
+        case .extracting: Text(tr("正在准备安装…"))
+        case .ready: Text(tr("更新已就绪"))
+        case .installing: Text(tr("正在安装更新…"))
+        case .installed: Text(tr("更新已安装"))
         case .failed(let message): Text(message)
         }
     }
@@ -210,16 +213,16 @@ struct UpdatePreferences: View {
         switch center.phase {
         case .checking, .downloading:
             if center.progress == nil { ProgressView().controlSize(.small) }
-            Button("取消", action: center.cancel)
+            Button(tr("取消"), action: center.cancel)
         case .available, .ready:
-            Button("稍后", action: center.cancel).buttonStyle(.borderless)
-            Button("安装并重启", action: center.install).buttonStyle(.borderedProminent)
+            Button(tr("稍后"), action: center.cancel).buttonStyle(.borderless)
+            Button(tr("安装并重启"), action: center.install).buttonStyle(.borderedProminent)
         case .extracting, .installing:
             if center.progress == nil { ProgressView().controlSize(.small) }
         case .failed:
-            Button("重试", action: center.check).disabled(!center.canCheck)
+            Button(tr("重试"), action: center.check).disabled(!center.canCheck)
         case .idle, .current, .installed:
-            Button("检测更新", action: center.check).disabled(!center.canCheck)
+            Button(tr("检测更新"), action: center.check).disabled(!center.canCheck)
         }
     }
 }

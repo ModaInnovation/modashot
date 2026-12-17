@@ -6,6 +6,8 @@ qa="${MODASHOT_TEST_DIR:-${qa:-$PWD/.build/tests}}"
 mkdir -p "$qa"
 sparkle=$(bash Scripts/sparkle.sh)
 trap 'rm -rf "$sparkle"' EXIT
+ditto Resources/en.lproj "$sparkle/en.lproj"
+ditto Resources/zh-Hans.lproj "$sparkle/zh-Hans.lproj"
 files=()
 for file in Sources/modaShot/*.swift; do
     if [[ "$file" != */main.swift ]]; then

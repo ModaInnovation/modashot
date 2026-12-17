@@ -39,13 +39,22 @@ struct ShotError: LocalizedError {
 enum CaptureName {
     static let standard = "{类型} {日期} {时间}"
     static let tokens = ["{类型}", "{日期}", "{时间}", "{毫秒}"]
+    static let englishTokens = ["{type}", "{date}", "{time}", "{ms}"]
+
+    // 仅转换完整的模板变量，保留用户输入的前后缀。
+    static func template(_ value: String, in language: AppLanguage) -> String {
+        let english = language == .english
+        return zip(tokens, englishTokens).reduce(value) { result, pair in
+            result.replacingOccurrences(of: english ? pair.0 : pair.1, with: english ? pair.1 : pair.0)
+        }
+    }
 
     static func render(_ template: String, kind: String, date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH.mm.ss SSS"
         let values = [kind] + formatter.string(from: date).components(separatedBy: " ")
-        var result = template
+        var result = Self.template(template, in: .chinese)
         for (key, value) in zip(tokens, values) {
             result = result.replacingOccurrences(of: key, with: value)
         }
@@ -99,10 +108,10 @@ struct FrozenFrame {
         let pixels = region.applying(scale).integral
         // 独立拷贝选区，避免小截图在历史记录中一直持有整屏像素。
         guard let part = image.cropping(to: pixels), let context = Artwork.bitmap(part.width, part.height) else {
-            throw ShotError("无法裁切冻结画面。")
+            throw ShotError(tr("无法裁切冻结画面。"))
         }
         context.draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
-        guard let result = context.makeImage() else { throw ShotError("无法生成截图。") }
+        guard let result = context.makeImage() else { throw ShotError(tr("无法生成截图。")) }
         return result
     }
 }
@@ -185,7 +194,7 @@ final class CaptureSegment: NSObject, SCRecordingOutputDelegate, SCStreamDelegat
             try await stream.startCapture()
             if let result {
                 _ = try result.get()
-                throw ShotError("系统已结束本次录制。")
+                throw ShotError(tr("系统已结束本次录制。"))
             }
             started = true
         } catch {
@@ -202,7 +211,7 @@ final class CaptureSegment: NSObject, SCRecordingOutputDelegate, SCStreamDelegat
             do { try await stream.stopCapture() } catch { scheduleFailure(error) }
         }
         if let result { return try result.get() }
-        scheduleFailure(ShotError("系统尚未完成录制文件写入，请检查磁盘空间。"))
+        scheduleFailure(ShotError(tr("系统尚未完成录制文件写入，请检查磁盘空间。")))
         return try await withCheckedThrowingContinuation { waiter = $0 }
     }
 
@@ -257,13 +266,13 @@ struct Clip {
     let name: String
 
     func asset() async throws -> AVAsset {
-        guard let first = files.first else { throw ShotError("没有可用的录制片段。") }
+        guard let first = files.first else { throw ShotError(tr("没有可用的录制片段。")) }
         if files.count == 1 { return AVURLAsset(url: first) }
         let composition = AVMutableComposition()
         for url in files {
             let segment = AVURLAsset(url: url)
             let duration = try await segment.load(.duration)
-            guard duration.isNumeric, duration.seconds > 0 else { throw ShotError("录制片段无法读取。") }
+            guard duration.isNumeric, duration.seconds > 0 else { throw ShotError(tr("录制片段无法读取。")) }
             try await composition.insertTimeRange(
                 CMTimeRange(start: .zero, duration: duration), of: segment, at: composition.duration)
         }
@@ -293,7 +302,7 @@ enum MediaExport {
         let asset = try await clip.asset()
         let duration = try await asset.load(.duration)
         guard from >= 0, to > from, duration.isNumeric, from < duration.seconds else {
-            throw ShotError("请选择有效的时间范围。")
+            throw ShotError(tr("请选择有效的时间范围。"))
         }
         let end = min(duration.seconds, to)
         let trimmed = from > 0.0001 || duration.seconds - end > 0.0001
@@ -308,7 +317,7 @@ enum MediaExport {
             } else {
                 let preset = trimmed ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough
                 guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
-                    throw ShotError("系统无法创建视频导出任务。")
+                    throw ShotError(tr("系统无法创建视频导出任务。"))
                 }
                 let updates = Task {
                     for await state in session.states(updateInterval: 0.2) {
@@ -330,21 +339,21 @@ enum MediaExport {
             let writer = CGImageDestinationCreateWithURL(
                 output as CFURL, UTType.gif.identifier as CFString, count, nil)
         else {
-            throw ShotError("无法创建 GIF 文件。")
+            throw ShotError(tr("无法创建 GIF 文件。"))
         }
         CGImageDestinationSetProperties(
             writer, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
-            throw ShotError("录制文件没有视频轨道。")
+            throw ShotError(tr("录制文件没有视频轨道。"))
         }
         let reader = try AVAssetReader(asset: asset)
         let frames = AVAssetReaderTrackOutput(
             track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
         frames.alwaysCopiesSampleData = false
-        guard reader.canAdd(frames) else { throw ShotError("无法解码视频。") }
+        guard reader.canAdd(frames) else { throw ShotError(tr("无法解码视频。")) }
         reader.add(frames)
         reader.timeRange = range
-        guard reader.startReading() else { throw reader.error ?? ShotError("无法读取录制片段。") }
+        guard reader.startReading() else { throw reader.error ?? ShotError(tr("无法读取录制片段。")) }
         defer { reader.cancelReading() }
         let context = CIContext(options: [.cacheIntermediates: false])
         var next = frames.copyNextSampleBuffer()
@@ -364,7 +373,7 @@ enum MediaExport {
                     let ci = CIImage(cvPixelBuffer: pixel)
                     image = context.createCGImage(ci, from: ci.extent)
                 }
-                guard let image else { throw reader.error ?? ShotError("没有可用的视频画面。") }
+                guard let image else { throw reader.error ?? ShotError(tr("没有可用的视频画面。")) }
                 let tick = 100.0 / Double(fps)
                 let delay = ((Double(index + 1) * tick).rounded() - (Double(index) * tick).rounded()) / 100
                 CGImageDestinationAddImage(
@@ -374,6 +383,6 @@ enum MediaExport {
             if index % 4 == 0 { progress(Double(index + 1) / Double(count)) }
         }
         if let error = reader.error { throw error }
-        guard CGImageDestinationFinalize(writer) else { throw ShotError("GIF 写入失败，请检查可用空间。") }
+        guard CGImageDestinationFinalize(writer) else { throw ShotError(tr("GIF 写入失败，请检查可用空间。")) }
     }
 }

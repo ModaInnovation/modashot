@@ -29,7 +29,7 @@ enum DrawingTool: String, CaseIterable {
         case .crop: "c"
         }
     }
-    var symbol: String {
+    var symbol: String? {
         switch self {
         case .select: "cursorarrow"
         case .pen: "pencil"
@@ -40,7 +40,7 @@ enum DrawingTool: String, CaseIterable {
         case .oval: "circle"
         case .text: "textformat"
         case .number: "1.circle"
-        case .mosaic: "square.grid.3x3.fill"
+        case .mosaic: nil
         case .crop: "crop"
         }
     }
@@ -296,7 +296,7 @@ struct Artwork {
             arrow.color = label.color
             edits.marks = [
                 Mark(tool: .rect, a: CGPoint(x: 1110, y: 436), b: CGPoint(x: 1422, y: 644), ink: frame),
-                Mark(tool: .text, a: CGPoint(x: 877, y: 343), b: .zero, ink: label, text: "湖畔船屋"),
+                Mark(tool: .text, a: CGPoint(x: 877, y: 343), b: .zero, ink: label, text: tr("湖畔船屋")),
                 Mark(tool: .arrow, a: CGPoint(x: 907, y: 389), b: CGPoint(x: 1086, y: 507), ink: arrow),
             ]
         }
@@ -310,7 +310,7 @@ struct Artwork {
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true,
                 ] as CFDictionary)
-        else { throw ShotError("这张图片无法打开，请选择 PNG、JPEG 或其他系统支持的图片。") }
+        else { throw ShotError(tr("这张图片无法打开，请选择 PNG、JPEG 或其他系统支持的图片。")) }
         return image
     }
 
@@ -441,7 +441,7 @@ struct Artwork {
             let size = edits.output.size
             let width = max(1, Int((size.width / scale).rounded()))
             let height = max(1, Int((size.height / scale).rounded()))
-            guard let g = Self.bitmap(width, height) else { throw ShotError("无法缩放图片。") }
+            guard let g = Self.bitmap(width, height) else { throw ShotError(tr("无法缩放图片。")) }
             g.interpolationQuality = .high
             g.translateBy(x: 0, y: CGFloat(height))
             g.scaleBy(x: CGFloat(width) / size.width, y: -CGFloat(height) / size.height)
@@ -449,30 +449,30 @@ struct Artwork {
             defer { NSGraphicsContext.restoreGraphicsState() }
             NSGraphicsContext.current = NSGraphicsContext(cgContext: g, flipped: true)
             draw(in: g)
-            guard let image = g.makeImage() else { throw ShotError("无法生成图片。") }
+            guard let image = g.makeImage() else { throw ShotError(tr("无法生成图片。")) }
             return image
         }
         let rect = edits.output
         if edits.marks.isEmpty && edits.border.index == 0, let cropped = source.cropping(to: edits.crop) {
             return cropped
         }
-        guard let g = Self.bitmap(Int(rect.width), Int(rect.height)) else { throw ShotError("没有足够的内存来处理这张图片。") }
+        guard let g = Self.bitmap(Int(rect.width), Int(rect.height)) else { throw ShotError(tr("没有足够的内存来处理这张图片。")) }
         g.translateBy(x: 0, y: rect.height)
         g.scaleBy(x: 1, y: -1)
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSGraphicsContext.current = NSGraphicsContext(cgContext: g, flipped: true)
         draw(in: g)
-        guard let result = g.makeImage() else { throw ShotError("无法生成图片。") }
+        guard let result = g.makeImage() else { throw ShotError(tr("无法生成图片。")) }
         return result
     }
 
     static func write(_ image: CGImage, to url: URL, type: UTType = .png) throws {
         guard let file = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else {
-            throw ShotError("无法创建图片文件。")
+            throw ShotError(tr("无法创建图片文件。"))
         }
         CGImageDestinationAddImage(file, image, [kCGImageDestinationLossyCompressionQuality: 0.96] as CFDictionary)
-        if !CGImageDestinationFinalize(file) { throw ShotError("图片写入失败，请检查磁盘空间。") }
+        if !CGImageDestinationFinalize(file) { throw ShotError(tr("图片写入失败，请检查磁盘空间。")) }
     }
 }
 

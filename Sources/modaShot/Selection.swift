@@ -40,6 +40,13 @@ final class SelectionSession: ObservableObject {
     }
     let choices: [ScreenshotAction]
     let instantShot: Bool
+    @Published private(set) var hasArea = false
+    var reviewing: Bool { hasArea && scope == .area && mode == .shot && shot.scroll == nil }
+
+    func updateArea(_ rect: CGRect) {
+        let valid = rect.width >= 4 && rect.height >= 4
+        if valid != hasArea { hasArea = valid }
+    }
     private let freezeScreen: Bool
     private var frames: [CGDirectDisplayID: FrozenFrame] = [:]
     private var windowFrames: [CGWindowID: Task<CGImage?, Never>] = [:]
@@ -184,11 +191,13 @@ final class SelectionSession: ObservableObject {
         if active == nil, let view = panels.first?.contentView as? SelectionView { activate(view) }
         if panels.isEmpty {
             cancel()
-            Studio.shared.error(ShotError("找不到可捕捉的显示器。"))
+            Studio.shared.error(ShotError(tr("找不到可捕捉的显示器。")))
         }
     }
-    func activate(_ view: SelectionView) {
+    func activate(_ view: SelectionView, onClick: Bool = false) {
         guard view !== active, !closed else { return }
+        // 鼠标经过另一块屏幕时保留当前选区，按下后才开始重新框选。
+        guard !reviewing || onClick else { return }
         active?.reset()
         active?.bar?.isHidden = true
         active = view
@@ -225,12 +234,12 @@ final class SelectionSession: ObservableObject {
         filter.includeMenuBar = true
         return filter
     }
-    func confirm() {
-        guard let view = active else { return }
+    func confirm(edit: Bool = false) {
+        guard let view = active, !closed, !edit || reviewing else { return }
         if let refresh {
             Task { [weak self] in
                 await refresh.value
-                if !refresh.isCancelled { self?.confirm() }
+                if !refresh.isCancelled { self?.confirm(edit: edit) }
             }
             return
         }
@@ -253,10 +262,10 @@ final class SelectionSession: ObservableObject {
             }
             let filter = displayFilter(view.display)
             let box = scope == .area ? view.selection.integral.intersection(view.bounds) : nil
-            close(source: CaptureSource(filter: filter, region: box, frozen: frame(for: view.display)))
+            close(source: CaptureSource(filter: filter, region: box, frozen: frame(for: view.display)), edit: edit)
         }
     }
-    private func close(source: CaptureSource?) {
+    private func close(source: CaptureSource?, edit: Bool = false) {
         guard !closed else { return }
         closed = true
         clearWindows()
@@ -270,7 +279,9 @@ final class SelectionSession: ObservableObject {
             panel.close()
         }
         panels.removeAll()
-        completion(source, mode, screen, delay, shot)
+        var options = shot
+        if edit { options.action = .annotate }
+        completion(source, mode, screen, delay, options)
     }
 }
 
@@ -301,7 +312,7 @@ final class SelectionView: NSView {
                 placeBar()
                 window?.invalidateCursorRects(for: self)
             }
-        let v = NSHostingView(rootView: controls)
+        let v = NSHostingView(rootView: controls.appLocale())
         v.sizingOptions = []
         v.setFrameSize(v.fittingSize)
         v.isHidden = true
@@ -322,12 +333,24 @@ final class SelectionView: NSView {
         guard let bar else { return }
         let bottom = bounds.height - bar.frame.height - max(26, screen.visibleFrame.minY - screen.frame.minY + 16)
         let top = max(26, screen.frame.maxY - screen.visibleFrame.maxY + 16)
-        let above =
-            selection.maxY > bottom && selection.midY > bounds.midY && selection.minY > top + bar.frame.height
-        let origin = CGPoint(x: bounds.midX - bar.frame.width / 2, y: above ? top : bottom)
+        var origin = CGPoint(x: bounds.midX - bar.frame.width / 2, y: bottom)
+        if session?.reviewing == true {
+            let left = selection.midX - bar.frame.width / 2
+            origin.x = max(12, min(left, bounds.maxX - bar.frame.width - 12))
+            // 下方不足时，给浮在选区上沿的像素尺寸留出空间。
+            let above = selection.minY - 46 - bar.frame.height
+            if selection.maxY + 14 <= bottom {
+                origin.y = selection.maxY + 14
+            } else if above >= top {
+                origin.y = above
+            }
+        } else if selection.maxY > bottom && selection.midY > bounds.midY && selection.minY > top + bar.frame.height {
+            origin.y = top
+        }
         if bar.frame.origin != origin { bar.setFrameOrigin(origin) }
     }
     func reset() {
+        session?.updateArea(.zero)
         drag = nil
         hovered = nil
         selection = .zero
@@ -374,7 +397,7 @@ final class SelectionView: NSView {
     }
     override func mouseDown(with event: NSEvent) {
         guard let session else { return }
-        session.activate(self)
+        session.activate(self, onClick: true)
         cursorPoint = convert(event.locationInWindow, from: nil)
         if session.scope == .window {
             highlight()
@@ -399,6 +422,7 @@ final class SelectionView: NSView {
         guard let drag, let session else { return }
         mouseDragged(with: event)
         self.drag = nil
+        session.updateArea(selection)
         placeBar()
         bar?.isHidden = false
         window?.invalidateCursorRects(for: self)
@@ -446,14 +470,14 @@ final class SelectionView: NSView {
         let label: String
         if session.scope == .area && selection.isEmpty {
             if session.mode == .shot {
-                label = session.instantShot ? "拖动截图　⇧ 保留选区　空格切换窗口　Esc 取消" : "拖动选区　回车截图　空格切换窗口　Esc 取消"
+                label = session.instantShot ? tr("拖动截图　⇧ 保留选区　空格切换窗口　Esc 取消") : tr("拖动选区　回车截图　空格切换窗口　Esc 取消")
             } else {
-                label = "拖动选择录制范围　空格切换窗口　Esc 取消"
+                label = tr("拖动选择录制范围　空格切换窗口　Esc 取消")
             }
         } else if session.scope == .window {
-            label = hovered?.owningApplication?.applicationName ?? "点选一个窗口"
+            label = hovered?.owningApplication?.applicationName ?? tr("点选一个窗口")
         } else if session.scope == .display {
-            label = "点按此屏幕或按回车确认"
+            label = tr("点按此屏幕或按回车确认")
         } else {
             label =
                 "\(Int(selection.width*screen.backingScaleFactor)) × \(Int(selection.height*screen.backingScaleFactor)) px"
@@ -489,67 +513,63 @@ struct CaptureBar: View {
     @AppStorage("systemAudio") var systemAudio = false
     var body: some View {
         HStack(spacing: 8) {
-            ToolButton(symbol: "xmark", title: "取消　Esc", size: 13) { session.cancel() }
-            Menu {
-                ForEach(Mode.allCases, id: \.self) { mode in
-                    Button {
-                        session.mode = mode
-                        session.shot.scroll = nil
-                    } label: {
-                        Label(mode.rawValue, systemImage: mode.symbol)
-                    }
-                }
-            } label: {
-                Label(
-                    session.shot.scroll?.rawValue ?? session.mode.rawValue,
-                    systemImage: session.shot.scroll?.symbol ?? session.mode.symbol)
-            }.menuStyle(.borderlessButton).fixedSize().tint(Color.primary).help("选择捕捉方式")
-            Separator()
-            Picker("捕捉范围", selection: Binding(get: { session.scope }, set: session.select)) {
-                ForEach(Scope.allCases, id: \.self) { scope in
-                    Label(scope.rawValue, systemImage: scope.symbol).tag(scope)
-                }
-            }.labelsHidden().pickerStyle(.segmented).controlSize(.large).fixedSize()
-            Separator()
+            ToolButton(symbol: "xmark", title: tr("取消　Esc"), size: 13) { session.cancel() }
+            if !session.reviewing {
+                Menu {
+                    modes
+                } label: {
+                    Label(
+                        tr(session.shot.scroll?.rawValue ?? session.mode.rawValue),
+                        systemImage: session.shot.scroll?.symbol ?? session.mode.symbol)
+                }.menuStyle(.borderlessButton).fixedSize().tint(Theme.ink).help(tr("选择捕捉方式"))
+                Separator()
+                scopes.labelsHidden().pickerStyle(.segmented).controlSize(.large).fixedSize()
+                Separator()
+            }
             if session.mode == .video {
-                ToolButton(symbol: mic ? "mic.fill" : "mic.slash", title: "麦克风", active: mic) { mic.toggle() }
+                ToolButton(symbol: mic ? "mic.fill" : "mic.slash", title: tr("麦克风"), active: mic) { mic.toggle() }
                 ToolButton(
-                    symbol: systemAudio ? "speaker.wave.2.fill" : "speaker.slash", title: "系统声音",
+                    symbol: systemAudio ? "speaker.wave.2.fill" : "speaker.slash", title: tr("系统声音"),
                     active: systemAudio
                 ) { systemAudio.toggle() }
             }
             Menu {
-                Picker("倒计时", selection: $session.delay) {
-                    Text("立即").tag(0)
-                    Text("3 秒").tag(3)
-                    Text("5 秒").tag(5)
+                if session.reviewing {
+                    Menu(tr("选择捕捉方式")) { modes }
+                    scopes
+                    Divider()
+                }
+                Picker(tr("倒计时"), selection: $session.delay) {
+                    Text(tr("立即")).tag(0)
+                    Text(tr("3 秒")).tag(3)
+                    Text(tr("5 秒")).tag(5)
                 }
                 if session.mode.isMovie {
                     let gif = session.mode == .gif
                     RecordingQuality(gif: gif, fps: gif ? $gifFPS : $videoFPS, size: gif ? $gifSize : $videoSize)
                     Divider()
-                    Toggle("显示指针", isOn: Binding(get: { !hideCursor }, set: { hideCursor = !$0 }))
-                    Toggle("突出显示点击", isOn: $clicks).disabled(hideCursor)
+                    Toggle(tr("显示指针"), isOn: Binding(get: { !hideCursor }, set: { hideCursor = !$0 }))
+                    Toggle(tr("突出显示点击"), isOn: $clicks).disabled(hideCursor)
                 } else {
                     Divider()
-                    Picker("仅本次截图", selection: $session.shot.action) {
+                    Picker(tr("仅本次截图"), selection: $session.shot.action) {
                         ForEach(session.choices, id: \.self) { action in Text(action.title).tag(action) }
                     }.pickerStyle(.inline)
                     if session.scope == .area {
-                        Picker("滚动截图", selection: $session.shot.scroll) {
-                            Text("关闭").tag(ScrollAxis?.none)
+                        Picker(tr("滚动截图"), selection: $session.shot.scroll) {
+                            Text(tr("关闭")).tag(ScrollAxis?.none)
                             ForEach(ScrollAxis.allCases, id: \.self) { axis in
-                                Text(axis.rawValue).tag(Optional(axis))
+                                Text(tr(axis.rawValue)).tag(Optional(axis))
                             }
                         }
                     }
                     if session.scope == .window {
-                        Toggle("窗口阴影", isOn: $session.shot.windowShadow)
-                        Toggle("透明背景", isOn: $session.shot.windowClear)
+                        Toggle(tr("窗口阴影"), isOn: $session.shot.windowShadow)
+                        Toggle(tr("透明背景"), isOn: $session.shot.windowClear)
                     }
-                    Toggle("包含鼠标指针", isOn: $session.shot.includeCursor).disabled(session.shot.scroll != nil)
+                    Toggle(tr("包含鼠标指针"), isOn: $session.shot.includeCursor).disabled(session.shot.scroll != nil)
                     if session.scope != .window {
-                        Toggle("隐藏桌面图标", isOn: $session.shot.hideDesktopIcons)
+                        Toggle(tr("隐藏桌面图标"), isOn: $session.shot.hideDesktopIcons)
                     }
                 }
             } label: {
@@ -557,18 +577,52 @@ struct CaptureBar: View {
                     Image(systemName: "slider.horizontal.3")
                     if session.mode.isMovie {
                         Text("\(session.mode == .gif ? gifFPS : videoFPS) fps")
-                    } else {
+                    } else if !session.reviewing {
                         Text(session.shot.action.title)
                     }
-                    if session.delay > 0 { Text("\(session.delay) 秒") }
+                    if session.delay > 0 { Text(tr("%ld 秒", session.delay)) }
                 }
-            }.menuStyle(.borderlessButton).fixedSize().tint(Color.primary).help("捕捉选项与倒计时")
-            Button {
-                session.confirm()
-            } label: {
-                Text(session.shot.scroll != nil ? "开始拼接" : session.mode == .shot ? "截图" : "开始录制").frame(
-                    minWidth: 52)
+            }.menuStyle(.borderlessButton).fixedSize().tint(Theme.ink)
+                .accessibilityLabel(tr("捕捉选项与倒计时")).help(tr("捕捉选项与倒计时"))
+            if session.reviewing && session.shot.action.destination != .editor {
+                Button(tr("编辑"), systemImage: "pencil") { session.confirm(edit: true) }
+                    .buttonStyle(.borderless).tint(Theme.ink)
+            }
+            Button { session.confirm() } label: {
+                Text(confirmTitle).frame(minWidth: 52)
             }.primaryAction(session.mode.isMovie ? .red : Theme.accent)
+                .disabled(session.scope == .area && !session.hasArea)
         }.padding(9).floatingSurface(Capsule()).environment(\.appearsActive, true).preferredColorScheme(.light)
+    }
+
+    private var modes: some View {
+        ForEach(Mode.allCases, id: \.self) { mode in
+            Button {
+                session.mode = mode
+                session.shot.scroll = nil
+            } label: {
+                Label(tr(mode.rawValue), systemImage: mode.symbol)
+            }
+        }
+    }
+
+    private var scopes: some View {
+        Picker(tr("捕捉范围"), selection: Binding(get: { session.scope }, set: session.select)) {
+            ForEach(Scope.allCases, id: \.self) { scope in
+                Label(tr(scope.rawValue), systemImage: scope.symbol).tag(scope)
+            }
+        }
+    }
+
+    private var confirmTitle: String {
+        if session.mode.isMovie { return tr("开始录制") }
+        if session.shot.scroll != nil { return tr("开始拼接") }
+        guard session.reviewing else { return tr("截图") }
+        switch session.shot.action {
+        case .annotate: return tr("编辑")
+        case .clipboard: return tr("复制")
+        case .file: return tr("保存")
+        default: return session.shot.action.title
+        }
     }
 }

@@ -35,7 +35,7 @@ extension EditorModel {
         canvas?.finishEditing()
         let snapshot = artwork
         busy = true
-        notify("正在识别文字…")
+        notify(tr("正在识别文字…"))
         Task {
             defer { busy = false }
             do {
@@ -43,20 +43,20 @@ extension EditorModel {
                     try TextScan.read(snapshot.render())
                 }.value
                 guard snapshot.edits == edits, canvas?.window != nil else {
-                    notify("画布已更新，请重新识别")
+                    notify(tr("画布已更新，请重新识别"))
                     return
                 }
                 if redact {
                     applyMasks(lines)
                 } else {
                     guard !lines.isEmpty else {
-                        notify("未识别到文字")
+                        notify(tr("未识别到文字"))
                         return
                     }
                     let board = NSPasteboard.general
                     board.clearContents()
                     let text = lines.map(\.text).joined(separator: "\n")
-                    notify(board.setString(text, forType: .string) ? "已复制 \(lines.count) 行文字" : "复制失败")
+                    notify(board.setString(text, forType: .string) ? tr("已复制 %ld 行文字", lines.count) : tr("复制失败"))
                 }
             } catch { Studio.shared.error(error) }
         }
@@ -75,12 +75,12 @@ extension EditorModel {
         }
         let count = next.marks.count - edits.marks.count
         guard count > 0 else {
-            notify("未识别到手机号或邮箱")
+            notify(tr("未识别到手机号或邮箱"))
             return
         }
         choose(.select)
         replace(next)
-        notify("已遮挡 \(count) 行，请核对结果")
+        notify(tr("已遮挡 %ld 行，请核对结果", count))
     }
     func pin() {
         guard !busy else { return }
@@ -147,13 +147,13 @@ struct BackgroundPresets: View {
     }
     var body: some View {
         HStack {
-            Menu("我的预设") {
+            Menu(tr("我的预设")) {
                 ForEach(presets.keys.sorted(), id: \.self) { key in
                     Button(key) { if let style = presets[key] { model.updateBorder(style) } }
                 }
                 if !presets.isEmpty {
                     Divider()
-                    Menu("删除预设") {
+                    Menu(tr("删除预设")) {
                         ForEach(presets.keys.sorted(), id: \.self) { key in Button(key) { update(key, style: nil) }
                         }
                     }
@@ -164,12 +164,12 @@ struct BackgroundPresets: View {
                 naming = true
             } label: {
                 Image(systemName: "plus")
-            }.help("保存背景预设")
-                .alert("保存背景预设", isPresented: $naming) {
-                    TextField("名称", text: $name)
-                    Button("取消", role: .cancel) {}
+            }.help(tr("保存背景预设"))
+                .alert(tr("保存背景预设"), isPresented: $naming) {
+                    TextField(tr("名称"), text: $name)
+                    Button(tr("取消"), role: .cancel) {}
                     let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    Button(presets[title] == nil ? "保存" : "替换") { update(title, style: model.edits.border) }
+                    Button(presets[title] == nil ? tr("保存") : tr("替换")) { update(title, style: model.edits.border) }
                         .disabled(title.isEmpty)
                 }
         }
@@ -186,14 +186,14 @@ struct PinView: View {
             .overlay(alignment: .bottom) {
                 if hover {
                     HStack(spacing: 5) {
-                        ToolButton(symbol: "minus.magnifyingglass", title: "缩小") {
+                        ToolButton(symbol: "minus.magnifyingglass", title: tr("缩小")) {
                             pin.zoom = max(0.25, pin.zoom / 1.2)
                         }
-                        ToolButton(symbol: "plus.magnifyingglass", title: "放大") {
+                        ToolButton(symbol: "plus.magnifyingglass", title: tr("放大")) {
                             pin.zoom = min(4, pin.zoom * 1.2)
                         }
-                        Slider(value: $pin.opacity, in: 0.25...1).frame(width: 60).help("透明度")
-                        ToolButton(symbol: "xmark", title: "取消置顶") { pin.close() }
+                        Slider(value: $pin.opacity, in: 0.25...1).frame(width: 60).help(tr("透明度"))
+                        ToolButton(symbol: "xmark", title: tr("取消置顶")) { pin.close() }
                     }.padding(4).floatingSurface(Capsule()).padding(6)
                 }
             }.onHover { hover = $0 }

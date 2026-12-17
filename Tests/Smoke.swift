@@ -53,7 +53,7 @@ struct Smoke {
         let keys = studio.keys
         let menu = NSMenu()
         studio.menuNeedsUpdate(menu)
-        let index = menu.indexOfItem(withTitle: "快捷键…")
+        let index = menu.indexOfItem(withTitle: tr("快捷键…"))
         try check(index >= 0, "菜单栏缺少快捷键入口。")
         menu.performActionForItem(at: index)
         try check(window.settings.page == .shortcuts, "快捷键入口打开了错误的设置页。")
@@ -87,7 +87,7 @@ struct Smoke {
         try check(GlobalKeys(defaults: defaults).bindings[.window] == assigned, "快捷键未保存。")
         keys.editing = .display
         press(kVK_ANSI_J, "j")
-        try check(keys.bindings[.display] == nil && keys.message.contains("窗口截图"), "重复快捷键未拦截。")
+        try check(keys.bindings[.display] == nil && keys.message.contains(Shortcut.window.title), "重复快捷键未拦截。")
         press(kVK_Escape, "", flags: [])
         try check(keys.editing == nil, "取消录入失败。")
         let reserved = KeyCombo(code: UInt32(kVK_ANSI_K), modifiers: assigned.modifiers, name: "K")
@@ -114,6 +114,117 @@ struct Smoke {
         try Artwork.write(try await ownSource(window).screenshot(), to: url("recording-settings.png"))
         window.select(.screenshot)
         print("快捷键注册、冲突、持久化、清除和恢复默认检查通过")
+    }
+
+    @MainActor static func checkLanguage() throws {
+        let suite = "modaShot.language." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let locale = AppLocale(defaults: defaults)
+        try check(locale.preference == .system, "语言应默认跟随系统。")
+        try check(AppLanguage.system.resolved(preferences: ["zh-Hans-CN", "en"]) == .chinese,
+                  "系统中文未匹配。")
+        try check(AppLanguage.system.resolved(preferences: ["fr", "en-GB", "zh"]) == .english,
+                  "未按系统语言顺序匹配。")
+        locale.preference = .english
+        try check(locale.string("保留选区") == "Keep Selection" && locale.string("马赛克") == "Pixelate",
+                  "英文资源缺失或未加载。")
+        let captureNames = Scope.allCases.map(\.rawValue) + ScrollAxis.allCases.map(\.rawValue)
+        let menuKeys = captureNames + captureNames.map { $0 + "截图" } + Mode.allCases.map(\.rawValue)
+        let toolKeys = DrawingTool.allCases.map(\.rawValue) + AnnotationFont.allCases.map(\.rawValue)
+        let styleKeys = ArrowShape.allCases.map { $0.rawValue + "箭头" }
+        for key in menuKeys + toolKeys + styleKeys + SettingsPage.allCases.map(\.rawValue) {
+            try check(locale.string(key) != key, "缺少英文文案：" + key)
+        }
+        try check(AppLocale(defaults: defaults).language == .english, "语言偏好未持久化。")
+        locale.preference = .chinese
+        try check(locale.string("保留选区") == "保留选区", "未恢复中文。")
+        print("系统语言匹配、英文资源、切换和持久化通过")
+    }
+
+    @MainActor static func checkSelectionReview() async throws {
+        let content = try await SCShareableContent.currentProcess
+        guard let screen = NSScreen.main,
+            let display = content.displays.first(where: { $0.displayID == screen.displayID })
+        else { throw ShotError("未找到选区测试屏幕。") }
+        let suite = "modaShot.selection." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = ScreenshotSettings(defaults: defaults)
+        try check(prefs.instantShot, "默认应松手截图。")
+        prefs.instantShot = false
+        prefs.action = ScreenshotAction(destination: .stay, copies: true, saves: true)
+        var results: [(CGRect?, ScreenshotAction)] = []
+        func picker(_ mode: Mode = .shot) -> (SelectionSession, SelectionView) {
+            let session = SelectionSession(
+                mode: mode, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)
+            ) { source, _, _, _, shot in results.append((source?.region, shot.action)) }
+            let view = SelectionView(session: session, display: display, screen: screen)
+            session.activate(view)
+            return (session, view)
+        }
+        func drag(_ view: SelectionView, _ start: CGPoint, _ end: CGPoint, shift: Bool = false) {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+                let point = type == .leftMouseDown ? start : end
+                let event = NSEvent.mouseEvent(
+                    with: type, location: view.convert(point, to: nil), modifierFlags: shift ? .shift : [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
+                    eventNumber: 1, clickCount: 1, pressure: 1)!
+                switch type {
+                case .leftMouseDown: view.mouseDown(with: event)
+                case .leftMouseDragged: view.mouseDragged(with: event)
+                default: view.mouseUp(with: event)
+                }
+            }
+        }
+        func key(_ view: SelectionView, _ code: Int) {
+            view.keyDown(with: NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false,
+                keyCode: UInt16(code))!)
+        }
+        let start = CGPoint(x: 80, y: 90)
+        let end = CGPoint(x: 300, y: 220)
+        let (review, view) = picker()
+        drag(view, start, start)
+        try check(!review.reviewing && results.isEmpty, "空选区不能进入编辑。")
+        drag(view, start, end)
+        try check(review.reviewing && results.isEmpty, "松手后应保留选区。")
+        drag(view, CGPoint(x: 110, y: 120), CGPoint(x: 130, y: 140))
+        drag(view, CGPoint(x: 320, y: 240), CGPoint(x: 350, y: 270))
+        key(view, kVK_RightArrow)
+        let expected = CGRect(x: 101, y: 110, width: 250, height: 160)
+        try check(view.selection == expected && results.isEmpty, "拖移、缩放或键盘微调有误。")
+        review.confirm(edit: true)
+        review.confirm()
+        try check(results.count == 1 && results[0].0 == expected && results[0].1 == .annotate,
+                  "编辑应仅提交一次调整后的选区。")
+        let (regular, next) = picker()
+        let corner = CGPoint(x: next.bounds.maxX - 5, y: next.bounds.maxY - 5)
+        drag(next, corner.offset(-140, -100), corner)
+        guard let bar = next.bar else { throw ShotError("保留选区后缺少操作栏。") }
+        try check(!bar.isHidden && next.bounds.contains(bar.frame) && bar.frame.maxY <= next.selection.minY - 36,
+                  "贴近右下角时，操作栏应在选区和尺寸标签上方。")
+        key(next, kVK_Return)
+        try check(results.count == 2 && results[1].1 == prefs.action && regular.shot.action == prefs.action,
+                  "一次编辑不应改变回车或默认输出。")
+        prefs.instantShot = true
+        let (instant, immediate) = picker()
+        drag(immediate, start, end)
+        try check(instant.instantShot && results.count == 3, "松手截图未生效。")
+        let (temporary, held) = picker()
+        drag(held, start, end, shift: true)
+        try check(temporary.reviewing && results.count == 3, "按住 Shift 应临时保留选区。")
+        key(held, kVK_Escape)
+        try check(results.count == 4 && results[3].0 == nil, "取消后仍有截图。")
+        let (movie, recording) = picker(.video)
+        drag(recording, start, end)
+        try check(!movie.reviewing && results.count == 4, "录制不应进入截图编辑。")
+        movie.mode = .shot
+        movie.shot.scroll = .right
+        movie.confirm(edit: true)
+        try check(!movie.reviewing && results.count == 4, "滚动截图不应进入单帧编辑。")
+        print("选区保留、移动、缩放、微调、编辑、回车、取消与模式切换通过")
     }
 
     @MainActor static func checkGeneral(_ input: CGImage, defaults: UserDefaults) throws {
@@ -144,6 +255,10 @@ struct Smoke {
         prefs.hideDesktopIcons = true
         prefs.nameTemplate = "../测试:{类型}_{日期}_{时间}_{毫秒}"
         let name = prefs.fileName("动图", date: date)
+        let english = CaptureName.template(prefs.nameTemplate, in: .english)
+        try check(english == "../测试:{type}_{date}_{time}_{ms}", "模板转换修改了自定义内容。")
+        try check(CaptureName.template(english, in: .chinese) == prefs.nameTemplate &&
+                  CaptureName.render(english, kind: "动图", date: date) == name, "中英文模板结果不一致。")
         try check(name.hasPrefix("-测试-动图_") && name.hasSuffix("_125") && !name.contains("/"), "命名变量或路径过滤错误。")
         let long = CaptureName.render(String(repeating: "长名称", count: 100), kind: "截屏", date: date)
         try check(long.utf8.count <= 220 && !long.isEmpty, "文件名过长。")
@@ -237,11 +352,11 @@ struct Smoke {
         studio.showStart()
         let starters = NSApp.windows.filter { $0 is StartWindow && $0.isVisible }
         try check(starters.count == 1, "启动窗口未显示或重复打开。")
-        try check(menu.item(withTitle: "modaShot 官网") != nil && menu.item(withTitle: "GitHub 仓库") != nil,
+        try check(menu.item(withTitle: tr("modaShot 官网")) != nil && menu.item(withTitle: tr("GitHub 仓库")) != nil,
                   "菜单栏缺少官网或 GitHub 入口。")
         try await Task.sleep(for: .milliseconds(250))
         try Artwork.write(try await ownSource(starters[0]).screenshot(), to: url("start.png"))
-        let updateIndex = menu.indexOfItem(withTitle: "检测更新")
+        let updateIndex = menu.indexOfItem(withTitle: tr("检测更新"))
         try check(updateIndex >= 0, "菜单栏缺少检测更新。")
         menu.performActionForItem(at: updateIndex)
         try check(prefs.page == .general && !starters[0].isVisible && NSApp.modalWindow == nil, "未进入应用内更新。")
@@ -254,7 +369,7 @@ struct Smoke {
         center.cancel()
         try check(cancelled && center.progress == nil && center.phase == .idle, "取消更新后状态异常。")
         prefs.page = .screenshot
-        let settingsIndex = menu.indexOfItem(withTitle: "设置…")
+        let settingsIndex = menu.indexOfItem(withTitle: tr("设置…"))
         try check(settingsIndex >= 0, "菜单栏没有设置入口。")
         menu.performActionForItem(at: settingsIndex)
         try check(NSApp.windows.contains { $0 is SettingsWindow && $0.isVisible }, "设置菜单没有打开窗口。")
@@ -275,7 +390,7 @@ struct Smoke {
         func capture() {
             studio.presentScreenshot(entry, image: input, screen: screen, action: prefs.action, pasteboard: board)
         }
-        guard let actions = menu.item(withTitle: "截图后")?.submenu else { throw ShotError("缺少截图后菜单。") }
+        guard let actions = menu.item(withTitle: tr("截图后"))?.submenu else { throw ShotError("缺少截图后菜单。") }
         actions.performActionForItem(at: actions.indexOfItem(withTitle: ScreenshotAction.clipboard.title))
         capture()
         try check(prefs.action == .clipboard && studio.preview == nil, "仅复制模式弹出了浮窗。")
@@ -571,6 +686,11 @@ struct Smoke {
 
     @MainActor static func run() async throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try checkLanguage()
+        if !CommandLine.arguments.contains("--ci") {
+            try await checkSelectionReview()
+            if CommandLine.arguments.contains("--selection") { return }
+        }
         try await checkCaptureSounds()
         NSApp.applicationIconImage = NSImage(contentsOfFile: "Resources/modaShot.png")
         let icon = Studio.shared.statusIcon()

@@ -15,20 +15,22 @@ struct OutputSettings: View {
     @ObservedObject var settings: ScreenshotSettings
     var body: some View {
         Form {
-            Section("截图分辨率") {
-                resolution("复制", $settings.output.copyAtOne)
-                resolution("保存与拖出", $settings.output.saveAtOne)
+            Section(tr("截图分辨率")) {
+                resolution(tr("复制"), $settings.output.copyAtOne)
+                resolution(tr("保存与拖出"), $settings.output.saveAtOne)
             }
-            Section("截图原图历史") {
-                Picker("保留时间", selection: $settings.output.days) {
-                    Text("仅本次运行").tag(0)
-                    ForEach([1, 7, 14, 30, 90], id: \.self) { Text("\($0) 天").tag($0) }
+            Section(tr("截图原图历史")) {
+                Picker(tr("保留时间"), selection: $settings.output.days) {
+                    Text(tr("仅本次运行")).tag(0)
+                    ForEach([1, 7, 14, 30, 90], id: \.self) { days in
+                        Text(days == 1 ? tr("1 天") : tr("%ld 天", days)).tag(days)
+                    }
                 }
-                Picker("最多保留", selection: $settings.output.count) {
-                    ForEach([10, 25, 50, 100, 200], id: \.self) { Text("\($0) 张").tag($0) }
+                Picker(tr("最多保留"), selection: $settings.output.count) {
+                    ForEach([10, 25, 50, 100, 200], id: \.self) { Text(tr("%ld 张", $0)).tag($0) }
                 }
                 if settings.output.days > 0 {
-                    Picker("空间上限", selection: $settings.output.megabytes) {
+                    Picker(tr("空间上限"), selection: $settings.output.megabytes) {
                         ForEach([128, 256, 512, 1024, 2048], id: \.self) { Text("\($0) MB").tag($0) }
                     }
                 }
@@ -37,7 +39,7 @@ struct OutputSettings: View {
     }
     private func resolution(_ title: String, _ binding: Binding<Bool>) -> some View {
         Picker(title, selection: binding) {
-            Text("原始像素").tag(false)
+            Text(tr("原始像素")).tag(false)
             Text("1×").tag(true)
         }.pickerStyle(.segmented)
     }
