@@ -28,9 +28,13 @@ icons="$work/modaShot.iconset"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$icons"
 trap 'rm -rf "$work" "$sparkle"' EXIT
 
-swiftc -O -whole-module-optimization -target arm64-apple-macos15.0 -swift-version 5 \
-    -F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
-    Sources/modaShot/*.swift -o "$app/Contents/MacOS/modaShot"
+executable="$app/Contents/MacOS/modaShot"
+if [[ -n "${MODASHOT_PREBUILT:-}" ]]; then
+    [[ $(lipo -archs "$MODASHOT_PREBUILT") == arm64 ]]
+    install -m 755 "$MODASHOT_PREBUILT" "$executable"
+else
+    bash Scripts/compile.sh "$sparkle" "$executable"
+fi
 for size in 16 32 128 256 512; do
     sips -s format png -z "$size" "$size" Resources/modaShot.png --out "$icons/icon_${size}x${size}.png" >/dev/null
     sips -s format png -z "$((size * 2))" "$((size * 2))" Resources/modaShot.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null

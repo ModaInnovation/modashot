@@ -12,7 +12,8 @@ for file in Sources/modaShot/*.swift; do
         files+=("$file")
     fi
 done
-swiftc -target arm64-apple-macos15.0 -parse-as-library -F "$sparkle" -framework Sparkle \
+swiftc -whole-module-optimization -num-threads 3 -target arm64-apple-macos15.0 \
+    -parse-as-library -F "$sparkle" -framework Sparkle \
     -Xlinker -rpath -Xlinker "$sparkle" \
     "${files[@]}" Tests/Smoke.swift Tests/Professional.swift -o "$sparkle/Smoke"
 "$sparkle/Smoke" "$qa/proof" "$@"

@@ -5,20 +5,32 @@ on:
     branches: ['**']
     tags: ['v*.*.*']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+  MODASHOT_PREBUILT: ${{ github.workspace }}/.build/bin/modaShot
 
 jobs:
   ci:
-    runs-on: macos-26
+    if: github.ref_type != 'tag'
+    runs-on: macos-15
+    concurrency:
+      group: ci-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: true
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: 运行无需屏幕录制权限的测试
-        run: Tests/run.sh --ci
+      - name: 并行测试和编译，手动演练时优先复用主分支产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash Scripts/ci-prepare.sh ${{ github.event_name == 'workflow_dispatch' && '--reuse' || '' }}
       - name: 使用临时签名验证打包
         env:
           MODASHOT_SIGNING_DIR: ${{ runner.temp }}/ci-signing
@@ -26,11 +38,19 @@ jobs:
           ./setup-signing.sh
           bash Scripts/runner-signing.sh
           ./build.sh
+      - name: 保存通过验证的主分支程序
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: modashot-arm64
+          path: ${{ env.MODASHOT_PREBUILT }}
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
 
   release:
-    needs: ci
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository_id == '1500125019'
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 20
     environment: macos-release
     concurrency:
@@ -38,6 +58,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
+      actions: read
     env:
       GH_REPO: ${{ github.repository }}
       MODASHOT_SIGNING_DIR: ${{ github.workspace }}/.build/signing
@@ -55,6 +76,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_REF}^{commit}")"
           gh release download --pattern appcast.xml --dir "$RUNNER_TEMP"
           bash Scripts/release-version.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/appcast.xml"
+      - name: 校验同一提交的主分支产物，未命中时重新测试和编译
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash Scripts/ci-prepare.sh --reuse
       - name: 准备签名身份
         env:
           KEYCHAIN_BASE64: ${{ secrets.MODASHOT_KEYCHAIN_BASE64 }}
