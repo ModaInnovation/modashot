@@ -263,31 +263,43 @@ struct SettingsView: View {
 
 struct GeneralPreferences: View {
     @ObservedObject var settings: ScreenshotSettings
-    @ViewState private var loginStatus = SMAppService.mainApp.status
+    private static let loginService: SMAppService? = {
+        guard Bundle.main.bundleIdentifier == "com.modashot.capture",
+            Bundle.main.bundleURL.lastPathComponent == "modaShot.app"
+        else { return nil }
+        return SMAppService.mainApp
+    }()
+    @ViewState private var loginStatus = Self.loginService?.status
     @ViewState private var loginError = ""
     @ViewState private var confirmingReset = false
 
     private func updateLogin(_ enabled: Bool) {
+        guard let service = Self.loginService else { return }
         loginError = ""
         do {
-            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            if enabled { try service.register() } else { try service.unregister() }
         } catch {
             loginError = error.localizedDescription
         }
-        loginStatus = SMAppService.mainApp.status
+        loginStatus = service.status
     }
 
     var body: some View {
         Form {
             Section {
                 Toggle("登录时启动 modaShot", isOn: Binding(get: { loginStatus == .enabled }, set: updateLogin))
-                    .disabled(loginStatus == .requiresApproval)
+                    .disabled(loginStatus == nil || loginStatus == .requiresApproval)
+                if loginStatus == nil {
+                    Text("请从应用程序文件夹打开 modaShot.app。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if loginStatus == .requiresApproval || !loginError.isEmpty {
                     LabeledContent(loginStatus == .requiresApproval ? "等待系统批准" : loginError) {
                         Button("打开登录项…") { SMAppService.openSystemSettingsLoginItems() }
                     }
                 }
             }
+            UpdatePreferences()
             Section("标注") {
                 Picker("默认标注工具", selection: $settings.firstTool) {
                     ForEach(DrawingTool.allCases, id: \.self) { tool in Text(tool.rawValue).tag(tool) }
@@ -330,7 +342,7 @@ struct GeneralPreferences: View {
             }
         }.formStyle(.grouped).toggleStyle(.switch)
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                loginStatus = SMAppService.mainApp.status
+                loginStatus = Self.loginService?.status
             }
     }
 }

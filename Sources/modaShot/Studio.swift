@@ -135,6 +135,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         menuBar.addItem(editItem)
         NSApp.mainMenu = menuBar
         keys.start()
+        UpdateCenter.shared.start()
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification,
             object: nil)
@@ -225,6 +226,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         preferences.keyEquivalent = ","
         menu.addItem(preferences)
         item("快捷键…", "keyboard", nil, showShortcuts)
+        item("检测更新", "arrow.triangle.2.circlepath", nil, UpdateCenter.shared.check)
         item("使用帮助", "questionmark.circle", nil, shortcuts)
         item("退出 modaShot", "power") { NSApp.terminate(nil) }
     }
@@ -550,6 +552,17 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         return true
     }
     func markExported(_ clip: Clip) { unsaved.subtract(clip.files) }
+    var updateBlocker: String? {
+        if recorder != nil || selection != nil || loading != nil { return "请先结束捕捉，再安装更新。" }
+        if savingScreenshots > 0 || windows.contains(where: { $0.clip?.progress != nil || $0.editor?.busy == true }) {
+            return "请等待保存或导出完成，再安装更新。"
+        }
+        if !unsaved.isEmpty { return "请先导出录制，再安装更新。" }
+        if windows.contains(where: { $0.editor?.hasPendingEdits == true }) {
+            return "请保存标注或关闭编辑窗口，再安装更新。"
+        }
+        return nil
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if recorder != nil {
             recorder?.stop()

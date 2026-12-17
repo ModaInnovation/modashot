@@ -76,6 +76,8 @@ final class EditorModel: ObservableObject {
     let name: String
     let onChange: (Edits) -> Void
     @Published private(set) var edits: Edits
+    var savedEdits: Edits
+    var hasPendingEdits: Bool { edits != savedEdits || canvas?.isEditingText == true }
     @Published var tool: DrawingTool = .arrow
     @Published var selection: Int?
     @Published var cropping: CGRect?
@@ -102,6 +104,7 @@ final class EditorModel: ObservableObject {
     ) {
         source = art.source
         edits = art.edits
+        savedEdits = art.edits
         self.name = name
         self.onChange = onChange
         self.settings = settings
@@ -247,6 +250,7 @@ final class DrawingView: NSView, NSTextFieldDelegate {
     private var spaceDown = false
     private var boxDrag: BoxDrag?
     private var originalBox: CGRect?
+    var isEditingText: Bool { editing != nil }
     private var editing: (field: NSTextField, point: CGPoint, index: Int?)?
     private var cachedTool: DrawingTool?
 

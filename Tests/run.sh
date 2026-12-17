@@ -4,11 +4,15 @@ cd "$(dirname "$0")/.."
 qa=$(git config --local --get modashot.testDir 2>/dev/null || true)
 qa="${MODASHOT_TEST_DIR:-${qa:-$PWD/.build/tests}}"
 mkdir -p "$qa"
+sparkle=$(bash Scripts/sparkle.sh)
+trap 'rm -rf "$sparkle"' EXIT
 files=()
 for file in Sources/modaShot/*.swift; do
     if [[ "$file" != */main.swift ]]; then
         files+=("$file")
     fi
 done
-swiftc -target arm64-apple-macos15.0 -parse-as-library "${files[@]}" Tests/Smoke.swift Tests/Professional.swift -o "$qa/Smoke"
-"$qa/Smoke" "$qa/proof"
+swiftc -target arm64-apple-macos15.0 -parse-as-library -F "$sparkle" -framework Sparkle \
+    -Xlinker -rpath -Xlinker "$sparkle" \
+    "${files[@]}" Tests/Smoke.swift Tests/Professional.swift -o "$sparkle/Smoke"
+"$sparkle/Smoke" "$qa/proof"

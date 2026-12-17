@@ -21,13 +21,15 @@ if [[ -z "${MODASHOT_SIGN_IDENTITY:-}" ]]; then
 fi
 mkdir -p "$output_dir" .build
 work=$(mktemp -d .build/package.XXXXXX)
+sparkle=$(bash Scripts/sparkle.sh)
 stage="$work/disk"
 app="$stage/modaShot.app"
 icons="$work/modaShot.iconset"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$icons"
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work" "$sparkle"' EXIT
 
 swiftc -O -whole-module-optimization -target arm64-apple-macos15.0 -swift-version 5 \
+    -F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     Sources/modaShot/*.swift -o "$app/Contents/MacOS/modaShot"
 for size in 16 32 128 256 512; do
     sips -s format png -z "$size" "$size" Resources/modaShot.png --out "$icons/icon_${size}x${size}.png" >/dev/null
@@ -38,9 +40,13 @@ cp -X Resources/Info.plist "$app/Contents/Info.plist"
 cp -X Resources/Lago.jpg "$app/Contents/Resources/"
 # 在输出目录暂存签名，避免云盘的 Finder 元数据进入应用包。
 assembled=$(mktemp -d "$output_dir/.package.XXXXXX")
-trap 'rm -rf "$work" "$assembled"' EXIT
+trap 'rm -rf "$work" "$assembled" "$sparkle"' EXIT
 ditto --noextattr --norsrc "$app" "$assembled/modaShot.app"
 app="$assembled/modaShot.app"
+mkdir -p "$app/Contents/Frameworks"
+ditto --noextattr --norsrc --arch arm64 "$sparkle/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
+cp -X "$sparkle/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
+codesign --verify --strict --deep "$app/Contents/Frameworks/Sparkle.framework"
 if [[ -n "${MODASHOT_SIGN_IDENTITY:-}" ]]; then
     codesign --force --options runtime --timestamp --sign "$MODASHOT_SIGN_IDENTITY" "$app"
 else
@@ -51,7 +57,7 @@ else
     )
     codesign --verify --strict -R="$requirement" "$app"
 fi
-codesign --verify --strict "$app"
+codesign --verify --strict --deep "$app"
 ln -s /Applications "$assembled/Applications"
 version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
 name="modaShot-$version-arm64.dmg"

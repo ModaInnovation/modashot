@@ -173,6 +173,7 @@ extension EditorModel {
             do {
                 try await ImageActions.save(
                     snapshot, to: url, type: type, scale: settings?.output.saveAtOne == true ? sourceScale : 1)
+                savedEdits = snapshot.edits
                 notify("已保存 \(url.lastPathComponent)")
             } catch { Studio.shared.error(error) }
         }

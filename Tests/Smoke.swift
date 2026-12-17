@@ -212,6 +212,7 @@ struct Smoke {
         try check(prefs.action == .copyAndPreview, "旧版自动复制设置丢失。")
         let menu = NSMenu()
         studio.menuNeedsUpdate(menu)
+        try check(menu.indexOfItem(withTitle: "检测更新") >= 0, "菜单栏缺少检测更新。")
         let settingsIndex = menu.indexOfItem(withTitle: "设置…")
         try check(settingsIndex >= 0, "菜单栏没有设置入口。")
         menu.performActionForItem(at: settingsIndex)
@@ -396,6 +397,13 @@ struct Smoke {
             studio.preview == nil
         else { throw ShotError("截图后直接标注失败。") }
         try check(editor.editor?.tool == .mosaic && editor.editor?.format == .jpeg, "打开标注没有使用偏好设置。")
+        if let model = editor.editor {
+            try check(studio.updateBlocker == nil, "无改动时阻止了更新。")
+            model.put(Mark(tool: .rect, a: .zero, b: CGPoint(x: 80, y: 80), ink: Ink(.rect)))
+            try check(studio.updateBlocker != nil, "更新可能中断未保存的标注。")
+            model.undo()
+            try check(studio.updateBlocker == nil, "撤销后仍阻止更新。")
+        }
         editor.close()
         print("截图设置、菜单、偏好迁移、剪贴板及标注检查通过")
     }
