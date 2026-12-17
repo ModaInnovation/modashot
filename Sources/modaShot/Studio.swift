@@ -63,6 +63,7 @@ final class MenuAction: NSMenuItem {
 final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     static let shared = Studio()
     let settings: ScreenshotSettings
+    private var startWindow: StartWindow?
     private var settingsWindow: SettingsWindow?
     private var restoreSettings = false
     let keys: GlobalKeys
@@ -139,7 +140,11 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification,
             object: nil)
-        if !didOpen && !UserDefaults.standard.bool(forKey: "didShowExample") { example() }
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let launchType = event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
+        if !didOpen && launchType != keyAELaunchedAsLogInItem && launchType != keyAELaunchedAsServiceItem {
+            showStart()
+        }
     }
     func statusIcon() -> NSImage {
         let icon = NSImage(size: NSSize(width: 20, height: 20), flipped: true) { _ in
@@ -221,17 +226,33 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             menu.addItem(recent)
         }
         menu.addItem(.separator())
-        item("打开 modaShot", "viewfinder", nil, bringBack)
+        item("打开 modaShot", "viewfinder", nil, showStart)
         let preferences = MenuAction("设置…", "gearshape", action: showSettings)
         preferences.keyEquivalent = ","
         menu.addItem(preferences)
         item("快捷键…", "keyboard", nil, showShortcuts)
-        item("检测更新", "arrow.triangle.2.circlepath", nil, UpdateCenter.shared.check)
+        let updateTitle = UpdateCenter.shared.availableVersion.map { "更新至 \($0)…" } ?? "检测更新"
+        item(updateTitle, "arrow.triangle.2.circlepath", nil, showUpdates)
         item("使用帮助", "questionmark.circle", nil, shortcuts)
         item("退出 modaShot", "power") { NSApp.terminate(nil) }
     }
+    func showStart() {
+        guard recorder == nil, selection == nil, loading == nil else { return }
+        let window = startWindow ?? StartWindow(studio: self)
+        startWindow = window
+        window.delegate = self
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+    func showUpdates() {
+        showSettings()
+        settingsWindow?.select(.general)
+        UpdateCenter.shared.check()
+    }
     func showSettings() {
         guard recorder == nil, selection == nil, loading == nil else { return }
+        startWindow?.close()
         let window = settingsWindow ?? SettingsWindow(settings: settings, keys: keys)
         window.delegate = self
         settingsWindow = window
@@ -289,10 +310,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         if let window = windows.last {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
-        } else if let entry = history.first {
-            reopen(entry)
+        } else if settingsWindow != nil {
+            showSettings()
         } else {
-            example()
+            showStart()
         }
     }
     private func show<V: View>(
@@ -319,6 +340,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         win.clip = clip
         win.configureToolbar()
         win.delegate = self
+        startWindow?.close()
         windows.append(win)
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
@@ -334,6 +356,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         return true
     }
     func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? StartWindow, window === startWindow {
+            startWindow = nil
+            return
+        }
         if let window = notification.object as? SettingsWindow, window === settingsWindow {
             keys.cancel()
             settingsWindow = nil
@@ -395,7 +421,6 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                     show(
                         EditorView(model: editor), entry: entry, size: CGSize(width: 1220, height: 736),
                         minimum: CGSize(width: 900, height: 540), editor: editor)
-                    if photo.isExample { UserDefaults.standard.set(true, forKey: "didShowExample") }
                 } catch { self.error(error) }
             }
         case .recording(let clip):
@@ -600,6 +625,7 @@ extension Studio {
             permission(mic: false)
             return
         }
+        startWindow?.close()
         for card in previews { card.panel?.orderOut(nil) }
         keys.cancel()
         previousApp = NSWorkspace.shared.frontmostApplication

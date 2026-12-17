@@ -1,0 +1,92 @@
+import AppKit
+import SwiftUI
+
+final class StartWindow: NSWindow {
+    init(studio: Studio) {
+        let host = NSHostingView(rootView: StartView(studio: studio, keys: studio.keys))
+        super.init(
+            contentRect: CGRect(origin: .zero, size: host.fittingSize),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
+        title = "modaShot"
+        titleVisibility = .hidden
+        titlebarAppearsTransparent = true
+        isMovableByWindowBackground = true
+        isReleasedWhenClosed = false
+        appearance = NSAppearance(named: .aqua)
+        backgroundColor = .white
+        contentView = host
+        center()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+            event.charactersIgnoringModifiers == "w" {
+            performClose(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+private struct StartView: View {
+    let studio: Studio
+    @ObservedObject var keys: GlobalKeys
+    @ObservedObject var updates = UpdateCenter.shared
+
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack(spacing: 10) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 48, height: 48)
+                Text("modaShot").font(.system(size: 23, weight: .semibold, design: .rounded))
+                Spacer()
+                Button(action: studio.showSettings) {
+                    Image(systemName: "gearshape").font(.title3).frame(width: 30, height: 30)
+                }.buttonStyle(.plain).help("设置").keyboardShortcut(",")
+            }
+            VStack(spacing: 2) {
+                action(.screenshot, "rectangle.dashed")
+                action(.window, "macwindow")
+                action(.display, "display")
+                Divider().padding(.vertical, 4)
+                action(.gif, "livephoto")
+                action(.movie, "video")
+            }
+            Divider()
+            HStack {
+                Button("打开图片标注…", systemImage: "folder", action: studio.openFile).keyboardShortcut("o")
+                Spacer()
+                if let version = updates.availableVersion {
+                    Button("更新至 \(version)", action: studio.showUpdates)
+                } else {
+                    Button("快捷键", systemImage: "keyboard", action: studio.showShortcuts)
+                }
+            }.buttonStyle(.borderless).padding(.horizontal, 6)
+        }
+        .padding(.horizontal, 20).padding(.top, 6).padding(.bottom, 22)
+        .frame(width: 370).tint(Theme.accent).preferredColorScheme(.light)
+    }
+
+    private func action(_ shortcut: Shortcut, _ symbol: String) -> some View {
+        Button {
+            studio.handle(shortcut)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: symbol).font(.system(size: 17)).frame(width: 24).foregroundStyle(Theme.accent)
+                Text(shortcut.title).font(.system(size: 14, weight: .medium))
+                Spacer()
+                Text(keys.hint(shortcut)).foregroundStyle(.secondary)
+            }.padding(.horizontal, 12).frame(height: 42).contentShape(Rectangle())
+        }.buttonStyle(StartActionStyle())
+    }
+}
+
+private struct StartActionStyle: ButtonStyle {
+    @ViewState private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(Theme.accent.opacity(configuration.isPressed ? 0.16 : hovered ? 0.08 : 0),
+                        in: RoundedRectangle(cornerRadius: 8))
+            .onHover { hovered = $0 }
+    }
+}

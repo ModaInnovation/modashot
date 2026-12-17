@@ -60,6 +60,7 @@ enum ScreenshotFormat: String, CaseIterable {
 @MainActor
 final class ScreenshotSettings: ObservableObject {
     @Published var page: SettingsPage = .screenshot
+    @Published var generalPageID = UUID()
     static let durations = [3, 5, 10, 15, 30, 0]
     let defaults: UserDefaults
     @Published var output: OutputPreferences {
@@ -206,6 +207,7 @@ final class SettingsWindow: NSWindow {
 
     func select(_ page: SettingsPage) {
         keys.cancel()
+        if page == .general && settings.page == .general { settings.generalPageID = UUID() }
         settings.page = page
     }
 
@@ -251,7 +253,7 @@ struct SettingsView: View {
                 .frame(width: 410).padding(.top, 16).padding(.bottom, 2)
                 .onChange(of: settings.page) { keys.cancel() }
             switch settings.page {
-            case .general: GeneralPreferences(settings: settings)
+            case .general: GeneralPreferences(settings: settings).id(settings.generalPageID)
             case .screenshot: ScreenshotSettingsView(settings: settings)
             case .output: OutputSettings(settings: settings)
             case .recording: RecordingPreferences()

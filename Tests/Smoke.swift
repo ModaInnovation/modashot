@@ -212,7 +212,23 @@ struct Smoke {
         try check(prefs.action == .copyAndPreview, "旧版自动复制设置丢失。")
         let menu = NSMenu()
         studio.menuNeedsUpdate(menu)
-        try check(menu.indexOfItem(withTitle: "检测更新") >= 0, "菜单栏缺少检测更新。")
+        studio.showStart()
+        studio.showStart()
+        let starters = NSApp.windows.filter { $0 is StartWindow && $0.isVisible }
+        try check(starters.count == 1, "启动窗口未显示或重复打开。")
+        let updateIndex = menu.indexOfItem(withTitle: "检测更新")
+        try check(updateIndex >= 0, "菜单栏缺少检测更新。")
+        menu.performActionForItem(at: updateIndex)
+        try check(prefs.page == .general && !starters[0].isVisible && NSApp.modalWindow == nil, "未进入应用内更新。")
+        let center = UpdateCenter()
+        var cancelled = false
+        center.showDownloadInitiated { cancelled = true }
+        center.showDownloadDidReceiveExpectedContentLength(100)
+        center.showDownloadDidReceiveData(ofLength: 45)
+        try check(center.progress == 0.45, "下载进度错误。")
+        center.cancel()
+        try check(cancelled && center.progress == nil && center.phase == .idle, "取消更新后状态异常。")
+        prefs.page = .screenshot
         let settingsIndex = menu.indexOfItem(withTitle: "设置…")
         try check(settingsIndex >= 0, "菜单栏没有设置入口。")
         menu.performActionForItem(at: settingsIndex)

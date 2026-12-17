@@ -6,8 +6,8 @@
     <key>CFBundleDisplayName</key><string>modaShot</string>
     <key>CFBundleIdentifier</key><string>com.modashot.capture</string>
     <key>CFBundleIconFile</key><string>modaShot.icns</string>
-    <key>CFBundleVersion</key><string>12</string>
-    <key>CFBundleShortVersionString</key><string>0.8.0</string>
+    <key>CFBundleVersion</key><string>13</string>
+    <key>CFBundleShortVersionString</key><string>0.8.1</string>
     <key>SUFeedURL</key><string>https://github.com/ModaInnovation/modashot/releases/latest/download/appcast.xml</string>
     <key>SUPublicEDKey</key><string>dTHdMJSKJ/xyhYLyGqHo4kRxKCPjP7ho/hql4Z3AMtY=</string>
     <key>SURequireSignedFeed</key><true/>
