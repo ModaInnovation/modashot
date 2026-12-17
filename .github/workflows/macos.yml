@@ -24,6 +24,7 @@ jobs:
           MODASHOT_SIGNING_DIR: ${{ runner.temp }}/ci-signing
         run: |
           ./setup-signing.sh
+          bash Scripts/runner-signing.sh
           ./build.sh
 
   release:
@@ -73,6 +74,7 @@ jobs:
             /usr/bin/openssl x509 -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':' > identity.sha1
       - name: 构建并校验应用、安装包和更新清单
         run: |
+          bash Scripts/runner-signing.sh
           ./build.sh
           bash Scripts/appcast.sh
       - name: 清理签名文件
