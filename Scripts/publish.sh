@@ -11,7 +11,7 @@ dmg="modaShot-$version-arm64.dmg"
 if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
     [[ "$draft" == true ]] || { echo "该版本已发布。" >&2; exit 1; }
 else
-    gh release create "$tag" --draft --verify-tag --title "modaShot $version" --generate-notes \
+    gh release create "$tag" --draft --verify-tag --title "modaShot $version" \
         --notes "适用于 Apple 芯片 Mac，需 macOS 15 或更新版本。使用自签名证书，尚未通过 Apple 公证。"
 fi
 gh release upload "$tag" "$dmg" appcast.xml --clobber

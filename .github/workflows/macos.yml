@@ -29,7 +29,7 @@ jobs:
 
   release:
     needs: ci
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'ModaInnovation/modashot'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository_id == '1500125019'
     runs-on: macos-26
     timeout-minutes: 20
     environment: macos-release

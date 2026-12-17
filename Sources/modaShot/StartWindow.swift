@@ -1,6 +1,22 @@
 import AppKit
 import SwiftUI
 
+struct ProductLinks: View {
+    static let website = URL(string: "https://modainnovation.com/modashot?utm_source=modashot&utm_medium=app")!
+    static let repository = URL(string: "https://modainnovation.com/modashot/github")!
+
+    var body: some View {
+        HStack(spacing: 16) {
+            Link(destination: Self.website) {
+                Label("官网", systemImage: "globe")
+            }.help("访问 modaShot 官网")
+            Link(destination: Self.repository) {
+                Label("GitHub", systemImage: "arrow.up.right")
+            }.help("查看 modaShot 开源仓库")
+        }.font(.callout).buttonStyle(.borderless).tint(Theme.accent)
+    }
+}
+
 final class StartWindow: NSWindow {
     init(studio: Studio) {
         let host = NSHostingView(rootView: StartView(studio: studio, keys: studio.keys))
@@ -37,7 +53,10 @@ private struct StartView: View {
         VStack(spacing: 16) {
             HStack(spacing: 10) {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 48, height: 48)
-                Text("modaShot").font(.system(size: 23, weight: .semibold, design: .rounded))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("modaShot").font(.system(size: 23, weight: .semibold, design: .rounded))
+                    ProductLinks()
+                }
                 Spacer()
                 Button(action: studio.showSettings) {
                     Image(systemName: "gearshape").font(.title3).frame(width: 30, height: 30)

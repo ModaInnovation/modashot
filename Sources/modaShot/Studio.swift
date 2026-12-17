@@ -234,6 +234,9 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         let updateTitle = UpdateCenter.shared.availableVersion.map { "更新至 \($0)…" } ?? "检测更新"
         item(updateTitle, "arrow.triangle.2.circlepath", nil, showUpdates)
         item("使用帮助", "questionmark.circle", nil, shortcuts)
+        item("modaShot 官网", "globe") { NSWorkspace.shared.open(ProductLinks.website) }
+        item("GitHub 仓库", "arrow.up.right.square") { NSWorkspace.shared.open(ProductLinks.repository) }
+        menu.addItem(.separator())
         item("退出 modaShot", "power") { NSApp.terminate(nil) }
     }
     func showStart() {

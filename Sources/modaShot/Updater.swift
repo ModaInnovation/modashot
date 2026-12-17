@@ -184,6 +184,7 @@ struct UpdatePreferences: View {
                 if let reason = center.blocker { Text(reason).font(.caption).foregroundStyle(.secondary) }
             }
             Toggle("每天自动检测更新", isOn: Binding(get: { center.automatic }, set: center.setAutomatic))
+            ProductLinks()
         }
     }
 

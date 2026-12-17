@@ -2,6 +2,10 @@
 
 modaShot 是一款为 Apple 芯片 Mac 设计的原生菜单栏截图和录屏工具，使用 Swift、AppKit、SwiftUI、ScreenCaptureKit 和 Vision 构建。
 
+[![观看 modaShot 宣传片《Hold That.》，36 秒，720p](https://modainnovation.com/modashot/poster.jpg)](https://modainnovation.com/modashot#film)
+
+[产品官网](https://modainnovation.com/modashot) · [播放宣传片（36 秒，720p）](https://modainnovation.com/modashot/hold-that.mp4) · [下载最新版](https://modainnovation.com/modashot/download)
+
 ## 功能
 
 - 截取区域、窗口或全屏，重复上次选区，也可以隐藏桌面图标。
@@ -15,7 +19,7 @@ modaShot 是一款为 Apple 芯片 Mac 设计的原生菜单栏截图和录屏�
 
 ## 安装与更新
 
-从 [GitHub Releases](https://github.com/ModaInnovation/modashot/releases/latest) 下载适用于 Apple 芯片的 DMG，将应用拖入「应用程序」后启动。当前提供本机自签名构建，尚未通过 Apple 公证。
+从 [官网](https://modainnovation.com/modashot) 下载适用于 Apple 芯片的 DMG，将应用拖入「应用程序」后启动。当前提供本机自签名构建，尚未通过 Apple 公证。
 
 手动启动会打开快速操作窗口，可直接截图、录制或打开图片标注。关闭窗口后，点菜单栏的「打开 modaShot」可再次打开。
 
@@ -25,9 +29,9 @@ modaShot 是一款为 Apple 芯片 Mac 设计的原生菜单栏截图和录屏�
 
 运行需要 Apple 芯片和 macOS 15 或更新版本。构建需要带 macOS 26 或更新 SDK 的 Xcode 或 Command Line Tools。构建和测试脚本首次运行时会下载 Sparkle 2.11.0，并核对 SHA-256。
 
+在[项目仓库](https://modainnovation.com/modashot/github)的「Code」菜单复制克隆地址。克隆完成后，在仓库根目录运行以下命令。
+
 ```bash
-git clone https://github.com/ModaInnovation/modashot.git
-cd modashot
 ./setup-signing.sh
 ./build.sh
 ```

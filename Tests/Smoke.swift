@@ -237,6 +237,10 @@ struct Smoke {
         studio.showStart()
         let starters = NSApp.windows.filter { $0 is StartWindow && $0.isVisible }
         try check(starters.count == 1, "启动窗口未显示或重复打开。")
+        try check(menu.item(withTitle: "modaShot 官网") != nil && menu.item(withTitle: "GitHub 仓库") != nil,
+                  "菜单栏缺少官网或 GitHub 入口。")
+        try await Task.sleep(for: .milliseconds(250))
+        try Artwork.write(try await ownSource(starters[0]).screenshot(), to: url("start.png"))
         let updateIndex = menu.indexOfItem(withTitle: "检测更新")
         try check(updateIndex >= 0, "菜单栏缺少检测更新。")
         menu.performActionForItem(at: updateIndex)
