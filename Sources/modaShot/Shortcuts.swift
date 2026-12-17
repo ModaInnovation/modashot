@@ -1,0 +1,355 @@
+import AppKit
+import Carbon.HIToolbox
+import SwiftUI
+
+enum Shortcut: String, CaseIterable, Codable {
+    case screenshot, window, display, gif, movie, pause, stop, repeatArea, quickCopy, quickEdit, quickSave
+
+    var title: String {
+        switch self {
+        case .screenshot: "区域截图"
+        case .window: "窗口截图"
+        case .display: "全屏截图"
+        case .gif: "录 GIF"
+        case .movie: "录视频"
+        case .pause: "暂停或继续"
+        case .stop: "停止录制"
+        case .repeatArea: "重复上次选区"
+        case .quickCopy: "区域截图 1"
+        case .quickEdit: "区域截图 2"
+        case .quickSave: "区域截图 3"
+        }
+    }
+
+    var duringRecording: Bool { self == .pause || self == .stop }
+
+    var standard: KeyCombo? {
+        let key: (Int, String)
+        switch self {
+        case .screenshot: key = (kVK_ANSI_A, "A")
+        case .gif: key = (kVK_ANSI_G, "G")
+        case .movie: key = (kVK_ANSI_V, "V")
+        case .pause: key = (kVK_ANSI_P, "P")
+        case .stop: key = (kVK_ANSI_S, "S")
+        case .window, .display, .repeatArea, .quickCopy, .quickEdit, .quickSave: return nil
+        }
+        return KeyCombo(code: UInt32(key.0), modifiers: UInt32(controlKey | optionKey), name: key.1)
+    }
+}
+
+struct KeyCombo: Codable, Equatable {
+    let code: UInt32
+    let modifiers: UInt32
+    let name: String
+    var id: UInt32 { modifiers << 8 | code }
+    var display: String {
+        var result = ""
+        for (mask, symbol) in [(controlKey, "⌃"), (optionKey, "⌥"), (shiftKey, "⇧"), (cmdKey, "⌘")] {
+            if modifiers & UInt32(mask) != 0 { result += symbol }
+        }
+        return result + name
+    }
+
+    static func read(_ event: NSEvent) throws -> KeyCombo {
+        let code = Int(event.keyCode)
+        let functions = [
+            kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+            kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20,
+        ]
+        let special = [
+            kVK_Space: "空格", kVK_Return: "↩", kVK_Tab: "⇥", kVK_LeftArrow: "←", kVK_RightArrow: "→",
+            kVK_UpArrow: "↑", kVK_DownArrow: "↓", kVK_Home: "↖", kVK_End: "↘", kVK_PageUp: "⇞", kVK_PageDown: "⇟",
+        ]
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        var mods: UInt32 = 0
+        if flags.contains(.command) { mods |= UInt32(cmdKey) }
+        if flags.contains(.control) { mods |= UInt32(controlKey) }
+        if flags.contains(.option) { mods |= UInt32(optionKey) }
+        if flags.contains(.shift) { mods |= UInt32(shiftKey) }
+        let name: String
+        if let index = functions.firstIndex(of: code) {
+            name = "F\(index + 1)"
+        } else {
+            guard !flags.intersection([.command, .control, .option]).isEmpty else {
+                throw ShotError("请搭配 ⌘、⌥ 或 ⌃，也可以单独使用功能键。")
+            }
+            if let symbol = special[code] {
+                name = symbol
+            } else {
+                guard let text = event.characters(byApplyingModifiers: []) ?? event.charactersIgnoringModifiers,
+                    text.count == 1, text.rangeOfCharacter(from: .controlCharacters) == nil
+                else { throw ShotError("请换一个按键。") }
+                name = text.uppercased()
+            }
+        }
+        let editing = [
+            kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_X, kVK_ANSI_Z, kVK_ANSI_A, kVK_ANSI_S, kVK_ANSI_O,
+            kVK_ANSI_W, kVK_ANSI_Q, kVK_ANSI_Comma, kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_Equal, kVK_ANSI_Minus,
+        ]
+        if (flags == .command && editing.contains(code)) || (flags == [.command, .shift] && code == kVK_ANSI_Z) {
+            throw ShotError("这个组合键用于编辑或窗口操作，请换一个。")
+        }
+        return KeyCombo(code: UInt32(code), modifiers: mods, name: name)
+    }
+
+    var reservedBySystem: Bool {
+        var list: Unmanaged<CFArray>?
+        guard CopySymbolicHotKeys(&list) == noErr, let items = list?.takeRetainedValue() as? [[String: Any]] else {
+            return false
+        }
+        return items.contains {
+            $0[kHISymbolicHotKeyEnabled] as? Bool == true && $0[kHISymbolicHotKeyCode] as? UInt32 == code
+                && $0[kHISymbolicHotKeyModifiers] as? UInt32 == modifiers
+        }
+    }
+}
+
+@MainActor
+final class GlobalKeys: ObservableObject {
+    private let defaults: UserDefaults
+    private var handler: EventHandlerRef?
+    private var registrations: [UInt32: EventHotKeyRef] = [:]
+    private var recording = false
+    @Published private(set) var bindings: [Shortcut: KeyCombo]
+    @Published private(set) var failed: Set<Shortcut> = []
+    @Published var editing: Shortcut?
+    @Published var message = ""
+
+    private static var standard: [Shortcut: KeyCombo] {
+        var map: [Shortcut: KeyCombo] = [:]
+        for shortcut in Shortcut.allCases { map[shortcut] = shortcut.standard }
+        return map
+    }
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: "globalShortcuts"),
+            let stored = try? JSONDecoder().decode([Shortcut: KeyCombo].self, from: data)
+        {
+            bindings = stored
+        } else {
+            bindings = Self.standard
+        }
+    }
+
+    func start() {
+        guard handler == nil else { return }
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let result = InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, event, _ in
+                var identity = EventHotKeyID()
+                guard let event,
+                    GetEventParameter(
+                        event, EventParamName(kEventParamDirectObject),
+                        EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &identity)
+                        == noErr,
+                    identity.signature == 0x4d53_4854
+                else { return OSStatus(eventNotHandledErr) }
+                let id = identity.id
+                MainActor.assumeIsolated { Studio.shared.keys.receive(id) }
+                return noErr
+            }, 1, &spec, nil, &handler)
+        guard result == noErr else {
+            failed = Set(bindings.keys)
+            return
+        }
+        refresh()
+    }
+
+    private func receive(_ id: UInt32) {
+        guard registrations[id] != nil, let key = bindings.first(where: { $0.value.id == id })?.key else { return }
+        if let editing { assign(bindings[key], to: editing) } else { Studio.shared.handle(key) }
+    }
+
+    private func register(_ combo: KeyCombo) -> EventHotKeyRef? {
+        guard !combo.reservedBySystem else { return nil }
+        let id = EventHotKeyID(signature: 0x4d53_4854, id: combo.id)
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            combo.code, combo.modifiers, id, GetApplicationEventTarget(),
+            UInt32(kEventHotKeyExclusive), &ref)
+        return status == noErr ? ref : nil
+    }
+
+    func setRecording(_ active: Bool) {
+        recording = active
+        refresh()
+    }
+
+    private func refresh() {
+        let active = bindings.filter { recording || !$0.key.duringRecording }
+        let wanted = Set(active.values.map(\.id))
+        for id in Array(registrations.keys) where !wanted.contains(id) {
+            if let ref = registrations.removeValue(forKey: id) { UnregisterEventHotKey(ref) }
+        }
+        var unavailable: Set<Shortcut> = []
+        for (key, combo) in active where registrations[combo.id] == nil {
+            if let ref = register(combo) { registrations[combo.id] = ref } else { unavailable.insert(key) }
+        }
+        failed = unavailable
+    }
+
+    func stop() {
+        for ref in registrations.values { UnregisterEventHotKey(ref) }
+        registrations.removeAll()
+        if let handler { RemoveEventHandler(handler) }
+        handler = nil
+    }
+
+    func cancel() {
+        editing = nil
+        message = ""
+    }
+
+    func record(_ event: NSEvent) {
+        guard let editing, !event.isARepeat else { return }
+        if event.keyCode == kVK_Escape {
+            cancel()
+            return
+        }
+        if event.keyCode == kVK_Delete || event.keyCode == kVK_ForwardDelete {
+            assign(nil, to: editing)
+            return
+        }
+        do { assign(try KeyCombo.read(event), to: editing) } catch { message = error.localizedDescription }
+    }
+
+    func assign(_ combo: KeyCombo?, to key: Shortcut) {
+        if let combo, let other = bindings.first(where: { $0.key != key && $0.value.id == combo.id }) {
+            message = "\(combo.display) 已用于「\(other.key.title)」。"
+            return
+        }
+        var updated = bindings
+        updated[key] = combo
+        apply(updated)
+    }
+
+    func reset() { apply(Self.standard) }
+
+    private func apply(_ updated: [Shortcut: KeyCombo]) {
+        guard handler != nil else {
+            message = "全局快捷键服务不可用。"
+            return
+        }
+        // 先试注册变更项，任一失败时释放本轮新增的注册，保留原绑定。
+        var pending: [UInt32: EventHotKeyRef] = [:]
+        for (key, combo) in updated where registrations[combo.id] == nil {
+            if bindings[key] == combo && editing != key { continue }
+            guard let ref = register(combo) else {
+                for value in pending.values { UnregisterEventHotKey(value) }
+                message = "\(combo.display) 已被系统或其他应用占用。"
+                return
+            }
+            pending[combo.id] = ref
+        }
+        registrations.merge(pending) { old, _ in old }
+        bindings = updated
+        defaults.set(try? JSONEncoder().encode(updated), forKey: "globalShortcuts")
+        refresh()
+        cancel()
+    }
+
+    func hint(_ key: Shortcut) -> String {
+        guard let combo = bindings[key] else { return "" }
+        return combo.display + (failed.contains(key) ? "（已占用）" : "")
+    }
+}
+
+struct ShortcutPreferences: View {
+    @ObservedObject var keys: GlobalKeys
+    @ObservedObject var settings: ScreenshotSettings
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section("截图") {
+                    row(.screenshot, "rectangle.dashed")
+                    row(.window, "macwindow")
+                    row(.display, "display")
+                    row(.repeatArea, "repeat")
+                }
+                Section("录制") {
+                    row(.gif, Mode.gif.symbol)
+                    row(.movie, Mode.video.symbol)
+                    row(.pause, "pause.circle")
+                    row(.stop, "stop.circle")
+                }
+                Section("区域截图工作流") {
+                    ForEach([Shortcut.quickCopy, .quickEdit, .quickSave], id: \.self) { key in
+                        row(key, "rectangle.dashed")
+                        Picker(
+                            "截图后",
+                            selection: Binding(
+                                get: { settings.workflow(key) }, set: { settings.workflows[key.rawValue] = $0 })
+                        ) {
+                            let chosen = settings.workflow(key)
+                            ForEach(
+                                settings.choices.contains(chosen) ? settings.choices : settings.choices + [chosen],
+                                id: \.self
+                            ) { action in Text(action.title).tag(action) }
+                        }
+                        if settings.workflow(key).saves {
+                            LabeledContent("保存位置") {
+                                Button(settings.saveFolder(key).lastPathComponent) {
+                                    let panel = NSOpenPanel()
+                                    panel.canChooseFiles = false
+                                    panel.canChooseDirectories = true
+                                    panel.directoryURL = settings.saveFolder(key)
+                                    if panel.runModal() == .OK { settings.folders[key.rawValue] = panel.url?.path }
+                                }.help(settings.saveFolder(key).path)
+                            }
+                        }
+                    }
+                }
+            }.formStyle(.grouped)
+            HStack {
+                if !keys.message.isEmpty {
+                    Label(keys.message, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                } else if keys.editing != nil {
+                    Button("取消", action: keys.cancel)
+                }
+                Spacer()
+                Button("恢复默认快捷键") {
+                    keys.cancel()
+                    keys.reset()
+                }
+            }.frame(height: 36).padding(.horizontal, 22).padding(.bottom, 12)
+        }
+    }
+
+    private func row(_ key: Shortcut, _ symbol: String) -> some View {
+        let selected = keys.editing == key
+        let combo = keys.bindings[key]
+        return HStack(spacing: 10) {
+            Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 20)
+            Text(key.title)
+            Spacer()
+            if keys.failed.contains(key) {
+                Label("已占用", systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange)
+            }
+            Button {
+                keys.cancel()
+                if !selected { keys.editing = key }
+            } label: {
+                Text(selected ? "请按组合键" : combo?.display ?? "添加快捷键")
+                    .font(.system(size: 13, weight: combo == nil ? .regular : .medium))
+                    .foregroundStyle(selected ? Theme.accent : combo == nil ? Color.secondary : Color.primary)
+                    .frame(width: 116, height: 27)
+                    .background(selected ? Theme.accent.opacity(0.09) : Color.white, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(
+                            selected ? Theme.accent : Theme.rule, lineWidth: selected ? 1.5 : 0.6)
+                    )
+                    .contentShape(Capsule())
+            }.buttonStyle(.plain).accessibilityLabel(key.title + "，" + (combo?.display ?? "添加快捷键"))
+            Button {
+                keys.cancel()
+                keys.assign(nil, to: key)
+            } label: {
+                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 20, height: 25)
+            }.buttonStyle(.plain).help("清除快捷键").accessibilityLabel("清除" + key.title + "快捷键")
+                .disabled(combo == nil).opacity(combo == nil ? 0 : 1)
+        }
+    }
+}

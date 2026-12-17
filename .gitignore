@@ -1,0 +1,17 @@
+.build/
+.swiftpm/
+.DS_Store
+*.app/
+*.dmg
+*.keychain*
+*.p12
+*.pfx
+*.pem
+*.key
+*.cer
+*.mobileprovision
+*.provisionprofile
+identity.sha1
+unlock
+.env
+.env.*

@@ -1,0 +1,447 @@
+import AppKit
+import ScreenCaptureKit
+import SwiftUI
+
+extension NSScreen {
+    var displayID: CGDirectDisplayID? {
+        (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+    static var pointerDisplay: NSScreen? { screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? main }
+}
+
+struct ShotOptions {
+    var action: ScreenshotAction
+    var includeCursor: Bool
+    var hideDesktopIcons: Bool
+    var folder: URL?
+    var scroll: ScrollAxis?
+    var windowShadow = false
+    var windowClear = true
+}
+
+final class SelectionPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
+@MainActor
+final class SelectionSession: ObservableObject {
+    @Published var mode: Mode
+    @Published var scope: Scope
+    @Published var delay = 0
+    @Published var shot: ShotOptions
+    let choices: [ScreenshotAction]
+    let instantShot: Bool
+    private var panels: [NSPanel] = []
+    private let content: SCShareableContent
+    private let windows: [SCWindow]
+    private weak var active: SelectionView?
+    let completion: (CaptureSource?, Mode, NSScreen?, Int, ShotOptions) -> Void
+    private var closed = false
+
+    init(
+        mode: Mode, scope: Scope, content: SCShareableContent, settings: ScreenshotSettings,
+        completion: @escaping (CaptureSource?, Mode, NSScreen?, Int, ShotOptions) -> Void
+    ) {
+        self.mode = mode
+        instantShot = settings.instantShot
+        choices = settings.choices
+        shot = ShotOptions(
+            action: settings.action, includeCursor: settings.includeCursor,
+            hideDesktopIcons: settings.hideDesktopIcons, windowShadow: settings.windowShadow,
+            windowClear: settings.windowClear)
+        self.scope = scope
+        self.content = content
+        self.completion = completion
+        let own = ProcessInfo.processInfo.processIdentifier
+        let available = content.windows.filter {
+            $0.owningApplication?.processID != own && $0.windowLayer == 0 && $0.isOnScreen && $0.frame.width > 12
+                && $0.frame.height > 12
+        }
+        let ordered =
+            CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        let ids = ordered.compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
+        let order = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+        windows = available.sorted { (order[$0.windowID] ?? .max) < (order[$1.windowID] ?? .max) }
+    }
+    func show() {
+        for screen in NSScreen.screens {
+            guard let display = content.displays.first(where: { $0.displayID == screen.displayID }) else {
+                continue
+            }
+            let panel = SelectionPanel(
+                contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            panel.isFloatingPanel = true
+            panel.hidesOnDeactivate = false
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 2)
+            panel.isReleasedWhenClosed = false
+            panel.hasShadow = false
+            panel.acceptsMouseMovedEvents = true
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            let view = SelectionView(session: self, display: display, screen: screen)
+            panel.contentView = view
+            panel.setFrame(screen.frame, display: true)
+            panels.append(panel)
+            panel.orderFrontRegardless()
+            if screen.frame.contains(NSEvent.mouseLocation) { activate(view) }
+        }
+        if active == nil, let view = panels.first?.contentView as? SelectionView { activate(view) }
+        if panels.isEmpty {
+            cancel()
+            Studio.shared.error(ShotError("找不到可捕捉的显示器。"))
+        }
+    }
+    func activate(_ view: SelectionView) {
+        guard view !== active, !closed else { return }
+        active?.reset()
+        active?.bar?.isHidden = true
+        active = view
+        view.window?.makeKeyAndOrderFront(nil)
+        view.window?.makeFirstResponder(view)
+        view.bar?.isHidden = false
+        view.reset()
+    }
+    func select(_ newScope: Scope) {
+        scope = newScope
+        if scope != .area { shot.scroll = nil }
+        active?.reset()
+    }
+    func window(at point: CGPoint) -> SCWindow? { windows.first { $0.frame.contains(point) } }
+    func cancel() { close(source: nil) }
+    func displayFilter(_ display: SCDisplay) -> SCContentFilter {
+        let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+        // 对未排除的应用，例外窗口会被过滤。仅排除访达的桌面图层。
+        let icons =
+            mode == .shot && shot.hideDesktopIcons
+            ? content.windows.filter {
+                $0.windowLayer == CGWindowLevelForKey(.desktopIconWindow)
+                    && $0.owningApplication?.bundleIdentifier == "com.apple.finder"
+            } : []
+        let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: icons)
+        filter.includeMenuBar = true
+        return filter
+    }
+    func confirm() {
+        guard let view = active else { return }
+        if scope == .window {
+            guard let window = view.hovered else {
+                NSSound.beep()
+                return
+            }
+            close(source: CaptureSource(filter: SCContentFilter(desktopIndependentWindow: window), region: nil))
+        } else {
+            if scope == .area && (view.selection.width < 4 || view.selection.height < 4) {
+                NSSound.beep()
+                return
+            }
+            let filter = displayFilter(view.display)
+            let box = scope == .area ? view.selection.integral.intersection(view.bounds) : nil
+            close(source: CaptureSource(filter: filter, region: box))
+        }
+    }
+    private func close(source: CaptureSource?) {
+        guard !closed else { return }
+        closed = true
+        let screen = active?.screen
+        for panel in panels {
+            panel.orderOut(nil)
+            panel.contentView = nil
+            panel.close()
+        }
+        panels.removeAll()
+        completion(source, mode, screen, delay, shot)
+    }
+}
+
+@MainActor
+final class SelectionView: NSView {
+    weak var session: SelectionSession?
+    let display: SCDisplay
+    let screen: NSScreen
+    private(set) var bar: NSView?
+    var selection: CGRect = .zero
+    var hovered: SCWindow?
+    private var drag: BoxDrag?
+    private var cursorPoint: CGPoint = .zero
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    init(session: SelectionSession, display: SCDisplay, screen: NSScreen) {
+        self.session = session
+        self.display = display
+        self.screen = screen
+        super.init(frame: CGRect(origin: .zero, size: screen.frame.size))
+        let controls = CaptureBar(session: session).fixedSize()
+            .onGeometryChange(for: CGSize.self) {
+                $0.size
+            } action: { [weak self] size in
+                guard let self, let bar, size.width > 0 else { return }
+                bar.setFrameSize(size)
+                placeBar()
+                window?.invalidateCursorRects(for: self)
+            }
+        let v = NSHostingView(rootView: controls)
+        v.sizingOptions = []
+        v.setFrameSize(v.fittingSize)
+        v.isHidden = true
+        addSubview(v)
+        bar = v
+        placeBar()
+        addTrackingArea(
+            NSTrackingArea(
+                rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self))
+    }
+    required init?(coder: NSCoder) { nil }
+    override func layout() {
+        super.layout()
+        placeBar()
+    }
+    private func placeBar() {
+        guard let bar else { return }
+        let bottom = bounds.height - bar.frame.height - max(26, screen.visibleFrame.minY - screen.frame.minY + 16)
+        let top = max(26, screen.frame.maxY - screen.visibleFrame.maxY + 16)
+        let above =
+            selection.maxY > bottom && selection.midY > bounds.midY && selection.minY > top + bar.frame.height
+        let origin = CGPoint(x: bounds.midX - bar.frame.width / 2, y: above ? top : bottom)
+        if bar.frame.origin != origin { bar.setFrameOrigin(origin) }
+    }
+    func reset() {
+        drag = nil
+        hovered = nil
+        selection = .zero
+        cursorPoint = convert(window?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)
+        if session?.scope == .display { selection = bounds }
+        if session?.scope == .window { highlight() }
+        placeBar()
+        window?.invalidateCursorRects(for: self)
+        needsDisplay = true
+    }
+    private func highlight() {
+        let origin = display.frame.origin
+        hovered = session?.window(at: cursorPoint.offset(origin.x, origin.y))
+        selection = hovered?.frame.offsetBy(dx: -origin.x, dy: -origin.y).intersection(bounds) ?? .zero
+        needsDisplay = true
+    }
+    override func resetCursorRects() {
+        if session?.scope == .area { addCursorRect(bounds, cursor: .crosshair) }
+        if let bar { addCursorRect(bar.frame, cursor: .arrow) }
+    }
+    override func mouseEntered(with event: NSEvent) { session?.activate(self) }
+    override func mouseMoved(with event: NSEvent) {
+        guard let session else { return }
+        session.activate(self)
+        cursorPoint = convert(event.locationInWindow, from: nil)
+        guard bar?.frame.contains(cursorPoint) != true else {
+            NSCursor.arrow.set()
+            return
+        }
+        if session.scope == .window {
+            highlight()
+        } else if session.scope == .area {
+            let knob = selection.handles.firstIndex(where: { $0.distance(to: cursorPoint) < 9 })
+            if knob == 1 || knob == 5 {
+                NSCursor.resizeUpDown.set()
+            } else if knob == 3 || knob == 7 {
+                NSCursor.resizeLeftRight.set()
+            } else if selection.contains(cursorPoint) && knob == nil {
+                NSCursor.openHand.set()
+            } else {
+                NSCursor.crosshair.set()
+            }
+        }
+    }
+    override func mouseDown(with event: NSEvent) {
+        guard let session else { return }
+        session.activate(self)
+        cursorPoint = convert(event.locationInWindow, from: nil)
+        if session.scope == .window {
+            highlight()
+            session.confirm()
+            return
+        }
+        if session.scope == .display || (event.clickCount == 2 && selection.contains(cursorPoint)) {
+            session.confirm()
+            return
+        }
+        drag = BoxDrag(
+            cursorPoint, selection: selection, radius: 9, forceNew: event.modifierFlags.contains(.option))
+        bar?.isHidden = true
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let drag else { return }
+        selection = drag.updated(convert(event.locationInWindow, from: nil), in: bounds).integral.intersection(
+            bounds)
+        needsDisplay = true
+    }
+    override func mouseUp(with event: NSEvent) {
+        guard let drag, let session else { return }
+        mouseDragged(with: event)
+        self.drag = nil
+        placeBar()
+        bar?.isHidden = false
+        window?.invalidateCursorRects(for: self)
+        if case .fresh = drag.kind, session.mode == .shot, session.instantShot,
+            !event.modifierFlags.contains(.shift),
+            selection.width >= 4, selection.height >= 4
+        {
+            session.confirm()
+        }
+    }
+    override func rightMouseDown(with event: NSEvent) { session?.cancel() }
+    override func keyDown(with event: NSEvent) {
+        guard let session else { return }
+        switch event.keyCode {
+        case 53: session.cancel()
+        case 36, 76: session.confirm()
+        case 49: session.select(session.scope == .window ? .area : .window)
+        case 123...126:
+            guard session.scope == .area else { return }
+            let d: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
+            let dx: CGFloat = event.keyCode == 123 ? -d : event.keyCode == 124 ? d : 0
+            let dy: CGFloat = event.keyCode == 126 ? -d : event.keyCode == 125 ? d : 0
+            let r = selection.offsetBy(dx: dx, dy: dy)
+            if bounds.contains(r) {
+                selection = r
+                placeBar()
+                needsDisplay = true
+            }
+        default: break
+        }
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let session else { return }
+        NSColor.white.withAlphaComponent(0.008).setFill()
+        bounds.fill(using: .copy)
+        drawSelection(selection, within: bounds, knob: session.scope == .area ? 9 : 0)
+        let label: String
+        if session.scope == .area && selection.isEmpty {
+            if session.mode == .shot {
+                label = session.instantShot ? "拖动截图　⇧ 保留选区　空格切换窗口　Esc 取消" : "拖动选区　回车截图　空格切换窗口　Esc 取消"
+            } else {
+                label = "拖动选择录制范围　空格切换窗口　Esc 取消"
+            }
+        } else if session.scope == .window {
+            label = hovered?.owningApplication?.applicationName ?? "点选一个窗口"
+        } else if session.scope == .display {
+            label = "点按此屏幕或按回车确认"
+        } else {
+            label =
+                "\(Int(selection.width*screen.backingScaleFactor)) × \(Int(selection.height*screen.backingScaleFactor)) px"
+        }
+        let text = NSAttributedString(
+            string: label,
+            attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium),
+                .foregroundColor: NSColor(hex: 0x232a36),
+            ])
+        let size = text.size()
+        var x = (selection.isEmpty ? bounds.midX : selection.midX) - size.width / 2
+        x = max(14, min(bounds.maxX - size.width - 14, x))
+        let y =
+            selection.isEmpty || selection.minY < 65
+            ? max(50, screen.frame.maxY - screen.visibleFrame.maxY + 16) : selection.minY - 31
+        let frame = CGRect(x: x - 10, y: y - 5, width: size.width + 20, height: size.height + 10)
+        NSColor.white.withAlphaComponent(0.96).setFill()
+        NSBezierPath(roundedRect: frame, xRadius: 14, yRadius: 14).fill()
+        text.draw(at: CGPoint(x: x, y: y))
+    }
+}
+
+struct CaptureBar: View {
+    @ObservedObject var session: SelectionSession
+    @AppStorage("gifFPS") var gifFPS = 12
+    @AppStorage("videoFPS") var videoFPS = 30
+    @AppStorage("gifSize") var gifSize = 960
+    @AppStorage("videoSize") var videoSize = 2560
+    @AppStorage("hideCursor") var hideCursor = false
+    @AppStorage("clicks") var clicks = false
+    @AppStorage("mic") var mic = false
+    @AppStorage("systemAudio") var systemAudio = false
+    var body: some View {
+        HStack(spacing: 8) {
+            ToolButton(symbol: "xmark", title: "取消　Esc", size: 13) { session.cancel() }
+            Menu {
+                ForEach(Mode.allCases, id: \.self) { mode in
+                    Button {
+                        session.mode = mode
+                        session.shot.scroll = nil
+                    } label: {
+                        Label(mode.rawValue, systemImage: mode.symbol)
+                    }
+                }
+            } label: {
+                Label(
+                    session.shot.scroll?.rawValue ?? session.mode.rawValue,
+                    systemImage: session.shot.scroll?.symbol ?? session.mode.symbol)
+            }.menuStyle(.borderlessButton).fixedSize().tint(Color.primary).help("选择捕捉方式")
+            Separator()
+            Picker("捕捉范围", selection: Binding(get: { session.scope }, set: session.select)) {
+                ForEach(Scope.allCases, id: \.self) { scope in
+                    Label(scope.rawValue, systemImage: scope.symbol).tag(scope)
+                }
+            }.labelsHidden().pickerStyle(.segmented).controlSize(.large).fixedSize()
+            Separator()
+            if session.mode == .video {
+                ToolButton(symbol: mic ? "mic.fill" : "mic.slash", title: "麦克风", active: mic) { mic.toggle() }
+                ToolButton(
+                    symbol: systemAudio ? "speaker.wave.2.fill" : "speaker.slash", title: "系统声音",
+                    active: systemAudio
+                ) { systemAudio.toggle() }
+            }
+            Menu {
+                Picker("倒计时", selection: $session.delay) {
+                    Text("立即").tag(0)
+                    Text("3 秒").tag(3)
+                    Text("5 秒").tag(5)
+                }
+                if session.mode.isMovie {
+                    let gif = session.mode == .gif
+                    RecordingQuality(gif: gif, fps: gif ? $gifFPS : $videoFPS, size: gif ? $gifSize : $videoSize)
+                    Divider()
+                    Toggle("显示指针", isOn: Binding(get: { !hideCursor }, set: { hideCursor = !$0 }))
+                    Toggle("突出显示点击", isOn: $clicks).disabled(hideCursor)
+                } else {
+                    Divider()
+                    Picker("仅本次截图", selection: $session.shot.action) {
+                        ForEach(session.choices, id: \.self) { action in Text(action.title).tag(action) }
+                    }.pickerStyle(.inline)
+                    if session.scope == .area {
+                        Picker("滚动截图", selection: $session.shot.scroll) {
+                            Text("关闭").tag(ScrollAxis?.none)
+                            ForEach(ScrollAxis.allCases, id: \.self) { axis in
+                                Text(axis.rawValue).tag(Optional(axis))
+                            }
+                        }
+                    }
+                    if session.scope == .window {
+                        Toggle("窗口阴影", isOn: $session.shot.windowShadow)
+                        Toggle("透明背景", isOn: $session.shot.windowClear)
+                    }
+                    Toggle("包含鼠标指针", isOn: $session.shot.includeCursor).disabled(session.shot.scroll != nil)
+                    if session.scope != .window {
+                        Toggle("隐藏桌面图标", isOn: $session.shot.hideDesktopIcons)
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "slider.horizontal.3")
+                    if session.mode.isMovie {
+                        Text("\(session.mode == .gif ? gifFPS : videoFPS) fps")
+                    } else {
+                        Text(session.shot.action.title)
+                    }
+                    if session.delay > 0 { Text("\(session.delay) 秒") }
+                }
+            }.menuStyle(.borderlessButton).fixedSize().tint(Color.primary).help("捕捉选项与倒计时")
+            Button {
+                session.confirm()
+            } label: {
+                Text(session.shot.scroll != nil ? "开始拼接" : session.mode == .shot ? "截图" : "开始录制").frame(
+                    minWidth: 52)
+            }.primaryAction(session.mode.isMovie ? .red : Theme.accent)
+        }.padding(9).floatingSurface(Capsule()).environment(\.appearsActive, true).preferredColorScheme(.light)
+    }
+}

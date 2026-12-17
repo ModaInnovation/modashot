@@ -1,0 +1,757 @@
+import AVFoundation
+import AppKit
+import Carbon.HIToolbox
+import ScreenCaptureKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+// 只捕捉测试程序自己的窗口，和真实桌面及剪贴板隔离。
+@main
+struct Smoke {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            do {
+                try await run()
+                print("检查通过")
+                exit(0)
+            } catch {
+                print("检查失败", error)
+                exit(1)
+            }
+        }
+        app.run()
+    }
+    static let dir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+    static func url(_ name: String) -> URL { dir.appendingPathComponent(name) }
+    static func check(_ test: Bool, _ why: String) throws { if !test { throw ShotError(why) } }
+    @MainActor static func ownSource(_ window: NSWindow) async throws -> CaptureSource {
+        let shareable = try await SCShareableContent.currentProcess
+        guard
+            let own = shareable.windows.first(where: {
+                $0.windowID == window.windowNumber
+                    && $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier
+            })
+        else { throw ShotError("未找到测试窗口。") }
+        return CaptureSource(filter: SCContentFilter(desktopIndependentWindow: own), region: nil)
+    }
+    @MainActor static func click(_ window: NSWindow, x: CGFloat, fromTop: CGFloat) {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let point = CGPoint(x: x, y: window.frame.height - fromTop)
+            let event = NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            window.sendEvent(event)
+        }
+    }
+
+    @MainActor static func checkShortcuts(_ studio: Studio, window: SettingsWindow, defaults: UserDefaults)
+        async throws
+    {
+        let keys = studio.keys
+        let menu = NSMenu()
+        studio.menuNeedsUpdate(menu)
+        let index = menu.indexOfItem(withTitle: "快捷键…")
+        try check(index >= 0, "菜单栏缺少快捷键入口。")
+        menu.performActionForItem(at: index)
+        try check(window.settings.page == .shortcuts, "快捷键入口打开了错误的设置页。")
+        try await Task.sleep(for: .milliseconds(350))
+        try Artwork.write(try await ownSource(window).screenshot(), to: url("shortcuts.png"))
+        keys.start()
+        defer { keys.stop() }
+        func press(_ key: Int, _ character: String, flags: NSEvent.ModifierFlags = [.control, .option, .command]) {
+            let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: character, charactersIgnoringModifiers: character, isARepeat: false,
+                keyCode: UInt16(key))!
+            window.sendEvent(event)
+        }
+        func claim(_ combo: KeyCombo) -> EventHotKeyRef? {
+            var ref: EventHotKeyRef?
+            let result = RegisterEventHotKey(
+                combo.code, combo.modifiers, EventHotKeyID(signature: 0x5445_5354, id: combo.id),
+                GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &ref)
+            return result == noErr ? ref : nil
+        }
+        try await Task.sleep(for: .milliseconds(120))
+        click(window, x: 395, fromTop: 195)
+        try check(keys.editing == .window, "无法点按窗口截图快捷键。")
+        press(kVK_ANSI_J, "j", flags: [])
+        try check(keys.bindings[.window] == nil && !keys.message.isEmpty, "单独的字母被注册成了全局快捷键。")
+        press(kVK_ANSI_J, "j")
+        guard let assigned = keys.bindings[.window] else { throw ShotError("快捷键录入失败。" + keys.message) }
+        try check(assigned.display == "⌃⌥⌘J" && claim(assigned) == nil, "自定义快捷键未生效。")
+        try check(GlobalKeys(defaults: defaults).bindings[.window] == assigned, "快捷键未保存。")
+        keys.editing = .display
+        press(kVK_ANSI_J, "j")
+        try check(keys.bindings[.display] == nil && keys.message.contains("窗口截图"), "重复快捷键未拦截。")
+        press(kVK_Escape, "", flags: [])
+        try check(keys.editing == nil, "取消录入失败。")
+        let reserved = KeyCombo(code: UInt32(kVK_ANSI_K), modifiers: assigned.modifiers, name: "K")
+        guard let other = claim(reserved) else { throw ShotError("测试组合键正被占用。") }
+        defer { UnregisterEventHotKey(other) }
+        keys.editing = .window
+        press(kVK_ANSI_K, "k")
+        try check(
+            keys.bindings[.window] == assigned && claim(assigned) == nil && !keys.message.isEmpty, "注册冲突后旧按键失效。")
+        press(kVK_Delete, "", flags: [])
+        try check(GlobalKeys(defaults: defaults).bindings[.window] == nil, "清除后快捷键未持久化。")
+        keys.assign(assigned, to: .pause)
+        guard let free = claim(assigned) else { throw ShotError("未录制时占用了暂停快捷键。") }
+        UnregisterEventHotKey(free)
+        keys.setRecording(true)
+        try check(claim(assigned) == nil, "录制时未注册暂停快捷键。")
+        keys.setRecording(false)
+        guard let released = claim(assigned) else { throw ShotError("结束录制时未释放快捷键。") }
+        UnregisterEventHotKey(released)
+        keys.reset()
+        try check(keys.bindings[.pause] == Shortcut.pause.standard, "恢复默认失败。")
+        window.select(.recording)
+        try await Task.sleep(for: .milliseconds(350))
+        try Artwork.write(try await ownSource(window).screenshot(), to: url("recording-settings.png"))
+        window.select(.screenshot)
+        print("快捷键注册、冲突、持久化、清除和恢复默认检查通过")
+    }
+
+    @MainActor static func checkGeneral(_ input: CGImage, defaults: UserDefaults) throws {
+        let prefs = ScreenshotSettings(defaults: defaults)
+        let date = Date(timeIntervalSince1970: 1700000000.125)
+        try check(prefs.rememberStyles && !prefs.hideDesktopIcons, "新偏好初始值错误。")
+        prefs.hideDesktopIcons = true
+        prefs.nameTemplate = "../测试:{类型}_{日期}_{时间}_{毫秒}"
+        let name = prefs.fileName("动图", date: date)
+        try check(name.hasPrefix("-测试-动图_") && name.hasSuffix("_125") && !name.contains("/"), "命名变量或路径过滤错误。")
+        let long = CaptureName.render(String(repeating: "长名称", count: 100), kind: "截屏", date: date)
+        try check(long.utf8.count <= 220 && !long.isEmpty, "文件名过长。")
+        try check(CaptureName.render("...", kind: "录屏", date: date).hasPrefix("录屏 "), "空名称缺少回退。")
+        let first = EditorModel(Artwork(input), name: "标注", settings: prefs) { _ in }
+        let second = EditorModel(Artwork(input), name: "另一张", settings: prefs) { _ in }
+        var arrow = Ink(.arrow)
+        arrow.color = Ink.palette[3]
+        arrow.width = 11
+        first.sliderEditingChanged(true)
+        first.updateInk(arrow, slider: true)
+        try check(first.ink == arrow && second.ink == Ink(.arrow), "拖动时过早保存了样式。")
+        first.sliderEditingChanged(false)
+        try check(second.ink == arrow, "窗口间样式没有同步。")
+        first.choose(.text)
+        var style = Ink(.text)
+        style.font = .kai
+        style.fontSize = 32
+        style.bold = false
+        first.updateInk(style)
+        let mark = Mark(tool: .text, a: .zero, b: .zero, ink: style, text: "示例")
+        first.put(mark)
+        let restored = ScreenshotSettings(defaults: defaults)
+        try check(restored.hideDesktopIcons && restored.fileName("动图", date: date) == name, "命名或图标偏好丢失。")
+        try check(
+            restored.inks[DrawingTool.text.key] == style && restored.inks[DrawingTool.arrow.key] == arrow,
+            "样式重启后丢失。")
+        prefs.rememberStyles = false
+        second.updateInk(Ink(.pen))
+        try check(ScreenshotSettings(defaults: defaults).inks.isEmpty, "停用记忆后仍加载了样式。")
+        prefs.rememberStyles = true
+        try check(second.ink == arrow, "关闭记忆时覆盖了原来的样式。")
+        prefs.resetStyles()
+        try check(first.ink == style && first.newInk == Ink(.text), "重置后仍沿用旧标注的样式。")
+        first.choose(.text)
+        try check(
+            first.ink == Ink(.text) && second.ink == Ink(.arrow) && first.edits.marks.last == mark, "重置影响了已有标注。")
+        try check(ScreenshotSettings(defaults: defaults).inks.isEmpty, "样式重置未保存。")
+        print("模板、桌面图标偏好和多窗口样式记忆、重置检查通过")
+    }
+
+    @MainActor static func checkSettings(_ input: CGImage, on screen: NSScreen) async throws {
+        let suite = "modaShot.test." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        let board = NSPasteboard.withUniqueName()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            board.releaseGlobally()
+        }
+        try checkGeneral(input, defaults: defaults)
+        defaults.removePersistentDomain(forName: suite)
+        let original = ScreenshotSettings(defaults: defaults)
+        try check(original.action == .preview && !original.onLeft && original.duration == 10, "默认浮窗设置错误。")
+        var workflows: Set<ScreenshotAction> = []
+        for destination in [ScreenshotAction.Destination.preview, .editor, .stay] {
+            for copy in [false, true] {
+                for save in [false, true] {
+                    let action = ScreenshotAction(destination: destination, copies: copy, saves: save)
+                    guard action.valid else { continue }
+                    original.action = action
+                    let restored = ScreenshotSettings(defaults: defaults)
+                    try check(restored.action == action && restored.choices.contains(action), "组合设置无法恢复。")
+                    workflows.insert(action)
+                }
+            }
+        }
+        try check(workflows.count == 11 && Set(workflows.map(\.title)).count == 11, "组合数或名称异常。")
+        defaults.removePersistentDomain(forName: suite)
+        defaults.set(60, forKey: "videoFPS")
+        defaults.set(1920, forKey: "videoSize")
+        defaults.set(15, forKey: "gifFPS")
+        defaults.set(640, forKey: "gifSize")
+        defaults.set(true, forKey: "clicks")
+        defaults.set(true, forKey: "systemAudio")
+        defaults.set(true, forKey: "mic")
+        let video = RecordingOptions(.video, defaults: defaults)
+        try check(
+            video.fps == 60 && video.maxEdge == 1920 && video.clicks && video.systemAudio && video.mic, "视频配置错误。")
+        defaults.set(true, forKey: "hideCursor")
+        let gif = RecordingOptions(.gif, defaults: defaults)
+        try check(
+            gif.fps == 15 && gif.maxEdge == 640 && !gif.cursor && !gif.clicks && !gif.systemAudio && !gif.mic,
+            "GIF 配置错误。")
+        defaults.set(true, forKey: "copyOnCapture")
+        let studio = Studio(defaults: defaults)
+        let prefs = studio.settings
+        try check(prefs.action == .copyAndPreview, "旧版自动复制设置丢失。")
+        let menu = NSMenu()
+        studio.menuNeedsUpdate(menu)
+        let settingsIndex = menu.indexOfItem(withTitle: "设置…")
+        try check(settingsIndex >= 0, "菜单栏没有设置入口。")
+        menu.performActionForItem(at: settingsIndex)
+        try check(NSApp.windows.contains { $0 is SettingsWindow && $0.isVisible }, "设置菜单没有打开窗口。")
+        studio.showSettings()
+        try await Task.sleep(for: .milliseconds(450))
+        let windows = NSApp.windows.compactMap { $0 as? SettingsWindow }.filter(\.isVisible)
+        guard windows.count == 1, let window = windows.first else { throw ShotError("设置窗口打开失败或重复打开。") }
+        defer { window.close() }
+        try Artwork.write(try await ownSource(window).screenshot(), to: url("settings.png"))
+        click(window, x: 34, fromTop: 185)
+        try await Task.sleep(for: .milliseconds(450))
+        try Artwork.write(try await ownSource(window).screenshot(), to: url("settings-custom.png"))
+        window.select(.general)
+        try await Task.sleep(for: .milliseconds(350))
+        try Artwork.write(try await ownSource(window).screenshot(), to: url("general.png"))
+        try await checkShortcuts(studio, window: window, defaults: defaults)
+        let entry = Recent(media: .image(PhotoEntry(name: "截图设置", source: input, url: url("settings-source.png"))))
+        func capture() {
+            studio.presentScreenshot(entry, image: input, screen: screen, action: prefs.action, pasteboard: board)
+        }
+        guard let actions = menu.item(withTitle: "截图后")?.submenu else { throw ShotError("缺少截图后菜单。") }
+        actions.performActionForItem(at: actions.indexOfItem(withTitle: ScreenshotAction.clipboard.title))
+        capture()
+        try check(prefs.action == .clipboard && studio.preview == nil, "仅复制模式弹出了浮窗。")
+        for _ in 0..<80 where board.data(forType: .png) == nil { try await Task.sleep(for: .milliseconds(30)) }
+        guard let data = board.data(forType: .png), let image = NSBitmapImageRep(data: data) else {
+            throw ShotError("剪贴板缺少截图。")
+        }
+        try check(image.pixelsWide == input.width && image.pixelsHigh == input.height, "复制的截图尺寸异常。")
+        try Artwork.write(try await ownSource(window).screenshot(), to: url("settings-clipboard.png"))
+        prefs.action = .preview
+        prefs.duration = 3
+        let count = board.changeCount
+        capture()
+        try await Task.sleep(for: .milliseconds(250))
+        try check(
+            studio.preview?.panel?.frame.maxX == screen.visibleFrame.maxX - 20 && board.changeCount == count,
+            "仅浮窗模式写入剪贴板或右下角定位错误。")
+        guard let first = studio.preview, let firstPanel = first.panel else { throw ShotError("缺少右下角浮窗。") }
+        let exit = NSEvent.enterExitEvent(
+            with: .mouseExited, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: firstPanel.windowNumber,
+            context: nil, eventNumber: 1, trackingNumber: 0, userData: nil)!
+        first.mouseExited(exit)
+        try await Task.sleep(for: .milliseconds(3300))
+        try check(studio.preview == nil && !firstPanel.isVisible, "3 秒自动关闭失败。")
+        prefs.onLeft = true
+        prefs.duration = 0
+        prefs.alwaysShowTools = true
+        prefs.dismissAfterAction = true
+        prefs.instantShot = false
+        prefs.includeCursor = true
+        prefs.action = .copyAndPreview
+        capture()
+        for _ in 0..<80 where studio.preview?.notice == nil { try await Task.sleep(for: .milliseconds(30)) }
+        guard let card = studio.preview, let panel = card.panel else { throw ShotError("自动复制意外关闭了浮窗。") }
+        try check(
+            card.notice == .copied && panel.frame.minX == screen.visibleFrame.minX + 20 && card.alwaysShowTools,
+            "组合模式、左下角定位或常显按钮异常。")
+        let restored = ScreenshotSettings(defaults: defaults)
+        try check(
+            restored.action == .copyAndPreview && restored.onLeft && restored.duration == 0
+                && restored.alwaysShowTools && restored.dismissAfterAction && !restored.instantShot
+                && restored.includeCursor,
+            "设置未持久化。")
+        try await Task.sleep(for: .milliseconds(350))
+        try Artwork.write(try await ownSource(window).screenshot(), to: url("settings-left.png"))
+        card.mouseExited(exit)
+        try await Task.sleep(for: .milliseconds(3300))
+        try check(panel.isVisible && card.notice == nil, "切换到从不关闭后仍在使用先前的计时。")
+        card.action(copy: true, pasteboard: board)
+        for _ in 0..<80 where card.working { try await Task.sleep(for: .milliseconds(30)) }
+        try check(studio.preview == nil && !panel.isVisible, "手动复制没有关闭浮窗。")
+        let folder = url(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        prefs.folder = folder
+        let store = ShotStore(directory: folder.appendingPathComponent("history"))
+        let originalURL = folder.appendingPathComponent("sample.png")
+        try Artwork.write(input, to: originalURL)
+        var limits = OutputPreferences()
+        limits.days = 1
+        limits.count = 1
+        for i in 1...2 {
+            let shot = SavedShot(
+                id: UUID(), name: String(i), date: Date().addingTimeInterval(Double(i)),
+                size: CGSize(width: input.width, height: input.height), scale: 2, bytes: 100)
+            try store.retain(shot, source: originalURL, limits: limits)
+        }
+        let restoredStore = ShotStore(directory: store.directory)
+        try restoredStore.load()
+        try check(restoredStore.shots.map(\.name) == ["2"], "历史重载或数量限制失败。")
+        try restoredStore.prune(limits, now: Date().addingTimeInterval(90000))
+        try check(
+            restoredStore.shots.isEmpty && FileManager.default.fileExists(atPath: originalURL.path), "历史过期清理失败。")
+        prefs.output.saveAtOne = true
+        prefs.output.days = 7
+        window.select(.output)
+        try await Task.sleep(for: .milliseconds(300))
+        try Artwork.write(try await ownSource(window).screenshot(), to: url("output.png"))
+        prefs.action = .preview
+        if case .image(let photo) = entry.media { photo.scale = 2 }
+        capture()
+        capture()
+        try check(
+            studio.previews.count == 2
+                && studio.previews[0].panel!.frame.minY > studio.previews[1].panel!.frame.maxY, "堆叠浮窗重叠。")
+        let provider = studio.preview!.dragProvider()
+        let dragged: Data = try await withCheckedThrowingContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, error in
+                if let data {
+                    continuation.resume(returning: data)
+                } else {
+                    continuation.resume(throwing: error ?? ShotError("拖出失败。"))
+                }
+            }
+        }
+        try check(
+            NSBitmapImageRep(data: dragged)?.pixelsWide == Int((CGFloat(input.width) / 2).rounded()), "1× 拖出尺寸错误。")
+        studio.preview?.close()
+        try check(studio.preview?.panel?.frame.minY == screen.visibleFrame.minY + 20, "浮窗没有补位。")
+        studio.closePreviews()
+        if case .image(let photo) = entry.media { photo.scale = 1 }
+        prefs.output = OutputPreferences()
+        prefs.workflows[Shortcut.quickCopy.rawValue] = .annotate
+        try check(ScreenshotSettings(defaults: defaults).workflow(.quickCopy) == .annotate, "快捷键工作流丢失。")
+        print("历史保留、堆叠浮窗、1× 拖出和快捷键工作流通过")
+        prefs.action = ScreenshotAction(destination: .stay, copies: true, saves: true)
+        let custom = ScreenshotSettings(defaults: defaults)
+        try check(custom.action == prefs.action && custom.folder.path == folder.path, "组合动作或保存目录丢失。")
+        let oldCount = board.changeCount
+        capture()
+        capture()
+        for _ in 0..<100 {
+            if try FileManager.default.contentsOfDirectory(atPath: folder.path).filter({ $0.hasPrefix(entry.name) })
+                .count == 2,
+                board.changeCount != oldCount
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        try check(
+            files.contains("截图设置.png") && files.contains("截图设置 (2).png") && studio.preview == nil
+                && board.changeCount != oldCount, "连续保存异常，文件 \(files)，剪贴板变化 \(board.changeCount - oldCount)。")
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for width in 32...47 {
+                let part = input.cropping(to: CGRect(x: 0, y: 0, width: width, height: 32))!
+                group.addTask {
+                    try await ImageActions.autoSave(part, name: "并发截图", folder: folder, type: .png)
+                }
+            }
+            try await group.waitForAll()
+        }
+        let batch = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("并发截图") }
+        let widths = try batch.map { try Artwork.load($0).width }.sorted()
+        try check(widths == Array(32...47), "并发保存时图片被覆盖。")
+        print("11 种组合持久化、16 张同名图片并发保存通过")
+        prefs.action = .annotate
+        try check(ScreenshotSettings(defaults: defaults).custom == custom.action, "切换预设后自定义组合丢失。")
+        prefs.firstTool = .mosaic
+        prefs.format = .jpeg
+        let saved = ScreenshotSettings(defaults: defaults)
+        try check(saved.firstTool == .mosaic && saved.format == .jpeg, "标注与保存偏好未保存。")
+        try check(PreviewCard(entry, image: input, settings: saved).saveType == .jpeg, "浮窗保存格式错误。")
+        prefs.action = ScreenshotAction(destination: .editor, saves: true)
+        capture()
+        let jpeg = folder.appendingPathComponent(entry.name).appendingPathExtension(
+            UTType.jpeg.preferredFilenameExtension!)
+        for _ in 0..<100 {
+            if FileManager.default.fileExists(atPath: jpeg.path) { break }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        let archive = try Artwork.load(jpeg)
+        try check(archive.width == input.width && archive.height == input.height, "标注前原图未保存。")
+        try await Task.sleep(for: .milliseconds(350))
+        guard
+            let editor = NSApp.windows.compactMap({ $0 as? MainWindow }).first(where: { $0.recentID == entry.id }),
+            studio.preview == nil
+        else { throw ShotError("截图后直接标注失败。") }
+        try check(editor.editor?.tool == .mosaic && editor.editor?.format == .jpeg, "打开标注没有使用偏好设置。")
+        editor.close()
+        print("截图设置、菜单、偏好迁移、剪贴板及标注检查通过")
+    }
+
+    @MainActor static func checkPreview(_ input: CGImage, on screen: NSScreen) async throws {
+        let samples = [
+            ("preview", input),
+            ("portrait", input.cropping(to: CGRect(x: 1040, y: 0, width: 424, height: 887))!),
+            ("strip", input.cropping(to: CGRect(x: 0, y: 360, width: 1774, height: 155))!),
+        ]
+        for (name, image) in samples {
+            let entry = PhotoEntry(name: "样片", source: image, url: url(name + ".png"))
+            let card = PreviewCard(Recent(media: .image(entry)), image: image, settings: Studio.shared.settings)
+            card.show(screen)
+            defer { card.close() }
+            guard let panel = card.panel, let view = panel.contentView,
+                let area = view.trackingAreas.first(where: { $0.owner === card })
+            else { throw ShotError("缺少截图浮窗或指针跟踪区域。") }
+            try check(
+                area.options.contains(.activeAlways) && panel.styleMask.contains(.nonactivatingPanel),
+                "浮窗须在后台响应指针。")
+            try check(screen.visibleFrame.contains(panel.frame) && panel.frame.size == card.size, "浮窗位置或尺寸异常。")
+            for inside in [false, true] {
+                let type: NSEvent.EventType = inside ? .mouseEntered : .mouseExited
+                let event = NSEvent.enterExitEvent(
+                    with: type, location: view.bounds.center, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                    context: nil, eventNumber: 1, trackingNumber: 0, userData: nil)!
+                if inside { card.mouseEntered(event) } else { card.mouseExited(event) }
+                try await Task.sleep(for: .milliseconds(280))
+                try check(card.hovering == inside && panel.frame.size == card.size, "浮窗悬停状态异常。")
+                let sample = try await ownSource(panel).screenshot()
+                try check(
+                    sample.width >= Int(card.size.width) && sample.height >= Int(card.size.height),
+                    "截图浮窗尚未完成渲染。")
+                try Artwork.write(sample, to: url(name + (inside ? "-hover" : "") + ".png"))
+            }
+            let closePoint = CGPoint(x: 22, y: panel.frame.height - 22)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let click = NSEvent.mouseEvent(
+                    with: type, location: closePoint, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                    context: nil, eventNumber: 2, clickCount: 1, pressure: 1)!
+                panel.sendEvent(click)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            try check(card.panel == nil && !panel.isVisible, "点按浮窗关闭按钮失败。")
+            print("浮窗", name, card.size)
+        }
+    }
+    @MainActor static func run() async throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSApp.applicationIconImage = NSImage(contentsOfFile: "Resources/modaShot.png")
+        let icon = Studio.shared.statusIcon()
+        guard let iconData = icon.tiffRepresentation, let bitmap = NSBitmapImageRep(data: iconData),
+            let template = bitmap.cgImage
+        else { throw ShotError("菜单栏图标无法渲染。") }
+        try Artwork.write(template, to: url("template.png"))
+        let input = try Artwork.load(URL(fileURLWithPath: "Resources/Lago.jpg"))
+        guard let display = NSScreen.main else { throw ShotError("没有测试显示器。") }
+        try await professionalChecks()
+        try await checkSettings(input, on: display)
+        let art = Artwork(input, sample: true)
+        let model = EditorModel(art, name: "示例 · 布莱埃斯湖", sample: true) { _ in }
+        let frame = CGRect(x: 100, y: 120, width: 1220, height: 736)
+        let win = MainWindow(
+            contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.appearance = NSAppearance(named: .aqua)
+        let host = NSHostingView(rootView: EditorView(model: model))
+        host.sizingOptions = []
+        win.contentView = host
+        win.editor = model
+        win.configureToolbar()
+        win.setFrame(frame, display: true)
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        try await Task.sleep(for: .milliseconds(450))
+        let rendered = try await Task.detached { try art.render() }.value
+        try check(input.width == 1774 && input.height == 887 && rendered.width == input.width, "图片尺寸异常")
+        try Artwork.write(rendered, to: url("render.png"))
+        for tool in DrawingTool.allCases where ![.crop, .select].contains(tool) {
+            var item = Mark(tool: tool, a: CGPoint(x: 200, y: 200), b: CGPoint(x: 370, y: 300), ink: Ink(tool))
+            item.text = "1"
+            model.put(item)
+            _ = try model.artwork.render()
+            model.undo()
+            try check(model.edits == art.edits, "撤销后画布变化")
+        }
+        let moved = BoxDrag(
+            CGPoint(x: 110, y: 110), selection: CGRect(x: 80, y: 80, width: 60, height: 60), radius: 6
+        ).updated(CGPoint(x: 450, y: 600), in: frame)
+        try check(moved.origin.x == 420, "移动选区错误")
+        model.cropping = CGRect(x: 50, y: 60, width: 701, height: 461)
+        model.applyCrop()
+        let cropped = try model.artwork.render()
+        try check(cropped.width == 701 && cropped.height == 461, "裁剪错误")
+        model.undo()
+        model.choose(.arrow)
+        model.selection = 2
+        let pixels = CaptureSource.pixels(CGSize(width: 1843, height: 1322), scale: 2, limit: 960)
+        try check(pixels.0 == 960 && pixels.1 % 2 == 0, "录制尺寸错误")
+        try await Task.sleep(for: .milliseconds(300))
+        guard let canvas = model.canvas else { throw ShotError("缺少编辑画布。") }
+        func pointer(_ kind: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) {
+            let point = canvas.convert(CGPoint(x: x, y: y), to: nil)
+            let event = NSEvent.mouseEvent(
+                with: kind, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            win.sendEvent(event)
+        }
+        model.choose(.rect)
+        pointer(.leftMouseDown, 240, 240)
+        pointer(.leftMouseDragged, 510, 380)
+        pointer(.leftMouseUp, 510, 380)
+        try check(model.edits.marks.count == 4 && model.edits.marks.last?.tool == .rect, "窗口鼠标拖动未创建矩形。")
+        model.undo()
+        model.choose(.text)
+        try await Task.sleep(for: .milliseconds(110))
+        pointer(.leftMouseDown, 210, 260)
+        pointer(.leftMouseUp, 210, 260)
+        guard let field = canvas.subviews.compactMap({ $0 as? NSTextField }).first else {
+            throw ShotError("没有进入文字编辑。")
+        }
+        if let editor = field.currentEditor() { editor.string = "字幕" } else { field.stringValue = "字幕" }
+        canvas.finishEditing()
+        try check(model.edits.marks.last?.text == "字幕", "文字标注丢失。")
+        model.undo()
+        model.choose(.arrow)
+        model.selection = 2
+        try await Task.sleep(for: .milliseconds(200))
+        let source = try await ownSource(win)
+        let opaque = try await source.screenshot(shadow: true, transparent: false)
+        try check(opaque.width > 0 && opaque.height > 0, "带阴影的窗口截图失败。")
+        let screenshot = try await source.screenshot()
+        try Artwork.write(screenshot, to: url("editor.png"))
+        print("窗口截图", screenshot.width, screenshot.height, "窗口有焦点", win.isKeyWindow)
+        let menus = win.toolbar?.items.compactMap { ($0 as? NSMenuToolbarItem)?.menu } ?? []
+        try check(menus.count == 4, "截图、历史或格式菜单缺失。")
+        for menu in menus {
+            menu.delegate?.menuNeedsUpdate?(menu)
+            menu.update()
+            try check(menu.items.count >= 3, "工具栏菜单为空。")
+        }
+        guard let formats = menus.first(where: { $0.identifier?.rawValue == "saveImage" }) else {
+            throw ShotError("缺少图片保存菜单。")
+        }
+        formats.performActionForItem(at: 2)
+        let jpeg = UTType.jpeg.preferredFilenameExtension?.uppercased() ?? "JPEG"
+        try check(model.format == .jpeg && win.subtitle.hasSuffix(jpeg), "窗口的保存格式没有更新。")
+        formats.performActionForItem(at: 1)
+        try check(model.format == .png, "切回 PNG 失败。")
+        let regular = win.frame
+        let originalWidth = canvas.bounds.width
+        model.inspectorVisible = true
+        for _ in 0..<50 where canvas.bounds.width >= originalWidth {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try await Task.sleep(for: .milliseconds(280))
+        try check(canvas.bounds.width < originalWidth, "面板挡住画布。")
+        try Artwork.write(try await source.screenshot(), to: url("inspector.png"))
+        model.choose(.text)
+        try await Task.sleep(for: .milliseconds(300))
+        try Artwork.write(try await source.screenshot(), to: url("font-inspector.png"))
+        model.background = true
+        win.setFrame(CGRect(origin: regular.origin, size: CGSize(width: 900, height: 540)), display: true)
+        try await Task.sleep(for: .milliseconds(350))
+        try Artwork.write(try await ownSource(win).screenshot(), to: url("compact.png"))
+        win.setFrame(regular, display: true)
+        model.background = false
+        model.inspectorVisible = false
+        try await Task.sleep(for: .milliseconds(450))
+        try check(canvas.bounds.width == originalWidth, "关闭面板后画布宽度没有恢复。")
+        model.choose(.crop)
+        pointer(.leftMouseDown, 165, 88)
+        pointer(.leftMouseDragged, 1080, 558)
+        pointer(.leftMouseUp, 1080, 558)
+        try await Task.sleep(for: .milliseconds(260))
+        try check(model.cropping != nil && canvas.bounds.width == originalWidth, "选择裁剪区域时画布发生了移动。")
+        try Artwork.write(try await source.screenshot(), to: url("crop.png"))
+        model.choose(.arrow)
+        model.selection = 2
+        var options = RecordingOptions(.video, defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        options.cursor = false
+        let imageSize = CGSize(
+            width: model.scale * model.edits.output.width, height: model.scale * model.edits.output.height)
+        let center = canvas.convert(canvas.bounds.center, to: nil)
+        let region = CGRect(
+            x: center.x - imageSize.width / 2, y: win.frame.height - center.y - imageSize.height / 2,
+            width: imageSize.width, height: imageSize.height
+        ).insetBy(dx: 5, dy: 5).integral
+        let scene = CaptureSource(filter: source.filter, region: region)
+        var segments: [URL] = []
+        for i in 0..<2 {
+            let segment = CaptureSegment(directory: dir)
+            try await segment.begin(source: scene, options: options)
+            for j in 0..<8 {
+                var ink = model.ink
+                ink.color = Ink.palette[(i * 3 + j) % 8]
+                model.updateInk(ink)
+                try await Task.sleep(for: .milliseconds(115))
+            }
+            let part = try await segment.end()
+            segments.append(part)
+            print("片段", i, part.lastPathComponent)
+        }
+        let clip = Clip(files: segments, mode: .video, fps: 30, name: "窗口录制")
+        let asset = try await clip.asset()
+        let duration = try await asset.load(.duration).seconds
+        try check(duration > 1.0, "拼接时长不足")
+        let trimmed = duration - 0.25
+        try await MediaExport.export(clip, from: 0.1, to: trimmed, url: url("trim.mp4")) { _ in }
+        try await MediaExport.export(clip, from: 0, to: duration, url: url("whole.mp4")) { _ in }
+        let gif = Clip(files: segments, mode: .gif, fps: 12, name: "录制动图")
+        try await MediaExport.export(gif, from: 0.1, to: trimmed, url: url("clip.gif")) { _ in }
+        guard let data = CGImageSourceCreateWithURL(url("clip.gif") as CFURL, nil) else {
+            throw ShotError("GIF 无法打开。")
+        }
+        try check(CGImageSourceGetCount(data) == Int(((trimmed - 0.1) * 12).rounded()), "GIF 帧数不正确")
+        print("录制时长", duration, "GIF 帧数", CGImageSourceGetCount(data))
+        let cm = ClipModel(clip)
+        let clipView = NSHostingView(rootView: ClipView(model: cm))
+        clipView.sizingOptions = []
+        win.contentView = clipView
+        win.editor = nil
+        win.clip = cm
+        win.configureToolbar()
+        cm.prepare()
+        try await Task.sleep(for: .milliseconds(1000))
+        cm.play()
+        try await Task.sleep(for: .milliseconds(420))
+        cm.pause()
+        cm.start = 0.18
+        cm.end = trimmed
+        try await Task.sleep(for: .milliseconds(260))
+        try Artwork.write(try await source.screenshot(), to: url("clip-window.png"))
+        try check(cm.thumbnails.count > 0 && cm.position > 0, "时间轴没有画面或播放失败")
+        cm.close()
+        win.toolbar = nil
+        win.toolbarUpdates.removeAll()
+        win.styleMask = [.borderless]
+        win.setFrame(regular, display: true)
+        win.clip = nil
+        let shared = try await SCShareableContent.currentProcess
+        if let display = shared.displays.first(where: { $0.displayID == win.screen?.displayID }),
+            let screen = win.screen
+        {
+            let prefs = ScreenshotSettings(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+            let picker = SelectionSession(mode: .video, scope: .area, content: shared, settings: prefs) {
+                _, _, _, _, _ in
+            }
+            let overlay = SelectionView(session: picker, display: display, screen: screen)
+            let demo = NSImageView(frame: win.contentView!.bounds)
+            demo.image = NSImage(cgImage: input, size: demo.frame.size)
+            demo.imageScaling = .scaleAxesIndependently
+            overlay.frame = demo.bounds
+            overlay.bar?.isHidden = false
+            overlay.selection = CGRect(x: 224, y: 132, width: 750, height: 417)
+            demo.addSubview(overlay)
+            win.contentView = demo
+            overlay.needsLayout = true
+            try await Task.sleep(for: .milliseconds(500))
+            guard let bar = overlay.bar else { throw ShotError("缺少捕捉栏。") }
+            print("视频捕捉栏", bar.frame)
+            try check(
+                bar.frame.width > 400 && bar.frame.height > 32 && overlay.bounds.contains(bar.frame), "视频捕捉栏超出窗口。")
+            try Artwork.write(try await source.screenshot(), to: url("capture.png"))
+            let videoWidth = bar.frame.width
+            picker.mode = .shot
+            picker.shot.action = .annotate
+            picker.shot.includeCursor = true
+            picker.shot.hideDesktopIcons = true
+            try check(!prefs.hideDesktopIcons, "临时隐藏图标影响了默认值。")
+            try check(prefs.action == .preview && !prefs.includeCursor, "本次截图覆盖了默认设置。")
+            try await Task.sleep(for: .milliseconds(260))
+            print("截图捕捉栏", bar.frame)
+            try Artwork.write(try await source.screenshot(), to: url("capture-once.png"))
+            try check(
+                bar.frame.width < videoWidth && bar.frame.width > 300 && overlay.bounds.contains(bar.frame),
+                "捕捉栏没有跟随模式调整。")
+            withExtendedLifetime(picker) {}
+        }
+        guard let testScreen = win.screen else { throw ShotError("没有测试显示器。") }
+        try await checkPreview(input, on: testScreen)
+        let demoImage = NSImageView(frame: win.contentView!.bounds)
+        demoImage.image = NSImage(cgImage: input, size: demoImage.frame.size)
+        demoImage.imageScaling = .scaleAxesIndependently
+        win.contentView = demoImage
+        let entry = PhotoEntry(name: "样片", source: input, url: url("preview.png"))
+        let card = PreviewCard(Recent(media: .image(entry)), image: input, settings: Studio.shared.settings)
+        let preview = NSHostingView(rootView: PreviewView(card: card))
+        preview.sizingOptions = []
+        preview.frame = CGRect(
+            origin: CGPoint(x: demoImage.bounds.maxX - card.size.width - 20, y: 20), size: card.size)
+        demoImage.addSubview(preview)
+        try await Task.sleep(for: .milliseconds(400))
+        let gifOpts = RecordingOptions(.gif, defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let segment = CaptureSegment(directory: dir)
+        try await segment.begin(source: source, options: gifOpts)
+        try await Task.sleep(for: .milliseconds(940))
+        let part = try await segment.end()
+        let gifClip = Clip(files: [part], mode: .gif, fps: 12, name: "静态画面")
+        try await MediaExport.export(gifClip, from: 0.2, to: 0.8, url: url("static.gif")) { _ in }
+        if let src = CGImageSourceCreateWithURL(url("static.gif") as CFURL, nil),
+            let first = CGImageSourceCreateImageAtIndex(src, 0, nil)
+        {
+            print("GIF 尺寸", first.width, first.height)
+            try check(first.width <= 960, "GIF 尺寸上限失效。")
+        }
+        var completed: Clip?
+        var recordingError: Error?
+        let capture = Recorder(
+            .gif, source: source, options: gifOpts, screen: testScreen, directory: dir, name: "测试动图"
+        ) {
+            clip, error in
+            completed = clip
+            recordingError = error
+        }
+        capture.start()
+        for _ in 0..<120 where capture.state == .starting { try await Task.sleep(for: .milliseconds(50)) }
+        let controls = NSHostingView(rootView: RecordBar(recorder: capture))
+        controls.sizingOptions = []
+        controls.frame = CGRect(x: 56, y: 55, width: 344, height: 56)
+        demoImage.addSubview(controls)
+        try await Task.sleep(for: .milliseconds(1120))
+        try Artwork.write(try await source.screenshot(), to: url("panels.png"))
+        capture.toggle()
+        for _ in 0..<120 where capture.state == .pausing { try await Task.sleep(for: .milliseconds(50)) }
+        try check(capture.state == .paused, "暂停失败。")
+        let pausedTime = capture.seconds
+        try await Task.sleep(for: .milliseconds(220))
+        try check(capture.seconds == pausedTime, "暂停计时仍在前进。")
+        capture.toggle()
+        for _ in 0..<120 where capture.state == .starting { try await Task.sleep(for: .milliseconds(50)) }
+        try await Task.sleep(for: .milliseconds(650))
+        capture.stop()
+        for _ in 0..<120 where completed == nil && recordingError == nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        if let recordingError { throw recordingError }
+        try check(completed?.files.count == 2, "续录拼接失败。")
+        try check(completed?.name == "测试动图", "录制文件名丢失。")
+        if let completed {
+            let asset = try await completed.asset()
+            let seconds = try await asset.load(.duration).seconds
+            try await MediaExport.export(completed, from: 0, to: seconds, url: url("resumed.gif")) { _ in }
+            print("暂停续录时长", seconds)
+        }
+        let existing = url("keep.txt")
+        try Data("original".utf8).write(to: existing)
+        do {
+            try await MediaExport.write(to: existing) { _ in throw CancellationError() }
+        } catch is CancellationError {}
+        try check(try Data(contentsOf: existing) == Data("original".utf8), "取消导出覆盖了原文件。")
+        win.close()
+    }
+}

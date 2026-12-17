@@ -1,0 +1,356 @@
+import AVFoundation
+import AppKit
+import ImageIO
+import ScreenCaptureKit
+import UniformTypeIdentifiers
+
+enum Mode: String, CaseIterable {
+    case shot = "截图"
+    case gif = "录 GIF"
+    case video = "录视频"
+    var symbol: String {
+        switch self {
+        case .shot: "camera"
+        case .gif: "livephoto"
+        case .video: "video"
+        }
+    }
+    var isMovie: Bool { self != .shot }
+}
+
+enum Scope: String, CaseIterable {
+    case area = "区域"
+    case window = "窗口"
+    case display = "全屏"
+    var symbol: String {
+        switch self {
+        case .area: "rectangle.dashed"
+        case .window: "macwindow"
+        case .display: "display"
+        }
+    }
+}
+
+struct ShotError: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
+enum CaptureName {
+    static let standard = "{类型} {日期} {时间}"
+    static let tokens = ["{类型}", "{日期}", "{时间}", "{毫秒}"]
+
+    static func render(_ template: String, kind: String, date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH.mm.ss SSS"
+        let values = [kind] + formatter.string(from: date).components(separatedBy: " ")
+        var result = template
+        for (key, value) in zip(tokens, values) {
+            result = result.replacingOccurrences(of: key, with: value)
+        }
+        let forbidden = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/:"))
+        let clean = result.components(separatedBy: forbidden).joined(separator: "-")
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        // 为扩展名、自动编号和文件系统的字节上限留出空间。
+        var name = ""
+        for character in clean {
+            guard name.utf8.count + character.utf8.count <= 220 else { break }
+            name.append(character)
+        }
+        return name.isEmpty ? values.prefix(3).joined(separator: " ") : name
+    }
+}
+
+func durationText(_ seconds: Double, fine: Bool = false) -> String {
+    let tenths = Int(max(0, seconds) * 10)
+    let time = String(format: "%02d:%02d", tenths / 600, tenths / 10 % 60)
+    return fine ? time + ".\(tenths % 10)" : time
+}
+
+struct RecordingOptions {
+    var fps: Int
+    var cursor: Bool
+    var clicks: Bool
+    var systemAudio: Bool
+    var mic: Bool
+    var maxEdge: Int
+
+    init(_ mode: Mode, defaults: UserDefaults = .standard) {
+        let gif = mode == .gif
+        fps = defaults.integer(forKey: gif ? "gifFPS" : "videoFPS")
+        if fps <= 0 { fps = gif ? 12 : 30 }
+        cursor = mode.isMovie && !defaults.bool(forKey: "hideCursor")
+        clicks = cursor && defaults.bool(forKey: "clicks")
+        systemAudio = mode == .video && defaults.bool(forKey: "systemAudio")
+        mic = mode == .video && defaults.bool(forKey: "mic")
+        maxEdge = defaults.integer(forKey: gif ? "gifSize" : "videoSize")
+        if maxEdge <= 0 { maxEdge = gif ? 960 : 2560 }
+    }
+}
+
+struct CaptureSource {
+    let filter: SCContentFilter
+    let region: CGRect?
+    var points: CGSize { region?.size ?? filter.contentRect.size }
+
+    static func pixels(_ size: CGSize, scale: CGFloat, limit: Int?) -> (Int, Int) {
+        let factor = limit.map { min(scale, CGFloat($0) / max(size.width, size.height, 1)) } ?? scale
+        let divisor = limit == nil ? 1 : 2
+        func edge(_ n: CGFloat) -> Int { max(divisor, Int((n * factor).rounded()) / divisor * divisor) }
+        return (edge(size.width), edge(size.height))
+    }
+
+    func configuration(_ options: RecordingOptions? = nil) -> SCStreamConfiguration {
+        let c = SCStreamConfiguration()
+        (c.width, c.height) = Self.pixels(points, scale: CGFloat(filter.pointPixelScale), limit: options?.maxEdge)
+        if let region { c.sourceRect = region }
+        c.showsCursor = options?.cursor ?? false
+        c.ignoreShadowsSingleWindow = true
+        c.captureResolution = .best
+        c.colorSpaceName = CGColorSpace.sRGB
+        if let options {
+            c.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(options.fps))
+            c.queueDepth = 3
+            c.capturesAudio = options.systemAudio
+            c.captureMicrophone = options.mic
+            c.excludesCurrentProcessAudio = true
+            c.showMouseClicks = options.clicks
+            c.streamName = "modaShot"
+        }
+        return c
+    }
+
+    func screenshot(includeCursor: Bool = false, shadow: Bool = false, transparent: Bool = true) async throws
+        -> CGImage
+    {
+        let config = configuration()
+        config.showsCursor = includeCursor
+        if filter.style == .window {
+            config.ignoreShadowsSingleWindow = !shadow
+            config.shouldBeOpaque = !transparent
+        }
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    }
+}
+
+// 暂停时结束当前文件并释放采集流。只有收到系统的写入完成通知才允许读取该片段。
+@MainActor
+final class CaptureSegment: NSObject, SCRecordingOutputDelegate, SCStreamDelegate {
+    private var stream: SCStream?
+    private var output: SCRecordingOutput?
+    private var result: Result<URL, Error>?
+    private var waiter: CheckedContinuation<URL, Error>?
+    var interrupted: ((Error?) -> Void)?
+    private let url: URL
+    private var stopping = false
+    private var started = false
+
+    init(directory: URL) { url = directory.appendingPathComponent(UUID().uuidString + ".mp4") }
+
+    func begin(source: CaptureSource, options: RecordingOptions) async throws {
+        let config = SCRecordingOutputConfiguration()
+        config.outputURL = url
+        config.outputFileType = .mp4
+        config.videoCodecType = .h264
+        let output = SCRecordingOutput(configuration: config, delegate: self)
+        let stream = SCStream(filter: source.filter, configuration: source.configuration(options), delegate: self)
+        try stream.addRecordingOutput(output)
+        self.output = output
+        self.stream = stream
+        do {
+            try await stream.startCapture()
+            if let result {
+                _ = try result.get()
+                throw ShotError("系统已结束本次录制。")
+            }
+            started = true
+        } catch {
+            stopping = true
+            try? await stream.stopCapture()
+            finish(.failure(error))
+            throw error
+        }
+    }
+
+    func end() async throws -> URL {
+        stopping = true
+        if let stream, result == nil {
+            do { try await stream.stopCapture() } catch { scheduleFailure(error) }
+        }
+        if let result { return try result.get() }
+        scheduleFailure(ShotError("系统尚未完成录制文件写入，请检查磁盘空间。"))
+        return try await withCheckedThrowingContinuation { waiter = $0 }
+    }
+
+    private func scheduleFailure(_ error: Error) {
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            self?.finish(.failure(error))
+        }
+    }
+
+    private func finish(_ outcome: Result<URL, Error>) {
+        guard result == nil else { return }
+        result = outcome
+        stream = nil
+        output = nil
+        waiter?.resume(with: outcome)
+        waiter = nil
+        if started && !stopping {
+            switch outcome {
+            case .success: interrupted?(nil)
+            case .failure(let error): interrupted?(error)
+            }
+        }
+        interrupted = nil
+    }
+
+    nonisolated func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.finish(.success(self.url))
+        }
+    }
+
+    nonisolated func recordingOutput(_ recordingOutput: SCRecordingOutput, didFailWithError error: Error) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let stream = self.stream
+            self.finish(.failure(error))
+            try? await stream?.stopCapture()
+        }
+    }
+
+    nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
+        Task { @MainActor [weak self] in self?.scheduleFailure(error) }
+    }
+}
+
+struct Clip {
+    let files: [URL]
+    let mode: Mode
+    let fps: Int
+    let name: String
+
+    func asset() async throws -> AVAsset {
+        guard let first = files.first else { throw ShotError("没有可用的录制片段。") }
+        if files.count == 1 { return AVURLAsset(url: first) }
+        let composition = AVMutableComposition()
+        for url in files {
+            let segment = AVURLAsset(url: url)
+            let duration = try await segment.load(.duration)
+            guard duration.isNumeric, duration.seconds > 0 else { throw ShotError("录制片段无法读取。") }
+            try await composition.insertTimeRange(
+                CMTimeRange(start: .zero, duration: duration), of: segment, at: composition.duration)
+        }
+        return composition
+    }
+}
+
+// 在目标目录中写临时文件，导出完成后一次性替换，取消或失败时保留原文件。
+enum MediaExport {
+    static func write(to destination: URL, body: (URL) async throws -> Void) async throws {
+        let manager = FileManager.default
+        let temp = destination.deletingLastPathComponent().appendingPathComponent(".modaShot-" + UUID().uuidString)
+            .appendingPathExtension(destination.pathExtension)
+        defer { try? manager.removeItem(at: temp) }
+        try await body(temp)
+        try Task.checkCancellation()
+        if manager.fileExists(atPath: destination.path) {
+            _ = try manager.replaceItemAt(destination, withItemAt: temp)
+        } else {
+            try manager.moveItem(at: temp, to: destination)
+        }
+    }
+
+    static func export(
+        _ clip: Clip, from: Double, to: Double, url: URL, progress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        let asset = try await clip.asset()
+        let duration = try await asset.load(.duration)
+        guard from >= 0, to > from, duration.isNumeric, from < duration.seconds else {
+            throw ShotError("请选择有效的时间范围。")
+        }
+        let end = min(duration.seconds, to)
+        let trimmed = from > 0.0001 || duration.seconds - end > 0.0001
+        let range = CMTimeRange(
+            start: CMTime(seconds: from, preferredTimescale: 60000),
+            end: CMTime(seconds: end, preferredTimescale: 60000))
+        try await write(to: url) { temp in
+            if clip.mode == .gif {
+                try await gif(asset: asset, range: range, fps: clip.fps, output: temp, progress: progress)
+            } else if !trimmed, clip.files.count == 1 {
+                try FileManager.default.copyItem(at: clip.files[0], to: temp)
+            } else {
+                let preset = trimmed ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough
+                guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
+                    throw ShotError("系统无法创建视频导出任务。")
+                }
+                let updates = Task {
+                    for await state in session.states(updateInterval: 0.2) {
+                        if case .exporting(let value) = state { progress(value.fractionCompleted) }
+                    }
+                }
+                defer { updates.cancel() }
+                session.timeRange = range
+                try await session.export(to: temp, as: .mp4)
+            }
+        }
+    }
+
+    private static func gif(asset: AVAsset, range: CMTimeRange, fps: Int, output: URL, progress: (Double) -> Void)
+        async throws
+    {
+        let count = max(1, Int((range.duration.seconds * Double(fps)).rounded()))
+        guard
+            let writer = CGImageDestinationCreateWithURL(
+                output as CFURL, UTType.gif.identifier as CFString, count, nil)
+        else {
+            throw ShotError("无法创建 GIF 文件。")
+        }
+        CGImageDestinationSetProperties(
+            writer, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw ShotError("录制文件没有视频轨道。")
+        }
+        let reader = try AVAssetReader(asset: asset)
+        let frames = AVAssetReaderTrackOutput(
+            track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        frames.alwaysCopiesSampleData = false
+        guard reader.canAdd(frames) else { throw ShotError("无法解码视频。") }
+        reader.add(frames)
+        reader.timeRange = range
+        guard reader.startReading() else { throw reader.error ?? ShotError("无法读取录制片段。") }
+        defer { reader.cancelReading() }
+        let context = CIContext(options: [.cacheIntermediates: false])
+        var next = frames.copyNextSampleBuffer()
+        var image: CGImage?
+        for index in 0..<count {
+            try Task.checkCancellation()
+            try autoreleasepool {
+                let time = range.start.seconds + Double(index) / Double(fps)
+                var current: CMSampleBuffer?
+                while let sample = next,
+                    sample.presentationTimeStamp.seconds <= time + 0.0005 || (current == nil && image == nil)
+                {
+                    current = sample
+                    next = frames.copyNextSampleBuffer()
+                }
+                if let pixel = current?.imageBuffer {
+                    let ci = CIImage(cvPixelBuffer: pixel)
+                    image = context.createCGImage(ci, from: ci.extent)
+                }
+                guard let image else { throw reader.error ?? ShotError("没有可用的视频画面。") }
+                let tick = 100.0 / Double(fps)
+                let delay = ((Double(index + 1) * tick).rounded() - (Double(index) * tick).rounded()) / 100
+                CGImageDestinationAddImage(
+                    writer, image,
+                    [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay]] as CFDictionary)
+            }
+            if index % 4 == 0 { progress(Double(index + 1) / Double(count)) }
+        }
+        if let error = reader.error { throw error }
+        guard CGImageDestinationFinalize(writer) else { throw ShotError("GIF 写入失败，请检查可用空间。") }
+    }
+}

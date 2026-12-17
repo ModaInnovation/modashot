@@ -1,0 +1,406 @@
+import AppKit
+import SwiftUI
+
+// 部分命令行工具链仅提供属性包装器，未内置同名的 SwiftUI 宏。
+typealias ViewState<Value> = SwiftUI.State<Value>
+
+enum Theme {
+    static let tint = NSColor(hex: 0x515add)
+    static let workspace = NSColor(hex: 0xf6f6f8)
+    static let accent = Color(nsColor: tint)
+    static let rule = Color.black.opacity(0.12)
+    static let spectrum = AngularGradient(
+        colors: [.red, .orange, .yellow, .green, .cyan, .blue, .purple, .pink, .red], center: .center)
+    static let secondary = Color.secondary
+    static let text = Color.primary
+}
+
+extension View {
+    @ViewBuilder func floatingSurface<S: Shape>(_ shape: S) -> some View {
+        if #available(macOS 26, *) {
+            glassEffect(.regular, in: shape)
+        } else {
+            background(.regularMaterial, in: shape)
+                .overlay(shape.stroke(Theme.rule, lineWidth: 0.5).allowsHitTesting(false))
+                .shadow(color: .black.opacity(0.10), radius: 7, y: 3)
+        }
+    }
+
+    func primaryAction(_ color: Color = Theme.accent) -> some View {
+        buttonStyle(FloatingActionStyle(color: color))
+    }
+}
+
+// 截图预览与录制条不抢前台焦点，主操作仍需清晰可辨。
+private struct FloatingActionStyle: ButtonStyle {
+    let color: Color
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(.body.weight(.medium)).padding(.horizontal, 15).frame(height: 34)
+            .foregroundStyle(.white).contentShape(Capsule())
+            .background {
+                if #available(macOS 26, *) {
+                    Capsule().fill(color).glassEffect(.regular.tint(color).interactive(enabled), in: Capsule())
+                } else {
+                    Capsule().fill(color)
+                }
+            }
+            .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.45)
+    }
+}
+
+struct ToolButton: View {
+    let symbol: String
+    let title: String
+    var active = false
+    var size: CGFloat = 17
+    let perform: () -> Void
+    @ViewState private var hover = false
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        Button(action: perform) {
+            Group {
+                if symbol == "textformat" {
+                    Text("T").font(.system(size: 19, weight: .semibold, design: .serif))
+                } else {
+                    Image(systemName: symbol).font(.system(size: size, weight: .medium))
+                }
+            }
+            .frame(width: 35, height: 35).contentShape(Circle())
+            .foregroundStyle(active ? Theme.accent : .primary)
+            .opacity(enabled ? 1 : 0.33)
+            .background(
+                active ? Theme.accent.opacity(0.14) : Color.primary.opacity(hover && enabled ? 0.07 : 0),
+                in: Circle())
+        }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+            .accessibilityAddTraits(active ? .isSelected : [])
+            .onHover { hover = $0 }
+    }
+}
+
+struct Separator: View {
+    var body: some View { Divider().frame(height: 18).padding(.horizontal, 4) }
+}
+
+struct EditorView: View {
+    @ObservedObject var model: EditorModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                ImageCanvas(model: model)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                    .overlay(alignment: .bottom) { feedback.padding(.bottom, 24) }
+                if model.inspectorVisible {
+                    Inspector(model: model).frame(width: 272).padding(.trailing, 18).padding(.vertical, 12)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }.animation(reduceMotion ? nil : .snappy(duration: 0.23), value: model.inspectorVisible)
+            annotationBar.padding(.horizontal, 19).padding(.bottom, 17)
+        }.background(Color(nsColor: Theme.workspace).ignoresSafeArea())
+            .tint(Theme.accent).preferredColorScheme(.light)
+    }
+
+    @ViewBuilder private var feedback: some View {
+        if !model.message.isEmpty {
+            Label(model.message, systemImage: "checkmark.circle.fill").lineLimit(1).font(.body.weight(.medium))
+                .padding(.horizontal, 17).padding(.vertical, 10).floatingSurface(Capsule()).allowsHitTesting(false)
+        }
+    }
+
+    private var annotationBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 1) {
+                ToolButton(symbol: "arrow.uturn.backward", title: "撤销　⌘Z", size: 15) { model.undo() }.disabled(
+                    !model.canUndo)
+                ToolButton(symbol: "arrow.uturn.forward", title: "重做　⇧⌘Z", size: 15) { model.undo(true) }.disabled(
+                    !model.canRedo)
+            }.padding(6).floatingSurface(Capsule()).frame(maxWidth: .infinity, alignment: .leading)
+            if let area = model.cropping {
+                HStack(spacing: 14) {
+                    Text("\(Int(area.width)) × \(Int(area.height)) px").monospacedDigit()
+                    Button("取消") { model.choose(.select) }.buttonStyle(.plain)
+                    Button("完成裁剪") { model.applyCrop() }.primaryAction().disabled(area.width < 2 || area.height < 2)
+                }.padding(.leading, 17).padding([.vertical, .trailing], 6).floatingSurface(Capsule()).fixedSize()
+            } else {
+                drawingTools
+            }
+            zoomBar.frame(maxWidth: .infinity, alignment: .trailing)
+        }.frame(height: 47)
+    }
+
+    private var drawingTools: some View {
+        HStack(spacing: 3) {
+            ForEach(DrawingTool.allCases, id: \.self) { tool in
+                if tool == .pen || tool == .text { Separator() }
+                ToolButton(
+                    symbol: tool.symbol, title: tool.rawValue + "　" + tool.key.uppercased(),
+                    active: model.tool == tool
+                ) {
+                    if model.tool == tool { model.inspectorVisible.toggle() } else { model.choose(tool) }
+                }
+            }
+            Separator()
+            Button {
+                model.inspectorVisible.toggle()
+            } label: {
+                HStack(spacing: 9) {
+                    if [.select, .crop, .mosaic].contains(model.activeTool) {
+                        Image(systemName: "square.on.square.dashed").font(.system(size: 16)).frame(width: 23)
+                    } else {
+                        Circle().fill(Color(nsColor: model.ink.color)).frame(width: 15, height: 15)
+                            .overlay(Circle().stroke(Theme.rule, lineWidth: 0.7)).padding(4)
+                            .overlay(Circle().stroke(Theme.spectrum, lineWidth: 2.2))
+                    }
+                    Image(systemName: "slider.horizontal.3").font(.system(size: 16, weight: .medium))
+                }.padding(.horizontal, 10).frame(height: 35).contentShape(Capsule())
+                    .foregroundStyle(model.inspectorVisible ? Theme.accent : .primary)
+                    .background(Theme.accent.opacity(model.inspectorVisible ? 0.13 : 0), in: Capsule())
+            }.buttonStyle(.plain).accessibilityLabel("样式与背景").help("显示或隐藏样式与背景")
+        }.padding(6).floatingSurface(Capsule()).fixedSize()
+    }
+
+    private var zoomBar: some View {
+        HStack(spacing: 0) {
+            ToolButton(symbol: "minus", title: "缩小　⌘−", size: 13) { model.setZoom(model.scale / 1.25) }
+            Menu {
+                Button("适合窗口　⌘0") { model.setZoom(0) }
+                Divider()
+                ForEach([25, 50, 75, 100, 150, 200, 300], id: \.self) { n in
+                    Button("\(n)%") { model.setZoom(CGFloat(n) / 100) }
+                }
+            } label: {
+                Text("\(Int((model.scale*100).rounded()))%").monospacedDigit().foregroundStyle(.primary)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 45).help("缩放比例与适合窗口")
+            ToolButton(symbol: "plus", title: "放大　⌘+", size: 13) { model.setZoom(model.scale * 1.25) }
+        }.padding(6).floatingSurface(Capsule()).fixedSize()
+    }
+}
+
+struct Inspector: View {
+    @ObservedObject var model: EditorModel
+    var tool: DrawingTool { model.activeTool }
+    func change<T>(_ key: WritableKeyPath<Ink, T>, _ value: T, slider: Bool = false) {
+        var ink = model.ink
+        ink[keyPath: key] = value
+        model.updateInk(ink, slider: slider)
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Picker("设置", selection: $model.background) {
+                    Text("标注样式").tag(false)
+                    Text("背景").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().controlSize(.large)
+                Button {
+                    model.inspectorVisible = false
+                } label: {
+                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).frame(
+                        width: 28, height: 28
+                    )
+                    .background(.primary.opacity(0.065), in: Circle())
+                }.buttonStyle(.plain).help("收起面板").accessibilityLabel("收起面板")
+            }.padding(16)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if model.background { borderPanel } else { stylePanel }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 6)
+            }.scrollBounceBehavior(.basedOnSize)
+            HStack {
+                Button {
+                    if model.background { model.updateBorder(BorderStyle()) } else { model.updateInk(Ink(tool)) }
+                } label: {
+                    Label("恢复默认", systemImage: "arrow.counterclockwise")
+                }.buttonStyle(.plain).disabled(!model.background && [.select, .crop].contains(tool))
+                Spacer()
+                Button {
+                    Studio.shared.showShortcuts()
+                } label: {
+                    Image(systemName: "keyboard").font(.system(size: 17))
+                }
+                .buttonStyle(.plain).help("快捷键")
+            }.padding(.horizontal, 20).frame(height: 48).foregroundStyle(.secondary).font(.system(size: 12))
+        }.floatingSurface(RoundedRectangle(cornerRadius: 24))
+    }
+    @ViewBuilder var stylePanel: some View {
+        if tool == .select {
+            Label("选择与移动", systemImage: "cursorarrow")
+            Text("点选标注来修改样式，拖动可移动。双击文字可编辑内容。").font(.system(size: 13)).foregroundStyle(Theme.secondary).lineSpacing(
+                4)
+            Button("清空标注") {
+                var state = model.edits
+                state.marks = []
+                model.replace(state)
+            }.disabled(model.edits.marks.isEmpty)
+        } else if tool == .crop {
+            Label("裁剪", systemImage: "crop")
+            Text("拖动选择保留的区域，按回车键完成裁剪。").foregroundStyle(Theme.secondary).lineSpacing(4)
+            if let box = model.cropping { Text("\(Int(box.width)) × \(Int(box.height)) px").monospacedDigit() }
+        } else if tool == .mosaic {
+            numberField("马赛克大小", model.ink.width, 3...40) { change(\.width, $0, slider: true) }
+        } else {
+            if tool == .arrow { arrowPicker }
+            HStack {
+                Text("颜色")
+                Spacer()
+                Button {
+                    NSColorSampler().show { color in if let color { change(\.color, color) } }
+                } label: {
+                    Image(systemName: "eyedropper").font(.system(size: 14))
+                }.buttonStyle(.plain).help("从屏幕取色")
+            }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: 6), spacing: 13) {
+                ForEach(Ink.palette.indices, id: \.self) { i in
+                    let color = Ink.palette[i]
+                    Button {
+                        change(\.color, color)
+                    } label: {
+                        Circle().fill(Color(nsColor: color)).frame(width: 23, height: 23)
+                            .overlay(Circle().stroke(Theme.rule, lineWidth: 0.8))
+                            .overlay(
+                                Circle().stroke(
+                                    model.ink.color == color
+                                        ? (i == 10 ? Theme.accent : Color(nsColor: color)) : .clear, lineWidth: 1.8
+                                ).padding(-3))
+                    }.buttonStyle(.plain).accessibilityLabel(
+                        ["红色", "橙色", "黄色", "绿色", "青色", "蓝色", "紫色", "粉色", "黑色", "灰色", "白色"][i])
+                }
+                ColorPicker(
+                    "自定义颜色",
+                    selection: Binding(
+                        get: { Color(nsColor: model.ink.color) }, set: { change(\.color, NSColor($0)) }),
+                    supportsOpacity: false
+                ).labelsHidden().controlSize(.large).frame(width: 23, height: 23)
+                    .clipShape(Circle()).contentShape(Circle())
+                    .overlay(Circle().strokeBorder(Theme.spectrum, lineWidth: 4).allowsHitTesting(false))
+                    .help("自定义颜色")
+            }.padding(.bottom, 4)
+            Divider()
+            if [.text, .number].contains(tool) {
+                numberField(tool == .number ? "直径" : "字号", model.ink.fontSize, 10...64) {
+                    change(\.fontSize, $0, slider: true)
+                }
+            } else {
+                numberField("粗细", model.ink.width, 1...(tool == .marker ? 36 : 14)) {
+                    change(\.width, $0, slider: true)
+                }
+            }
+            numberField("不透明度", model.ink.opacity * 100, 5...100, unit: "%") {
+                change(\.opacity, $0 / 100, slider: true)
+            }
+            Divider()
+            if tool == .text {
+                Picker("字体", selection: Binding(get: { model.ink.font }, set: { change(\.font, $0) })) {
+                    ForEach(AnnotationFont.allCases, id: \.self) { font in Text(font.rawValue).tag(font) }
+                }
+                toggle("加粗", \.bold)
+                toggle("底色标签", \.label)
+            }
+            if [.rect, .oval].contains(tool) { toggle("填充", \.fill) }
+            if [.rect, .oval, .line].contains(tool) { toggle("虚线", \.dashed) }
+            toggle("阴影", \.shadow)
+            if tool != .text || model.ink.label { toggle("白色描边", \.outline) }
+        }
+        if model.tool == .select && model.selected != nil {
+            Button("删除标注", role: .destructive, action: model.delete)
+        }
+    }
+    var arrowPicker: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("箭头样式")
+            HStack(spacing: 0) {
+                ForEach(ArrowShape.allCases, id: \.self) { shape in
+                    let selected = model.ink.arrow == shape
+                    Button {
+                        change(\.arrow, shape)
+                    } label: {
+                        Canvas { context, size in
+                            var ink = Ink(.arrow)
+                            ink.arrow = shape
+                            let path = Path(
+                                Mark(tool: .arrow, a: CGPoint(x: 2, y: 15), b: CGPoint(x: 21, y: 3), ink: ink).path(
+                                    0.24))
+                            let c = GraphicsContext.Shading.color(selected ? Theme.accent : Theme.text)
+                            if [.curved, .filled].contains(shape) {
+                                context.fill(path, with: c)
+                            } else {
+                                context.stroke(
+                                    path, with: c,
+                                    style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                            }
+                        }.frame(width: 23, height: 18).frame(maxWidth: .infinity).frame(height: 32)
+                            .background(selected ? Color.white : .clear, in: Capsule())
+                            .shadow(color: .black.opacity(selected ? 0.08 : 0), radius: 2, y: 1)
+                            .contentShape(Capsule())
+                    }.buttonStyle(.plain).help(shape.rawValue + "箭头").accessibilityLabel(shape.rawValue + "箭头")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }.padding(3).background(Color.primary.opacity(0.055), in: Capsule())
+        }
+    }
+    func toggle(_ label: String, _ key: WritableKeyPath<Ink, Bool>) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            Toggle(label, isOn: Binding(get: { model.ink[keyPath: key] }, set: { change(key, $0) })).labelsHidden()
+                .toggleStyle(.switch).controlSize(.small)
+        }
+    }
+    func numberField(
+        _ label: String, _ value: CGFloat, _ range: ClosedRange<CGFloat>, unit: String = " px",
+        onChange: @escaping (CGFloat) -> Void
+    ) -> some View {
+        VStack(spacing: 7) {
+            HStack {
+                Text(label)
+                Spacer()
+                Text(String(Int(value.rounded())) + unit).font(.callout.monospacedDigit()).foregroundStyle(
+                    .secondary)
+            }
+            Slider(
+                value: Binding(get: { value }, set: { onChange($0.rounded()) }), in: range,
+                onEditingChanged: model.sliderEditingChanged
+            ).accessibilityLabel(label).controlSize(.small)
+        }
+    }
+    @ViewBuilder var borderPanel: some View {
+        BackgroundPresets(model: model)
+        Text("背景样式")
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: 3), spacing: 9) {
+            ForEach(BorderStyle.themes.indices, id: \.self) { i in
+                Button {
+                    var frame = model.edits.border
+                    frame.index = i
+                    model.updateBorder(frame)
+                } label: {
+                    ZStack {
+                        if i == 0 {
+                            Color.white
+                            Image(systemName: "nosign").foregroundStyle(Theme.secondary)
+                        } else {
+                            LinearGradient(
+                                colors: BorderStyle.themes[i].map { Color(nsColor: NSColor(hex: $0)) },
+                                startPoint: .topLeading, endPoint: .bottomTrailing)
+                        }
+                    }.frame(height: 43).clipShape(RoundedRectangle(cornerRadius: 8)).overlay(
+                        RoundedRectangle(cornerRadius: 8).stroke(
+                            model.edits.border.index == i ? Theme.accent : Theme.rule,
+                            lineWidth: model.edits.border.index == i ? 2 : 1))
+                }.buttonStyle(.plain).help(i == 0 ? "无背景" : "背景 \(i)")
+            }
+        }
+        Divider()
+        borderField("边距", \.margin, 180)
+        borderField("圆角", \.radius, 70)
+        borderField("阴影", \.shadow, 100)
+    }
+    func borderField(_ title: String, _ key: WritableKeyPath<BorderStyle, CGFloat>, _ max: CGFloat) -> some View {
+        numberField(title, model.edits.border[keyPath: key], 0...max) { value in
+            var style = model.edits.border
+            if style.index == 0 { style.index = 1 }
+            style[keyPath: key] = value
+            model.updateBorder(style, slider: true)
+        }
+    }
+}

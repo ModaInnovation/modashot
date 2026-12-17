@@ -1,0 +1,563 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+// 选区和裁剪共用八个调整点。坐标保持在当前显示器或图片的有效范围内。
+struct BoxDrag {
+    enum Kind {
+        case fresh, move
+        case resize(Int)
+    }
+    let start: CGPoint
+    let initial: CGRect
+    let kind: Kind
+    init(_ point: CGPoint, selection: CGRect, radius: CGFloat, forceNew: Bool = false) {
+        start = point
+        initial = selection
+        if !forceNew, !selection.isEmpty,
+            let handle = selection.handles.firstIndex(where: { $0.distance(to: point) < radius })
+        {
+            kind = .resize(handle)
+        } else if !forceNew && selection.contains(point) {
+            kind = .move
+        } else {
+            kind = .fresh
+        }
+    }
+    func updated(_ point: CGPoint, in limit: CGRect) -> CGRect {
+        let q = point.bounded(limit)
+        switch kind {
+        case .fresh: return CGRect(start.bounded(limit), q)
+        case .move:
+            let x = min(limit.maxX - initial.width, max(limit.minX, initial.minX + q.x - start.x))
+            let y = min(limit.maxY - initial.height, max(limit.minY, initial.minY + q.y - start.y))
+            return CGRect(origin: CGPoint(x: x, y: y), size: initial.size)
+        case .resize(let i):
+            var a = initial.origin
+            var b = CGPoint(x: initial.maxX, y: initial.maxY)
+            if [0, 6, 7].contains(i) { a.x = q.x }
+            if [2, 3, 4].contains(i) { b.x = q.x }
+            if [0, 1, 2].contains(i) { a.y = q.y }
+            if [4, 5, 6].contains(i) { b.y = q.y }
+            return CGRect(a, b)
+        }
+    }
+}
+
+func drawSelection(_ box: CGRect, within mask: CGRect? = nil, knob: CGFloat = 7, selected: Bool = false) {
+    if let mask {
+        let p = NSBezierPath(rect: mask)
+        p.appendRect(box)
+        p.windingRule = .evenOdd
+        NSColor(calibratedRed: 0.10, green: 0.17, blue: 0.28, alpha: 0.32).setFill()
+        p.fill()
+    }
+    guard box.width > 0 && box.height > 0 else { return }
+    let border = NSBezierPath(rect: box)
+    NSColor.white.setStroke()
+    border.lineWidth = 3
+    border.stroke()
+    NSColor(hex: 0x555dca).setStroke()
+    border.lineWidth = 1.5
+    border.stroke()
+    for (i, p) in box.handles.enumerated() where !selected || i % 2 == 0 {
+        let r = CGRect(x: p.x - knob / 2, y: p.y - knob / 2, width: knob, height: knob)
+        let handle = NSBezierPath(roundedRect: r, xRadius: 2.5, yRadius: 2.5)
+        NSColor.white.setFill()
+        handle.fill()
+        handle.lineWidth = 1.25
+        handle.stroke()
+    }
+}
+
+@MainActor
+final class EditorModel: ObservableObject {
+    let source: CGImage
+    let name: String
+    let onChange: (Edits) -> Void
+    @Published private(set) var edits: Edits
+    @Published var tool: DrawingTool = .arrow
+    @Published var selection: Int?
+    @Published var cropping: CGRect?
+    @Published var background = false
+    @Published var inspectorVisible = false
+    @Published var zoom: CGFloat = 0
+    @Published var fitted: CGFloat = 1
+    @Published var message = ""
+    @Published var busy = false
+    @Published var format: UTType = .png
+    @Published private var presets: [String: Ink] = [:]
+    let settings: ScreenshotSettings?
+    var sourceScale: CGFloat = 1
+    private var previous: [Edits] = [], next: [Edits] = []
+    private var continuous = false
+    private var sliding = false
+    private var slidingTool: DrawingTool?
+    private var messageTask: Task<Void, Never>?
+    weak var canvas: DrawingView?
+
+    init(
+        _ art: Artwork, name: String, sample: Bool = false, settings: ScreenshotSettings? = nil,
+        onChange: @escaping (Edits) -> Void
+    ) {
+        source = art.source
+        edits = art.edits
+        self.name = name
+        self.onChange = onChange
+        self.settings = settings
+        settings?.$inks.assign(to: &$presets)
+        if sample && art.edits == Artwork(art.source, sample: true).edits {
+            for i in art.edits.marks.indices {
+                var state = art.edits
+                state.marks = Array(state.marks.prefix(i))
+                previous.append(state)
+            }
+            selection = art.edits.marks.indices.last
+        }
+    }
+    var artwork: Artwork {
+        var a = Artwork(source)
+        a.edits = edits
+        return a
+    }
+    var selected: Mark? { selection.flatMap { edits.marks.indices.contains($0) ? edits.marks[$0] : nil } }
+    var activeTool: DrawingTool { selected?.tool ?? tool }
+    var newInk: Ink { presets[tool.key] ?? Ink(tool) }
+    var ink: Ink { selected?.ink ?? newInk }
+    var canUndo: Bool { !previous.isEmpty }
+    var canRedo: Bool { !next.isEmpty }
+    var scale: CGFloat { zoom > 0 ? zoom : fitted }
+    func setZoom(_ factor: CGFloat) { zoom = factor == 0 ? 0 : min(6, max(0.03, factor)) }
+    func notify(_ text: String) {
+        messageTask?.cancel()
+        message = text
+        messageTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.7))
+            if !Task.isCancelled { self?.message = "" }
+        }
+    }
+    func choose(_ value: DrawingTool) {
+        canvas?.finishEditing()
+        tool = value
+        selection = nil
+        background = false
+        cropping = nil
+        canvas?.window?.makeFirstResponder(canvas)
+    }
+    func replace(_ updated: Edits, coalescing: Bool = false) {
+        guard edits != updated else { return }
+        if !continuous || !coalescing {
+            previous.append(edits)
+            if previous.count > 60 { previous.removeFirst() }
+        }
+        continuous = coalescing
+        next.removeAll()
+        edits = updated
+        onChange(edits)
+    }
+    func sliderEditingChanged(_ editing: Bool) {
+        sliding = editing
+        guard !editing else { return }
+        continuous = false
+        if let key = slidingTool?.key, let ink = presets[key] { settings?.store(ink, for: key) }
+        slidingTool = nil
+    }
+    func undo(_ redo: Bool = false) {
+        canvas?.finishEditing()
+        continuous = false
+        selection = nil
+        cropping = nil
+        if redo, let state = next.popLast() {
+            previous.append(edits)
+            edits = state
+        } else if !redo, let state = previous.popLast() {
+            next.append(edits)
+            edits = state
+        }
+        onChange(edits)
+    }
+    func updateInk(_ value: Ink, slider: Bool = false) {
+        if let selection, selected != nil {
+            var state = edits
+            state.marks[selection].ink = value
+            replace(state, coalescing: slider)
+        }
+        let key = activeTool.key
+        if slider && sliding {
+            slidingTool = activeTool
+            presets[key] = value
+        } else if let settings, settings.rememberStyles {
+            settings.store(value, for: key)
+        } else {
+            presets[key] = value
+        }
+    }
+    func updateBorder(_ value: BorderStyle, slider: Bool = false) {
+        var state = edits
+        state.border = value
+        replace(state, coalescing: slider)
+    }
+    func put(_ mark: Mark, at index: Int? = nil) {
+        var state = edits
+        if let index {
+            state.marks[index] = mark
+            selection = index
+        } else {
+            state.marks.append(mark)
+            selection = state.marks.count - 1
+        }
+        replace(state)
+    }
+    func delete() {
+        if let selection, selected != nil {
+            var state = edits
+            state.marks.remove(at: selection)
+            self.selection = nil
+            replace(state)
+        }
+    }
+    func applyCrop() {
+        guard let box = cropping, box.width >= 2, box.height >= 2 else { return }
+        var state = edits
+        state.crop = box.integral.intersection(edits.crop)
+        replace(state)
+        zoom = 0
+        choose(.select)
+    }
+}
+
+struct ImageCanvas: NSViewRepresentable {
+    @ObservedObject var model: EditorModel
+    func makeNSView(context: Context) -> DrawingView { DrawingView(model: model) }
+    func updateNSView(_ view: DrawingView, context: Context) { view.refresh() }
+}
+
+@MainActor
+final class DrawingView: NSView, NSTextFieldDelegate {
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    let model: EditorModel
+    private var draft: Mark?
+    private var original: Mark?
+    private var start: CGPoint = .zero
+    private var pan: CGPoint = .zero
+    private var panOrigin: CGPoint?
+    private var spaceDown = false
+    private var boxDrag: BoxDrag?
+    private var originalBox: CGRect?
+    private var editing: (field: NSTextField, point: CGPoint, index: Int?)?
+    private var cachedTool: DrawingTool?
+
+    init(model: EditorModel) {
+        self.model = model
+        super.init(frame: .zero)
+        model.canvas = self
+        wantsLayer = true
+        registerForDraggedTypes([.fileURL, .png, .tiff])
+    }
+    required init?(coder: NSCoder) { nil }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.makeFirstResponder(self)
+    }
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        refresh()
+    }
+    override func resetCursorRects() {
+        let cursor: NSCursor =
+            spaceDown ? .openHand : model.tool == .select ? .arrow : model.tool == .text ? .iBeam : .crosshair
+        addCursorRect(bounds, cursor: cursor)
+    }
+    private var fit: CGFloat {
+        let size = model.edits.output.size
+        let inset = min(24, max(12, bounds.width * 0.018))
+        return max(0.01, min((bounds.width - 2 * inset) / size.width, (bounds.height - 2 * inset) / size.height, 2))
+    }
+    private var scale: CGFloat { model.zoom == 0 ? fit : model.zoom }
+    private var artworkRect: CGRect {
+        let w = model.edits.output.width * scale
+        let h = model.edits.output.height * scale
+        return CGRect(x: (bounds.width - w) / 2 + pan.x, y: (bounds.height - h) / 2 + pan.y, width: w, height: h)
+    }
+    private var imageOffset: CGPoint {
+        let d = model.edits.displacement
+        return artworkRect.origin.offset(d.x * scale, d.y * scale)
+    }
+    private func toScreen(_ r: CGRect) -> CGRect {
+        CGRect(
+            x: imageOffset.x + r.minX * scale, y: imageOffset.y + r.minY * scale, width: r.width * scale,
+            height: r.height * scale)
+    }
+    private func sourcePoint(_ event: NSEvent) -> CGPoint {
+        let q = convert(event.locationInWindow, from: nil)
+        return CGPoint(x: (q.x - imageOffset.x) / scale, y: (q.y - imageOffset.y) / scale)
+    }
+    func refresh() {
+        if cachedTool != model.tool {
+            cachedTool = model.tool
+            window?.invalidateCursorRects(for: self)
+        }
+        if model.zoom == 0 { pan = .zero }
+        let maxX = max(0, (artworkRect.width - bounds.width) / 2 + 12)
+        let maxY = max(0, (artworkRect.height - bounds.height) / 2 + 12)
+        pan = pan.bounded(CGRect(x: -maxX, y: -maxY, width: 2 * maxX, height: 2 * maxY))
+        if model.fitted != fit && bounds.width > 20 {
+            DispatchQueue.main.async { [weak self] in
+                if let self, self.model.fitted != self.fit { self.model.fitted = self.fit }
+            }
+        }
+        needsDisplay = true
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let g = NSGraphicsContext.current?.cgContext else { return }
+        Theme.workspace.setFill()
+        dirtyRect.fill()
+        let r = artworkRect
+        let radius: CGFloat = model.tool == .crop ? 0 : 13
+        let shape = CGPath(roundedRect: r, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        g.saveGState()
+        g.setShadow(
+            offset: CGSize(width: 0, height: -5), blur: 16,
+            color: NSColor(hex: 0x172135).withAlphaComponent(0.15).cgColor)
+        g.setFillColor(NSColor.white.cgColor)
+        g.addPath(shape)
+        g.fillPath()
+        g.restoreGState()
+        g.saveGState()
+        g.addPath(shape)
+        g.clip()
+        g.translateBy(x: r.minX, y: r.minY)
+        g.scaleBy(x: scale, y: scale)
+        g.interpolationQuality = draft == nil ? .high : .medium
+        var artwork = model.artwork
+        if let draft {
+            if original != nil, let i = model.selection {
+                artwork.edits.marks[i] = draft
+            } else {
+                artwork.edits.marks.append(draft)
+            }
+        }
+        artwork.draw(in: g)
+        g.restoreGState()
+        if let box = model.cropping { drawSelection(toScreen(box), within: toScreen(model.edits.crop)) }
+        if model.tool == .select, let mark = draft ?? model.selected {
+            drawSelection(toScreen(mark.bounds(artwork.unit)).insetBy(dx: -5, dy: -5), selected: true)
+        }
+    }
+    override func mouseDown(with event: NSEvent) {
+        finishEditing()
+        window?.makeFirstResponder(self)
+        let q = sourcePoint(event)
+        if spaceDown {
+            panOrigin = event.locationInWindow.offset(-pan.x, pan.y)
+            return
+        }
+        if model.tool == .crop {
+            boxDrag = BoxDrag(q, selection: model.cropping ?? .zero, radius: 10 / scale)
+            return
+        }
+        let unit = model.artwork.unit
+        start = q
+        original = nil
+        draft = nil
+        if model.tool == .select, let mark = model.selected, ![.text, .number, .pen, .marker].contains(mark.tool) {
+            let box = mark.bounds(unit)
+            if box.handles.enumerated().contains(where: {
+                $0.offset % 2 == 0 && $0.element.distance(to: q) < 13 / scale
+            }) {
+                boxDrag = BoxDrag(q, selection: box, radius: 14 / scale)
+                original = mark
+                originalBox = box
+                return
+            }
+        }
+        guard model.edits.crop.contains(q) else {
+            model.selection = nil
+            return
+        }
+        let hit = model.edits.marks.lastIndex { $0.hit(q, unit: unit, radius: 5 / scale) }
+        if let hit, event.clickCount == 2, model.edits.marks[hit].tool == .text {
+            beginText(at: model.edits.marks[hit].a, index: hit)
+            return
+        }
+        switch model.tool {
+        case .select:
+            model.selection = hit
+            original = model.selected
+            model.background = false
+        case .number:
+            let next = model.edits.marks.filter { $0.tool == .number }.compactMap { Int($0.text) }.max() ?? 0
+            model.put(Mark(tool: .number, a: q, b: q, ink: model.newInk, text: String(next + 1)))
+        case .text: beginText(at: q, index: nil)
+        default:
+            draft = Mark(tool: model.tool, a: q, b: q, ink: model.newInk)
+            model.selection = nil
+        }
+    }
+    override func mouseDragged(with event: NSEvent) {
+        if let origin = panOrigin {
+            pan = CGPoint(x: event.locationInWindow.x - origin.x, y: origin.y - event.locationInWindow.y)
+            refresh()
+            return
+        }
+        var q = sourcePoint(event).bounded(model.edits.crop)
+        if let boxDrag {
+            let r = boxDrag.updated(q, in: model.edits.crop)
+            if model.tool == .crop {
+                model.cropping = r
+            } else if var mark = original, let old = originalBox {
+                func adjust(_ p: CGPoint) -> CGPoint {
+                    CGPoint(
+                        x: r.minX + (p.x - old.minX) * r.width / max(old.width, 0.01),
+                        y: r.minY + (p.y - old.minY) * r.height / max(old.height, 0.01))
+                }
+                mark.a = adjust(mark.a)
+                mark.b = adjust(mark.b)
+                draft = mark
+            }
+        } else if let original {
+            draft = original.moved(q.x - start.x, q.y - start.y)
+        } else if draft != nil {
+            if event.modifierFlags.contains(.shift) {
+                let dx = q.x - start.x
+                let dy = q.y - start.y
+                if [.rect, .oval].contains(model.tool) {
+                    let d = min(abs(dx), abs(dy))
+                    q = start.offset(dx < 0 ? -d : d, dy < 0 ? -d : d)
+                }
+                if [.arrow, .line].contains(model.tool) {
+                    let angle = (atan2(dy, dx) * 4 / .pi).rounded() * .pi / 4
+                    let d = hypot(dx, dy)
+                    q = start.offset(d * cos(angle), d * sin(angle)).bounded(model.edits.crop)
+                }
+            }
+            if [.pen, .marker].contains(model.tool) { draft?.trail.append(q) }
+            draft?.b = q
+        }
+        needsDisplay = true
+    }
+    override func mouseUp(with event: NSEvent) {
+        defer {
+            panOrigin = nil
+            boxDrag = nil
+            originalBox = nil
+            draft = nil
+            original = nil
+            needsDisplay = true
+        }
+        if let draft, original != nil || draft.a.distance(to: draft.b) * scale > 1 || !draft.trail.isEmpty {
+            model.put(draft, at: original == nil ? nil : model.selection)
+        }
+        if let crop = model.cropping, crop.width < 2 || crop.height < 2 { model.cropping = nil }
+    }
+    private func beginText(at point: CGPoint, index: Int?) {
+        let input = NSTextField(string: index.map { model.edits.marks[$0].text } ?? "")
+        let ink = index.map { model.edits.marks[$0].ink } ?? model.newInk
+        input.font = ink.font.font(size: 17, bold: ink.bold)
+        input.placeholderString = "输入标注，回车确认"
+        input.isBezeled = true
+        input.bezelStyle = .roundedBezel
+        input.delegate = self
+        input.maximumNumberOfLines = 1
+        let center = imageOffset.offset(point.x * scale, point.y * scale)
+        input.frame = CGRect(
+            x: max(4, min(bounds.width - 256, center.x - 125)), y: max(4, min(bounds.height - 36, center.y - 17)),
+            width: 250, height: 32)
+        editing = (input, point, index)
+        addSubview(input)
+        window?.makeFirstResponder(input)
+        input.currentEditor()?.selectAll(nil)
+    }
+    func finishEditing(cancel: Bool = false) {
+        guard let edit = editing else { return }
+        editing = nil
+        let text = (edit.field.currentEditor()?.string ?? edit.field.stringValue).trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        edit.field.delegate = nil
+        edit.field.removeFromSuperview()
+        window?.makeFirstResponder(self)
+        if !cancel && !text.isEmpty {
+            var mark =
+                edit.index.map { model.edits.marks[$0] }
+                ?? Mark(tool: .text, a: edit.point, b: edit.point, ink: model.newInk)
+            mark.text = text
+            let box = mark.bounds(model.artwork.unit)
+            let crop = model.edits.crop
+            let dx = max(crop.minX - box.minX, min(0, crop.maxX - box.maxX))
+            let dy = max(crop.minY - box.minY, min(0, crop.maxY - box.maxY))
+            model.put(mark.moved(dx, dy), at: edit.index)
+        }
+    }
+    func controlTextDidEndEditing(_ notification: Notification) { finishEditing() }
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(cancelOperation(_:)) || commandSelector == #selector(insertNewline(_:)) {
+            finishEditing(cancel: commandSelector == #selector(cancelOperation(_:)))
+            window?.makeFirstResponder(self)
+            return true
+        }
+        return false
+    }
+    override func magnify(with event: NSEvent) { model.setZoom(scale * (1 + event.magnification)) }
+    override func scrollWheel(with event: NSEvent) {
+        if event.modifierFlags.contains(.command) {
+            model.setZoom(scale * exp(-event.scrollingDeltaY * 0.012))
+        } else {
+            pan = pan.offset(event.scrollingDeltaX, event.scrollingDeltaY)
+            refresh()
+        }
+    }
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            switch event.keyCode {
+            case 49:
+                spaceDown = true
+                window?.invalidateCursorRects(for: self)
+                return
+            case 36:
+                model.applyCrop()
+                return
+            case 53:
+                draft = nil
+                original = nil
+                boxDrag = nil
+                model.choose(.select)
+                return
+            case 51, 117:
+                model.delete()
+                return
+            case 123...126:
+                if let mark = model.selected, let index = model.selection {
+                    let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
+                    model.put(
+                        mark.moved(
+                            event.keyCode == 123 ? -step : event.keyCode == 124 ? step : 0,
+                            event.keyCode == 126 ? -step : event.keyCode == 125 ? step : 0), at: index)
+                }
+                return
+            default: break
+            }
+            if let tool = DrawingTool.allCases.first(where: {
+                $0.key == event.charactersIgnoringModifiers?.lowercased()
+            }) {
+                model.choose(tool)
+                return
+            }
+        }
+        super.keyDown(with: event)
+    }
+    override func keyUp(with event: NSEvent) {
+        if event.keyCode == 49 {
+            spaceDown = false
+            window?.invalidateCursorRects(for: self)
+        } else {
+            super.keyUp(with: event)
+        }
+    }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        Studio.shared.importPasteboard(sender.draggingPasteboard)
+    }
+}

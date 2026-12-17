@@ -1,0 +1,776 @@
+import AVFoundation
+import AppKit
+import Carbon.HIToolbox
+import Combine
+import ScreenCaptureKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+final class MainWindow: NSWindow {
+    var editor: EditorModel?
+    var clip: ClipModel?
+    var recentID: UUID?
+    var toolbarUpdates = Set<AnyCancellable>()
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if mods == .command, event.keyCode == kVK_ANSI_Comma {
+            Studio.shared.showSettings()
+            return true
+        }
+        if firstResponder is NSTextView { return super.performKeyEquivalent(with: event) }
+        if mods == [.command, .shift], event.keyCode == kVK_ANSI_Z, let editor {
+            editor.undo(true)
+            return true
+        }
+        guard mods == .command else { return super.performKeyEquivalent(with: event) }
+        switch Int(event.keyCode) {
+        case kVK_ANSI_C: editor?.copyImage()
+        case kVK_ANSI_S:
+            editor?.save()
+            clip?.export()
+        case kVK_ANSI_V: Studio.shared.paste()
+        case kVK_ANSI_O: Studio.shared.openFile()
+        case kVK_ANSI_Z: editor?.undo()
+        case kVK_ANSI_0: editor?.setZoom(0)
+        case kVK_ANSI_1: editor?.setZoom(1)
+        case kVK_ANSI_Equal: if let editor { editor.setZoom(editor.scale * 1.25) }
+        case kVK_ANSI_Minus: if let editor { editor.setZoom(editor.scale / 1.25) }
+        case kVK_ANSI_W: performClose(nil)
+        case kVK_ANSI_Q: NSApp.terminate(nil)
+        default: return super.performKeyEquivalent(with: event)
+        }
+        return true
+    }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 49, let clip { clip.play() } else { super.keyDown(with: event) }
+    }
+}
+
+final class MenuAction: NSMenuItem {
+    let block: () -> Void
+    init(_ text: String, _ symbol: String? = nil, action: @escaping () -> Void) {
+        block = action
+        super.init(title: text, action: #selector(run), keyEquivalent: "")
+        target = self
+        if let symbol { image = NSImage(systemSymbolName: symbol, accessibilityDescription: text) }
+    }
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError() }
+    @objc private func run() { block() }
+}
+
+@MainActor
+final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+    static let shared = Studio()
+    let settings: ScreenshotSettings
+    private var settingsWindow: SettingsWindow?
+    private var restoreSettings = false
+    let keys: GlobalKeys
+    private var status: NSStatusItem?
+    private var selection: SelectionSession?
+    private var loading: Task<Void, Never>?
+    private var countdown: NSPanel?
+    private var cancelKey: Any?
+    private var recorder: Recorder?
+    private(set) var previews: [PreviewCard] = []
+    var preview: PreviewCard? { previews.last }
+    private var lastRegion: (CGDirectDisplayID, CGRect)?
+    private var outputChanges: AnyCancellable?
+    private let store = ShotStore(
+        directory: URL.applicationSupportDirectory.appendingPathComponent("modaShot/History"))
+    private var windows: [MainWindow] = []
+    private var hiddenWindows: [MainWindow] = []
+    @Published private(set) var history: [Recent] = []
+    private let sessionURL = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "modaShot-" + UUID().uuidString, isDirectory: true)
+    private var didOpen = false
+    private var previousApp: NSRunningApplication?
+    private var unsaved = Set<URL>()
+    private var savingScreenshots = 0
+    private var openRequests = Set<UUID>()
+    private var icon: NSImage?
+
+    init(defaults: UserDefaults = .standard) {
+        settings = ScreenshotSettings(defaults: defaults)
+        keys = GlobalKeys(defaults: defaults)
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        do {
+            try FileManager.default.createDirectory(
+                at: sessionURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            self.error(error)
+            NSApp.terminate(nil)
+            return
+        }
+        do {
+            try store.load()
+            try store.prune(settings.output)
+            for item in store.shots {
+                let url = sessionURL.appendingPathComponent(item.id.uuidString + ".png")
+                try FileManager.default.linkItem(at: store.path(item.id), to: url)
+                history.append(Recent(media: .image(PhotoEntry(saved: item, url: url))))
+            }
+        } catch { self.error(error) }
+        outputChanges = settings.$output.dropFirst().sink { [weak self] limits in
+            do { try self?.store.prune(limits) } catch { self?.error(error) }
+        }
+        let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.status = status
+        icon = statusIcon()
+        updateStatus()
+        let menu = NSMenu()
+        menu.delegate = self
+        status.menu = menu
+        let menuBar = NSMenu()
+        let editItem = NSMenuItem(title: "编辑", action: nil, keyEquivalent: "")
+        let edit = NSMenu(title: "编辑")
+        for (name, action, key) in [
+            ("剪切", "cut:", "x"), ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a"),
+            ("撤销", "undo:", "z"),
+        ] { edit.addItem(withTitle: name, action: NSSelectorFromString(action), keyEquivalent: key) }
+        editItem.submenu = edit
+        menuBar.addItem(editItem)
+        NSApp.mainMenu = menuBar
+        keys.start()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification,
+            object: nil)
+        if !didOpen && !UserDefaults.standard.bool(forKey: "didShowExample") { example() }
+    }
+    func statusIcon() -> NSImage {
+        let icon = NSImage(size: NSSize(width: 20, height: 20), flipped: true) { _ in
+            NSColor.black.setStroke()
+            let path = NSBezierPath()
+            path.lineWidth = 2.3
+            path.lineCapStyle = .round
+            for corner in [CGPoint(x: 2.5, y: 2.5), CGPoint(x: 17.5, y: 17.5)] {
+                let d: CGFloat = corner.x < 10 ? 1 : -1
+                path.move(to: corner.offset(5.5 * d, 0))
+                path.line(to: corner.offset(2 * d, 0))
+                path.curve(
+                    to: corner.offset(0, 2 * d), controlPoint1: corner.offset(0.9 * d, 0),
+                    controlPoint2: corner.offset(0, 0.9 * d))
+                path.line(to: corner.offset(0, 5.5 * d))
+            }
+            path.stroke()
+            NSColor.black.setFill()
+            NSBezierPath(ovalIn: CGRect(x: 7.6, y: 7.6, width: 4.8, height: 4.8)).fill()
+            return true
+        }
+        icon.isTemplate = true
+        return icon
+    }
+    private func updateStatus() {
+        let button = status?.button
+        button?.image =
+            recorder == nil
+            ? icon : NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "正在录制")
+        button?.contentTintColor = recorder == nil ? nil : .systemRed
+        button?.toolTip = recorder == nil ? "modaShot　截图与录屏" : "modaShot　正在录制，点按以暂停或停止"
+    }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        func item(_ name: String, _ sf: String, _ key: Shortcut? = nil, _ action: @escaping () -> Void) {
+            let binding = key.map(keys.hint) ?? ""
+            let suffix = binding.isEmpty ? "" : "　　 " + binding
+            menu.addItem(MenuAction(name + suffix, sf, action: action))
+        }
+        if let recorder {
+            item("停止录制　" + durationText(recorder.seconds), "stop.circle", .stop) { recorder.stop() }
+            item(recorder.state == .paused ? "继续录制" : "暂停录制", "pause.circle", .pause) { recorder.toggle() }
+            return
+        }
+        if loading != nil || selection != nil {
+            item("取消捕捉", "xmark") { self.cancelCapture() }
+            return
+        }
+        item("区域截图", "rectangle.dashed", .screenshot) { self.begin(.shot) }
+        for axis in ScrollAxis.allCases {
+            item(axis.rawValue + "截图", axis.symbol) { self.begin(.shot, scroll: axis) }
+        }
+        item("重复上次选区", "repeat", .repeatArea) { self.handle(.repeatArea) }
+        item("窗口截图", "macwindow", .window) { self.begin(.shot, scope: .window) }
+        item("全屏截图", "display", .display) { self.begin(.shot, scope: .display) }
+        menu.addItem(.separator())
+        item("录 GIF", Mode.gif.symbol, .gif) { self.begin(.gif) }
+        item("录视频", Mode.video.symbol, .movie) { self.begin(.video) }
+        menu.addItem(.separator())
+        item("打开图片…", "folder", nil, openFile)
+        item("标注剪贴板图片", "clipboard", nil, paste)
+        if !previews.isEmpty { item("关闭全部浮窗", "xmark.circle", nil, closePreviews) }
+        let after = NSMenuItem(title: "截图后", action: nil, keyEquivalent: "")
+        after.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: nil)
+        let choices = NSMenu()
+        for action in settings.choices {
+            let option = MenuAction(action.title) { [settings] in settings.action = action }
+            option.state = settings.action == action ? .on : .off
+            choices.addItem(option)
+        }
+        after.submenu = choices
+        menu.addItem(after)
+        if !history.isEmpty {
+            let recent = NSMenuItem(title: "最近捕捉", action: nil, keyEquivalent: "")
+            recent.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
+            let list = NSMenu()
+            for entry in history { list.addItem(MenuAction(entry.name, entry.symbol) { self.reopen(entry) }) }
+            recent.submenu = list
+            menu.addItem(recent)
+        }
+        menu.addItem(.separator())
+        item("打开 modaShot", "viewfinder", nil, bringBack)
+        let preferences = MenuAction("设置…", "gearshape", action: showSettings)
+        preferences.keyEquivalent = ","
+        menu.addItem(preferences)
+        item("快捷键…", "keyboard", nil, showShortcuts)
+        item("使用帮助", "questionmark.circle", nil, shortcuts)
+        item("退出 modaShot", "power") { NSApp.terminate(nil) }
+    }
+    func showSettings() {
+        guard recorder == nil, selection == nil, loading == nil else { return }
+        let window = settingsWindow ?? SettingsWindow(settings: settings, keys: keys)
+        window.delegate = self
+        settingsWindow = window
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+    func showShortcuts() {
+        showSettings()
+        settingsWindow?.select(.shortcuts)
+    }
+    func handle(_ key: Shortcut) {
+        if NSApp.modalWindow != nil { return }
+        switch key {
+        case .screenshot: begin(.shot)
+        case .repeatArea, .quickCopy, .quickEdit, .quickSave: begin(.shot, shortcut: key)
+        case .window: begin(.shot, scope: .window)
+        case .display: begin(.shot, scope: .display)
+        case .gif: begin(.gif)
+        case .movie: begin(.video)
+        case .pause: recorder?.toggle()
+        case .stop: recorder?.stop()
+        }
+    }
+    func shortcuts() {
+        let alert = NSAlert()
+        alert.messageText = "modaShot　快捷键"
+        let selectionHelp = settings.instantShot ? "截图时松手即可完成，按住 ⇧ 松手可微调。" : "拖动选区后可微调，按回车截图。"
+        let keySummary = Shortcut.allCases.map { key in
+            key.title + "　" + (keys.bindings[key] == nil ? "未设置" : keys.hint(key))
+        }.joined(separator: "\n")
+        let text =
+            "\(keySummary)\n\n\(selectionHelp)空格切换窗口，回车确认，Esc 取消。\n\nV 选择　P 画笔　H 荧光笔　L 直线　A 箭头\nR 矩形　O 椭圆　T 文字　N 序号　M 马赛克　C 裁剪\n\n⌘, 设置　⌘C 复制　⌘S 保存　⌘V 粘贴　⌘Z 撤销　⌘0 适合窗口\n双指缩放，放大后按空格拖动画布。\n\n关闭窗口后可从菜单栏重新打开。截图原图保留时间可在「输出」中设置，退出前请导出录制文件。"
+        alert.informativeText = text
+        alert.addButton(withTitle: "完成")
+        alert.addButton(withTitle: "打开示例")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertSecondButtonReturn { example() }
+    }
+    func error(_ error: Error) {
+        let a = NSAlert()
+        a.messageText = "modaShot"
+        a.informativeText = error.localizedDescription
+        a.alertStyle = .warning
+        a.addButton(withTitle: "好")
+        NSApp.activate(ignoringOtherApps: true)
+        a.runModal()
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        bringBack()
+        return true
+    }
+    private func bringBack() {
+        if recorder != nil || loading != nil || selection != nil { return }
+        if let window = windows.last {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        } else if let entry = history.first {
+            reopen(entry)
+        } else {
+            example()
+        }
+    }
+    private func show<V: View>(
+        _ view: V, entry: Recent, size: CGSize, minimum: CGSize, editor: EditorModel? = nil, clip: ClipModel? = nil
+    ) {
+        let screen = NSScreen.pointerDisplay ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let w = max(minimum.width, min(size.width, visible.width * 0.91))
+        let h = max(minimum.height, min(size.height, visible.height * 0.92))
+        let rect = CGRect(x: visible.midX - w / 2, y: visible.midY - h / 2, width: w, height: h)
+        let win = MainWindow(
+            contentRect: rect, styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+            backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.appearance = NSAppearance(named: .aqua)
+        win.isMovableByWindowBackground = true
+        win.minSize = minimum
+        let host = NSHostingView(rootView: view)
+        host.sizingOptions = []
+        win.contentView = host
+        win.setFrame(rect, display: true)
+        win.recentID = entry.id
+        win.editor = editor
+        win.clip = clip
+        win.configureToolbar()
+        win.delegate = self
+        windows.append(win)
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+        if let canvas = editor?.canvas { win.makeFirstResponder(canvas) }
+        didOpen = true
+    }
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard let win = sender as? MainWindow else { return true }
+        if win.clip?.progress != nil {
+            NSSound.beep()
+            return false
+        }
+        return true
+    }
+    func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? SettingsWindow, window === settingsWindow {
+            keys.cancel()
+            settingsWindow = nil
+            restoreSettings = false
+            return
+        }
+        guard let win = notification.object as? MainWindow else { return }
+        win.editor?.canvas?.finishEditing()
+        win.clip?.close()
+        windows.removeAll { $0 === win }
+        hiddenWindows.removeAll { $0 === win }
+        win.toolbarUpdates.removeAll()
+        win.contentView = nil
+        win.editor = nil
+        win.clip = nil
+    }
+    private func remember(_ entry: Recent) {
+        history.removeAll { $0.id == entry.id }
+        history.insert(entry, at: 0)
+        if history.count > settings.output.count {
+            guard
+                let i = history.indices.reversed().first(where: { i in
+                    let old = history[i]
+                    guard !previews.contains(where: { $0.entry.id == old.id }),
+                        !windows.contains(where: { $0.recentID == old.id })
+                    else { return false }
+                    if case .recording(let clip) = old.media {
+                        return !clip.files.contains(where: unsaved.contains)
+                    }
+                    return true
+                }), i > 0
+            else { return }
+            let old = history.remove(at: i)
+            switch old.media {
+            case .image(let photo): if !photo.isExample { try? FileManager.default.removeItem(at: photo.file) }
+            case .recording(let clip): for url in clip.files { try? FileManager.default.removeItem(at: url) }
+            }
+        }
+    }
+    func reopen(_ entry: Recent) {
+        if let win = windows.first(where: { $0.recentID == entry.id }) {
+            NSApp.activate(ignoringOtherApps: true)
+            win.makeKeyAndOrderFront(nil)
+            return
+        }
+        guard openRequests.insert(entry.id).inserted else { return }
+        switch entry.media {
+        case .image(let photo):
+            Task {
+                defer { openRequests.remove(entry.id) }
+                do {
+                    let art = try await photo.artwork()
+                    let editor = EditorModel(art, name: photo.name, sample: photo.isExample, settings: settings) {
+                        photo.edits = $0
+                    }
+                    editor.sourceScale = photo.scale
+                    editor.tool = settings.firstTool
+                    editor.format = settings.format.type
+                    show(
+                        EditorView(model: editor), entry: entry, size: CGSize(width: 1220, height: 736),
+                        minimum: CGSize(width: 900, height: 540), editor: editor)
+                    if photo.isExample { UserDefaults.standard.set(true, forKey: "didShowExample") }
+                } catch { self.error(error) }
+            }
+        case .recording(let clip):
+            let model = ClipModel(clip)
+            show(
+                ClipView(model: model), entry: entry, size: CGSize(width: 1040, height: 691),
+                minimum: CGSize(width: 740, height: 475), clip: model)
+            model.prepare()
+            openRequests.remove(entry.id)
+        }
+    }
+    func example() {
+        if let current = history.first(where: {
+            if case .image(let photo) = $0.media { return photo.isExample }
+            return false
+        }) {
+            reopen(current)
+            return
+        }
+        guard let url = Bundle.main.url(forResource: "Lago", withExtension: "jpg") else {
+            openFile()
+            return
+        }
+        load(url, example: true)
+    }
+    private func addImage(
+        _ image: CGImage, name: String, exampleURL: URL? = nil, capture: (NSScreen, ShotOptions)? = nil,
+        scale: CGFloat = 1
+    ) {
+        let file = exampleURL ?? sessionURL.appendingPathComponent(UUID().uuidString + ".png")
+        let photo = PhotoEntry(name: name, source: image, example: exampleURL != nil, url: file)
+        photo.scale = scale
+        let entry = Recent(media: .image(photo))
+        remember(entry)
+        if let (screen, shot) = capture {
+            presentScreenshot(entry, image: image, screen: screen, action: shot.action, folder: shot.folder)
+        } else {
+            reopen(entry)
+        }
+        let date = Date()
+        let keep = capture != nil && settings.output.days > 0
+        if keep { savingScreenshots += 1 }
+        let size = CGSize(width: image.width, height: image.height)
+        photo.archive { [self] success in
+            guard keep else { return }
+            defer { savingScreenshots -= 1 }
+            guard success, settings.output.days > 0 else { return }
+            do {
+                let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                let saved = SavedShot(id: entry.id, name: name, date: date, size: size, scale: scale, bytes: bytes)
+                try store.retain(saved, source: file, limits: settings.output)
+            } catch { self.error(error) }
+        }
+    }
+    func presentScreenshot(
+        _ entry: Recent, image: CGImage, screen: NSScreen, action: ScreenshotAction, folder: URL? = nil,
+        pasteboard: NSPasteboard? = nil
+    ) {
+        if !settings.output.stack { closePreviews() }
+        let output = settings.output
+        if action.saves {
+            let folder = folder ?? settings.folder
+            let type = settings.format.type
+            savingScreenshots += 1
+            Task {
+                defer { savingScreenshots -= 1 }
+                do {
+                    try await ImageActions.autoSave(
+                        image, name: entry.name, folder: folder, type: type,
+                        scale: output.saveAtOne ? entry.scale : 1)
+                } catch {
+                    self.error(ShotError("自动保存失败，截图可从「最近捕捉」重新打开。\n" + error.localizedDescription))
+                }
+            }
+        }
+        if action.destination == .editor { reopen(entry) }
+        if action.showsPreview {
+            let card = PreviewCard(entry, image: image, settings: settings)
+            previews.append(card)
+            card.closeAll = { [weak self] in self?.closePreviews() }
+            card.onClose = { [weak self, weak card] in
+                self?.previews.removeAll { $0 === card }
+                self?.arrangePreviews()
+            }
+            card.show(screen)
+            if previews.count > 6 { previews.first?.close() }
+            arrangePreviews()
+        }
+        if action.copies {
+            let card = action.showsPreview ? preview : nil
+            Task {
+                do {
+                    try await ImageActions.copy(
+                        Artwork(image), to: pasteboard, scale: output.copyAtOne ? entry.scale : 1)
+                    card?.confirm(.copied)
+                } catch is CancellationError {
+                    return
+                } catch { self.error(error) }
+            }
+        }
+    }
+    func closePreviews() { for card in previews { card.close() } }
+    private func arrangePreviews() {
+        var offsets: [CGFloat: CGFloat] = [:]
+        var excess: [PreviewCard] = []
+        for card in previews.reversed() {
+            guard let panel = card.panel, let frame = panel.screen?.visibleFrame else { continue }
+            let left = panel.frame.midX < frame.midX
+            let x = left ? frame.minX + 20 : frame.maxX - 20
+            let y = offsets[x] ?? frame.minY + 20
+            if y + card.size.height > frame.maxY {
+                excess.append(card)
+                continue
+            }
+            panel.setFrameOrigin(CGPoint(x: left ? x : x - card.size.width, y: y))
+            offsets[x] = y + card.size.height + 12
+        }
+        for card in excess { card.close() }
+    }
+    func application(_ sender: NSApplication, open urls: [URL]) {
+        didOpen = true
+        for url in urls { load(url) }
+    }
+    private func load(_ url: URL, example: Bool = false) {
+        Task {
+            do {
+                let image = try await Task.detached(priority: .userInitiated) { try Artwork.load(url) }.value
+                addImage(
+                    image, name: example ? "示例 · 布莱埃斯湖" : url.deletingPathExtension().lastPathComponent,
+                    exampleURL: example ? url : nil)
+            } catch { self.error(error) }
+        }
+    }
+    func openFile() {
+        NSApp.activate(ignoringOtherApps: true)
+        let picker = NSOpenPanel()
+        picker.allowedContentTypes = [.image]
+        picker.canChooseDirectories = false
+        picker.allowsMultipleSelection = true
+        if picker.runModal() == .OK { for url in picker.urls { load(url) } }
+    }
+    func paste() { if !importPasteboard(.general) { error(ShotError("剪贴板中没有可标注的图片。")) } }
+    func importPasteboard(_ board: NSPasteboard) -> Bool {
+        if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+            as? [URL], let url = urls.first
+        {
+            load(url)
+            return true
+        }
+        guard let ns = NSImage(pasteboard: board),
+            let image = ns.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        else { return false }
+        addImage(image, name: settings.fileName("粘贴"))
+        return true
+    }
+    func markExported(_ clip: Clip) { unsaved.subtract(clip.files) }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if recorder != nil {
+            recorder?.stop()
+            return .terminateCancel
+        }
+        if savingScreenshots > 0 || windows.contains(where: { $0.clip?.progress != nil || $0.editor?.busy == true })
+        {
+            error(ShotError("正在写入文件，请完成或取消导出后退出。"))
+            return .terminateCancel
+        }
+        if !unsaved.isEmpty {
+            let a = NSAlert()
+            a.messageText = "还有未导出的录制"
+            a.informativeText = "退出会清除本次运行的临时文件。你可以在最近捕捉中打开并导出。"
+            a.addButton(withTitle: "取消")
+            a.addButton(withTitle: "放弃并退出")
+            if a.runModal() != .alertSecondButtonReturn { return .terminateCancel }
+        }
+        return .terminateNow
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        keys.stop()
+        try? FileManager.default.removeItem(at: sessionURL)
+    }
+}
+
+extension Studio {
+    @objc private func screensChanged() { if selection != nil { cancelCapture() } }
+    func begin(_ mode: Mode, scope: Scope = .area, shortcut: Shortcut? = nil, scroll: ScrollAxis? = nil) {
+        guard loading == nil, selection == nil, recorder == nil, NSApp.modalWindow == nil else {
+            NSSound.beep()
+            return
+        }
+        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+            permission(mic: false)
+            return
+        }
+        for card in previews { card.panel?.orderOut(nil) }
+        keys.cancel()
+        previousApp = NSWorkspace.shared.frontmostApplication
+        restoreSettings = settingsWindow?.isVisible == true && settingsWindow?.isMiniaturized == false
+        if restoreSettings { settingsWindow?.orderOut(nil) }
+        hiddenWindows = windows.filter { $0.isVisible && !$0.isMiniaturized }
+        for window in hiddenWindows {
+            window.clip?.pause()
+            window.orderOut(nil)
+        }
+        loading = Task {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                try Task.checkCancellation()
+                loading = nil
+                let picker = SelectionSession(
+                    mode: mode, scope: scope, content: content, settings: settings
+                ) {
+                    source, mode, screen, delay, shot in
+                    self.selection = nil
+                    guard let source, let screen else {
+                        self.restoreWindows()
+                        return
+                    }
+                    self.capture(mode, source: source, screen: screen, delay: delay, shot: shot)
+                }
+                picker.shot.scroll = scroll
+                if shortcut == .repeatArea {
+                    guard let (id, box) = lastRegion,
+                        let screen = NSScreen.screens.first(where: { $0.displayID == id }),
+                        let display = content.displays.first(where: { $0.displayID == id }),
+                        CGRect(origin: .zero, size: screen.frame.size).contains(box)
+                    else {
+                        throw ShotError("请先在当前显示器上框选一次截图区域。")
+                    }
+                    let source = CaptureSource(filter: picker.displayFilter(display), region: box)
+                    capture(.shot, source: source, screen: screen, delay: 0, shot: picker.shot)
+                    return
+                }
+                if let shortcut {
+                    picker.shot.action = settings.workflow(shortcut)
+                    picker.shot.folder = settings.saveFolder(shortcut)
+                }
+                selection = picker
+                NSApp.activate(ignoringOtherApps: true)
+                picker.show()
+            } catch {
+                if !Task.isCancelled {
+                    loading = nil
+                    restoreWindows()
+                    self.error(error)
+                }
+            }
+        }
+    }
+    private func restoreWindows() {
+        for card in previews { card.panel?.orderFrontRegardless() }
+        for window in hiddenWindows { window.orderFront(nil) }
+        if restoreSettings { settingsWindow?.orderFront(nil) }
+        restoreSettings = false
+        hiddenWindows.removeAll()
+        previousApp = nil
+    }
+    private func cancelCapture() {
+        loading?.cancel()
+        loading = nil
+        endCountdown()
+        selection?.cancel()
+        restoreWindows()
+    }
+    private func endCountdown() {
+        countdown?.close()
+        countdown?.contentView = nil
+        countdown = nil
+        if let cancelKey {
+            NSEvent.removeMonitor(cancelKey)
+            self.cancelKey = nil
+        }
+    }
+    private func wait(_ seconds: Int, screen: NSScreen) async throws {
+        guard seconds > 0 else { return }
+        cancelKey = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 {
+                self?.cancelCapture()
+                return nil
+            }
+            return event
+        }
+        defer { endCountdown() }
+        let p = screen.visibleFrame.center.offset(-58, -62)
+        for n in (1...seconds).reversed() {
+            countdown?.close()
+            let content = VStack(spacing: 6) {
+                Text(String(n)).font(.system(size: 44, weight: .medium))
+                Button("取消") { [weak self] in self?.cancelCapture() }.buttonStyle(.plain)
+            }.frame(width: 116, height: 124).floatingSurface(RoundedRectangle(cornerRadius: 28))
+            countdown = floatingPanel(content, size: CGSize(width: 116, height: 124), origin: p)
+            try await Task.sleep(for: .seconds(1))
+        }
+    }
+    private func capture(_ mode: Mode, source: CaptureSource, screen: NSScreen, delay: Int, shot: ShotOptions) {
+        loading = Task {
+            do {
+                let options = RecordingOptions(mode)
+                if options.mic {
+                    let granted = await AVCaptureDevice.requestAccess(for: .audio)
+                    try Task.checkCancellation()
+                    if !granted {
+                        loading = nil
+                        restoreWindows()
+                        permission(mic: true)
+                        return
+                    }
+                }
+                try await wait(delay, screen: screen)
+                try Task.checkCancellation()
+                if let previousApp, previousApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                    previousApp.activate()
+                }
+                if mode == .shot {
+                    let image: CGImage
+                    if let axis = shot.scroll, source.region != nil {
+                        let scrolling = ScrollCapture(axis)
+                        image = try await scrolling.run(source: source, screen: screen)
+                    } else {
+                        image = try await source.screenshot(
+                            includeCursor: shot.includeCursor, shadow: shot.windowShadow,
+                            transparent: shot.windowClear)
+                    }
+                    try Task.checkCancellation()
+                    loading = nil
+                    restoreWindows()
+                    if let region = source.region, let id = screen.displayID { lastRegion = (id, region) }
+                    addImage(
+                        image, name: settings.fileName("截屏"), capture: (screen, shot),
+                        scale: CGFloat(source.filter.pointPixelScale))
+                } else {
+                    let rec = Recorder(
+                        mode, source: source, options: options, screen: screen, directory: sessionURL,
+                        name: settings.fileName(mode == .gif ? "动图" : "录屏")
+                    ) { clip, error in
+                        self.recorder = nil
+                        self.updateStatus()
+                        self.keys.setRecording(false)
+                        self.restoreWindows()
+                        if let clip {
+                            self.unsaved.formUnion(clip.files)
+                            let entry = Recent(media: .recording(clip))
+                            self.remember(entry)
+                            self.reopen(entry)
+                        }
+                        if let error { self.error(error) }
+                    }
+                    recorder = rec
+                    loading = nil
+                    keys.setRecording(true)
+                    updateStatus()
+                    rec.start()
+                }
+            } catch {
+                if !Task.isCancelled {
+                    loading = nil
+                    restoreWindows()
+                    if !(error is CancellationError) { self.error(error) }
+                }
+            }
+        }
+    }
+    private func permission(mic: Bool) {
+        let a = NSAlert()
+        a.messageText = mic ? "允许 modaShot 访问麦克风" : "允许 modaShot 捕捉屏幕"
+        a.informativeText =
+            mic
+            ? "在「隐私与安全性」的「麦克风」中允许 modaShot，或在录制栏关闭麦克风。"
+            : "在「隐私与安全性」的「屏幕与系统音频录制」中打开 modaShot。按系统提示重新打开应用，之后可以从菜单栏开始捕捉。"
+        a.addButton(withTitle: "打开系统设置")
+        a.addButton(withTitle: "稍后")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn,
+            let url = URL(
+                string: "x-apple.systempreferences:com.apple.preference.security?Privacy_"
+                    + (mic ? "Microphone" : "ScreenCapture"))
+        {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}

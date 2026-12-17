@@ -1,0 +1,418 @@
+import AVFoundation
+import AVKit
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+@MainActor
+func floatingPanel<Content: View>(_ content: Content, size: CGSize, origin: CGPoint) -> NSPanel {
+    let panel = NSPanel(
+        contentRect: CGRect(origin: origin, size: size), styleMask: [.borderless, .nonactivatingPanel],
+        backing: .buffered, defer: false)
+    panel.hidesOnDeactivate = false
+    panel.isReleasedWhenClosed = false
+    panel.hasShadow = true
+    panel.backgroundColor = .clear
+    panel.isOpaque = false
+    panel.level = .floating
+    panel.isMovableByWindowBackground = true
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    let view = NSHostingView(rootView: content.preferredColorScheme(.light))
+    view.sizingOptions = []
+    panel.contentView = view
+    panel.setFrame(CGRect(origin: origin, size: size), display: true)
+    panel.orderFrontRegardless()
+    return panel
+}
+
+@MainActor
+final class Recorder: ObservableObject {
+    enum State { case starting, recording, pausing, paused, finishing }
+    let source: CaptureSource
+    let options: RecordingOptions
+    let mode: Mode
+    let screen: NSScreen
+    let directory: URL
+    let completion: (Clip?, Error?) -> Void
+    @Published private(set) var state: State = .starting
+    @Published private(set) var seconds: Double = 0
+    private(set) var panel: NSPanel?
+    private var files: [URL] = []
+    private var current: CaptureSegment?
+    private var timer: Timer?
+    private var started: TimeInterval = 0
+    private var previous: Double = 0
+    private var done = false
+    private var stopAfterTransition = false
+    private let name: String
+    var changing: Bool { state != .recording && state != .paused }
+    init(
+        _ mode: Mode, source: CaptureSource, options: RecordingOptions, screen: NSScreen, directory: URL,
+        name: String, completion: @escaping (Clip?, Error?) -> Void
+    ) {
+        self.mode = mode
+        self.source = source
+        self.options = options
+        self.screen = screen
+        self.directory = directory
+        self.completion = completion
+        self.name = name
+    }
+    func start() {
+        let visible = screen.visibleFrame
+        let width: CGFloat = mode == .gif ? 344 : 388
+        let origin = CGPoint(x: visible.midX - width / 2, y: visible.minY + 28)
+        panel = floatingPanel(RecordBar(recorder: self), size: CGSize(width: width, height: 56), origin: origin)
+        resume()
+    }
+    private func resume() {
+        state = .starting
+        let segment = CaptureSegment(directory: directory)
+        current = segment
+        Task {
+            do {
+                try await segment.begin(source: source, options: options)
+                guard !done else { return }
+                segment.interrupted = { [weak owner = self] error in owner?.interruption(error) }
+                state = .recording
+                started = ProcessInfo.processInfo.systemUptime
+                timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak owner = self] _ in
+                    MainActor.assumeIsolated { owner?.tick() }
+                }
+                if stopAfterTransition { stop() }
+            } catch { finish(error: error) }
+        }
+    }
+    private func tick() { seconds = previous + ProcessInfo.processInfo.systemUptime - started }
+    private func interruption(_ error: Error?) {
+        guard state == .recording else { return }
+        endSegment(pausing: false, external: error)
+    }
+    func toggle() {
+        if state == .recording { endSegment(pausing: true) } else if state == .paused { resume() }
+    }
+    func stop() {
+        switch state {
+        case .paused: finish()
+        case .recording: endSegment(pausing: false)
+        default: stopAfterTransition = true
+        }
+    }
+    private func endSegment(pausing: Bool, external: Error? = nil) {
+        guard let current else { return }
+        timer?.invalidate()
+        timer = nil
+        tick()
+        previous = seconds
+        state = pausing ? .pausing : .finishing
+        Task {
+            do {
+                let url = try await current.end()
+                self.current = nil
+                let asset = AVURLAsset(url: url)
+                let duration = try await asset.load(.duration)
+                guard duration.isNumeric, duration.seconds > 0,
+                    try await !asset.loadTracks(withMediaType: .video).isEmpty
+                else {
+                    throw ShotError("这段录制时间太短，未收到有效画面。")
+                }
+                files.append(url)
+                if pausing && !stopAfterTransition { state = .paused } else { finish(error: external) }
+            } catch { finish(error: error) }
+        }
+    }
+    private func finish(error: Error? = nil) {
+        guard !done else { return }
+        done = true
+        state = .finishing
+        timer?.invalidate()
+        timer = nil
+        current = nil
+        panel?.close()
+        panel?.contentView = nil
+        panel = nil
+        let clip = files.isEmpty ? nil : Clip(files: files, mode: mode, fps: options.fps, name: name)
+        completion(clip, error)
+    }
+}
+
+struct RecordBar: View {
+    @ObservedObject var recorder: Recorder
+    var body: some View {
+        HStack(spacing: 12) {
+            Circle().fill(recorder.state == .paused ? Color.orange : Color.red).frame(width: 9, height: 9)
+            Text(durationText(recorder.seconds)).font(.system(size: 15, weight: .semibold).monospacedDigit())
+            if recorder.mode == .video {
+                Image(systemName: recorder.options.mic ? "mic.fill" : "mic.slash")
+                Image(systemName: recorder.options.systemAudio ? "speaker.wave.2" : "speaker.slash")
+            } else {
+                Text("GIF").font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Separator()
+            Button {
+                recorder.toggle()
+            } label: {
+                Label(
+                    recorder.state == .paused ? "继续" : "暂停",
+                    systemImage: recorder.state == .paused ? "play.fill" : "pause.fill"
+                ).frame(height: 34)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(recorder.changing).help("暂停或继续　" + Studio.shared.keys.hint(.pause))
+            Button {
+                recorder.stop()
+            } label: {
+                Label("停止", systemImage: "stop.fill")
+            }.primaryAction(.red).disabled(recorder.changing).help("停止　" + Studio.shared.keys.hint(.stop))
+        }.padding(.leading, 22).padding(.trailing, 10).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .floatingSurface(Capsule()).environment(\.appearsActive, true)
+    }
+}
+
+@MainActor
+final class ClipModel: ObservableObject {
+    let clip: Clip
+    let player = AVPlayer()
+    @Published var duration: Double = 0
+    @Published var start: Double = 0
+    @Published var end: Double = 0
+    @Published var position: Double = 0
+    @Published var playing = false
+    @Published var thumbnails: [CGImage] = []
+    @Published var resolution = ""
+    @Published var ratio: CGFloat = 1.78
+    @Published var progress: Double?
+    @Published var note = ""
+    private var observer: Any?
+    private var loading: Task<Void, Never>?
+    private var exporting: Task<Void, Never>?
+    private var generator: AVAssetImageGenerator?
+    init(_ clip: Clip) {
+        self.clip = clip
+        player.actionAtItemEnd = .pause
+    }
+    func prepare() {
+        loading = Task {
+            do {
+                let asset = try await clip.asset()
+                let time = try await asset.load(.duration)
+                guard time.isNumeric, time.seconds > 0,
+                    let track = try await asset.loadTracks(withMediaType: .video).first
+                else { throw ShotError("无法读取这段录制。") }
+                let size = try await track.load(.naturalSize)
+                try Task.checkCancellation()
+                if size.height > 0 { ratio = size.width / size.height }
+                resolution = "\(Int(size.width)) × \(Int(size.height))"
+                duration = time.seconds
+                end = duration
+                player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+                let thumb = AVAssetImageGenerator(asset: asset)
+                generator = thumb
+                thumb.maximumSize = CGSize(width: 240, height: 130)
+                thumb.requestedTimeToleranceBefore = CMTime(seconds: 0.2, preferredTimescale: 600)
+                thumb.requestedTimeToleranceAfter = CMTime(seconds: 0.2, preferredTimescale: 600)
+                for i in 0..<12 {
+                    try Task.checkCancellation()
+                    let t = CMTime(seconds: duration * Double(i) / 12, preferredTimescale: 600)
+                    if let image = try? await thumb.image(at: t).image { thumbnails.append(image) }
+                }
+                generator = nil
+            } catch { if !Task.isCancelled { note = error.localizedDescription } }
+        }
+    }
+    func seek(_ seconds: Double) {
+        position = min(end, max(start, seconds))
+        player.seek(
+            to: CMTime(seconds: position, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+    func pause() {
+        player.pause()
+        playing = false
+        if let observer {
+            player.removeTimeObserver(observer)
+            self.observer = nil
+        }
+    }
+    func play() {
+        if playing {
+            pause()
+            return
+        }
+        if position >= end - 0.02 || position < start { seek(start) }
+        player.currentItem?.forwardPlaybackEndTime = CMTime(seconds: end, preferredTimescale: 600)
+        playing = true
+        observer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) {
+            [weak self] t in
+            MainActor.assumeIsolated {
+                guard let self, self.playing else { return }
+                self.position = min(self.end, max(self.start, t.seconds))
+                if self.position >= self.end - 0.015 {
+                    if self.clip.mode == .gif {
+                        self.seek(self.start)
+                        self.player.play()
+                    } else {
+                        self.pause()
+                    }
+                }
+            }
+        }
+        player.play()
+    }
+    func export() {
+        guard duration > 0, progress == nil else { return }
+        pause()
+        let save = NSSavePanel()
+        let gif = clip.mode == .gif
+        save.allowedContentTypes = [gif ? .gif : .mpeg4Movie]
+        save.nameFieldStringValue = clip.name + (gif ? ".gif" : ".mp4")
+        guard save.runModal() == .OK, let url = save.url else { return }
+        progress = 0
+        note = ""
+        let rangeStart = start
+        let rangeEnd = end
+        exporting = Task {
+            defer {
+                progress = nil
+                exporting = nil
+            }
+            do {
+                try await MediaExport.export(clip, from: rangeStart, to: rangeEnd, url: url) {
+                    [weak owner = self] n in
+                    Task { @MainActor [weak owner] in if owner?.progress != nil { owner?.progress = n } }
+                }
+                note = "已导出 \(url.lastPathComponent)"
+                Studio.shared.markExported(clip)
+            } catch { if !Task.isCancelled { Studio.shared.error(error) } }
+        }
+    }
+    func cancelExport() { exporting?.cancel() }
+    func close() {
+        pause()
+        loading?.cancel()
+        loading = nil
+        generator?.cancelAllCGImageGeneration()
+        generator = nil
+        cancelExport()
+        player.replaceCurrentItem(with: nil)
+    }
+}
+
+struct PlayerSurface: NSViewRepresentable {
+    let player: AVPlayer
+    func makeNSView(context: Context) -> AVPlayerView {
+        let v = AVPlayerView()
+        v.controlsStyle = .none
+        v.videoGravity = .resizeAspect
+        v.player = player
+        v.wantsLayer = true
+        v.layer?.backgroundColor = Theme.workspace.cgColor
+        return v
+    }
+    func updateNSView(_ view: AVPlayerView, context: Context) {}
+}
+struct TrimBar: View {
+    @ObservedObject var model: ClipModel
+    @ViewState private var handle: Int?
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let d = max(model.duration, 0.001)
+            let x0 = w * model.start / d
+            let x1 = w * model.end / d
+            ZStack(alignment: .leading) {
+                HStack(spacing: 0) {
+                    ForEach(0..<12, id: \.self) { index in
+                        if model.thumbnails.indices.contains(index) {
+                            Image(decorative: model.thumbnails[index], scale: 1).resizable().scaledToFill().frame(
+                                width: w / 12, height: 56
+                            ).clipped()
+                        } else {
+                            Rectangle().fill(Color.gray.opacity(0.13)).frame(width: w / 12, height: 56)
+                        }
+                    }
+                }.clipShape(RoundedRectangle(cornerRadius: 7))
+                Rectangle().fill(.white.opacity(0.6)).frame(width: x0)
+                Rectangle().fill(.white.opacity(0.6)).frame(width: max(0, w - x1)).offset(x: x1)
+                RoundedRectangle(cornerRadius: 6).stroke(Theme.accent, lineWidth: 2).frame(width: max(0, x1 - x0))
+                    .offset(x: x0)
+                grip.offset(x: x0 - 6)
+                grip.offset(x: x1 - 6)
+                Rectangle().fill(.white).shadow(radius: 1).frame(width: 2, height: 62).offset(
+                    x: w * model.position / d)
+            }.frame(height: 56).contentShape(Rectangle()).gesture(
+                DragGesture(minimumDistance: 0).onChanged { gesture in
+                    let x = gesture.startLocation.x
+                    if handle == nil {
+                        model.pause()
+                        handle = abs(x - x0) < 13 ? 0 : abs(x - x1) < 13 ? 1 : 2
+                    }
+                    let t = min(d, max(0, d * gesture.location.x / w))
+                    let gap = min(d, 0.12)
+                    if handle == 0 { model.start = min(t, model.end - gap) }
+                    if handle == 1 { model.end = max(t, model.start + gap) }
+                    model.seek(t)
+                }.onEnded { _ in handle = nil })
+        }.frame(height: 56).padding(.horizontal, 7)
+    }
+    private var grip: some View {
+        RoundedRectangle(cornerRadius: 6).fill(Theme.accent).frame(width: 13, height: 58).overlay(
+            Capsule().fill(.white).frame(width: 2, height: 17))
+    }
+}
+struct ClipView: View {
+    @ObservedObject var model: ClipModel
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                if model.duration > 0 {
+                    PlayerSurface(player: model.player).aspectRatio(model.ratio, contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 13))
+                        .shadow(color: .black.opacity(0.13), radius: 9, y: 4).padding(18)
+                        .onTapGesture { model.play() }
+                } else if model.note.isEmpty {
+                    ProgressView()
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            HStack(spacing: 16) {
+                Button {
+                    model.play()
+                } label: {
+                    Image(systemName: model.playing ? "pause.fill" : "play.fill")
+                        .font(.system(size: 18)).frame(width: 39, height: 39)
+                        .background(Color.primary.opacity(0.06), in: Circle()).contentShape(Circle())
+                }.buttonStyle(.plain).disabled(model.duration == 0).keyboardShortcut(.space, modifiers: [])
+                    .help(model.playing ? "暂停　空格" : "播放　空格")
+                TrimBar(model: model).disabled(model.duration == 0 || model.progress != nil)
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(durationText(model.position - model.start, fine: true)).font(.body.weight(.medium))
+                    Text(durationText(model.end - model.start, fine: true)).font(.callout).foregroundStyle(
+                        .secondary)
+                }.monospacedDigit()
+                Button {
+                    model.pause()
+                    model.start = 0
+                    model.end = model.duration
+                    model.seek(0)
+                } label: {
+                    Image(systemName: "arrow.uturn.backward").frame(width: 25, height: 34).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(
+                    (model.start == 0 && model.end == model.duration) || model.progress != nil
+                )
+                .help("还原裁剪").accessibilityLabel("还原裁剪")
+            }.padding(.horizontal, 19).padding(.vertical, 13).floatingSurface(RoundedRectangle(cornerRadius: 26))
+                .padding(.horizontal, 20).padding(.bottom, 18)
+        }.overlay(alignment: .bottom) {
+            if let progress = model.progress {
+                HStack {
+                    ProgressView(value: progress).frame(width: 150)
+                    Button("取消导出", action: model.cancelExport)
+                }.padding(12).floatingSurface(Capsule()).padding(.bottom, 118)
+            } else if !model.note.isEmpty {
+                Text(model.note).lineLimit(2).padding(14).floatingSurface(Capsule()).padding(.bottom, 118)
+                    .allowsHitTesting(false)
+            }
+        }.background(Color(nsColor: Theme.workspace).ignoresSafeArea()).tint(Theme.accent).preferredColorScheme(
+            .light)
+    }
+}

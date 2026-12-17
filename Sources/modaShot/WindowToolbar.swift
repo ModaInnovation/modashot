@@ -1,0 +1,182 @@
+import AppKit
+import Combine
+import UniformTypeIdentifiers
+
+extension NSToolbarItem.Identifier {
+    fileprivate static let shot = Self("capture")
+    fileprivate static let gif = Self("gif")
+    fileprivate static let movie = Self("movie")
+    fileprivate static let photoTools = Self("photoTools")
+    fileprivate static let recent = Self("recent")
+    fileprivate static let copyImage = Self("copyImage")
+    fileprivate static let saveImage = Self("saveImage")
+    fileprivate static let recordAgain = Self("recordAgain")
+    fileprivate static let exportClip = Self("exportClip")
+}
+
+extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
+    func configureToolbar() {
+        toolbarUpdates.removeAll()
+        toolbar = nil
+        toolbarStyle = .unified
+        titlebarSeparatorStyle = .none
+        titlebarAppearsTransparent = true
+        titleVisibility = .visible
+        let bar = NSToolbar(identifier: editor != nil ? "Photo" : "Clip")
+        bar.delegate = self
+        bar.displayMode = .iconOnly
+        if let editor {
+            title = editor.name
+            bar.centeredItemIdentifiers = [.shot, .gif, .movie]
+            editor.$edits.map { $0.output.size }.removeDuplicates().combineLatest(editor.$format)
+                .sink { [weak self] size, format in
+                    let name = (format.preferredFilenameExtension ?? "png").uppercased()
+                    self?.subtitle = "\(Int(size.width)) × \(Int(size.height)) px  ·  \(name)"
+                }.store(in: &toolbarUpdates)
+        } else if let clip {
+            title = clip.clip.name
+            let info = "\(clip.clip.fps) fps"
+            clip.$resolution.sink { [weak self] pixels in
+                self?.subtitle = pixels.isEmpty ? info : pixels + " px  ·  " + info
+            }.store(in: &toolbarUpdates)
+        }
+        toolbar = bar
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        if editor != nil {
+            return [
+                .flexibleSpace, .shot, .gif, .movie, .flexibleSpace, .photoTools, .recent, .space, .copyImage,
+                .saveImage,
+            ]
+        }
+        return [.flexibleSpace, .recent, .space, .recordAgain, .exportClip]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        let item: NSToolbarItem
+        if [.shot, .recent, .saveImage, .photoTools].contains(id) {
+            let button = NSMenuToolbarItem(itemIdentifier: id)
+            button.menu = NSMenu()
+            button.menu.identifier = NSUserInterfaceItemIdentifier(id.rawValue)
+            button.menu.delegate = self
+            menuNeedsUpdate(button.menu)
+            button.showsIndicator = id == .shot || id == .saveImage
+            item = button
+        } else {
+            item = NSToolbarItem(itemIdentifier: id)
+        }
+        item.isBordered = true
+        item.autovalidates = false
+        item.target = self
+        if id != .recent && id != .photoTools { item.action = #selector(performToolbarAction(_:)) }
+        func set(_ name: String, _ symbol: String? = nil, help: String? = nil) {
+            item.label = name
+            item.toolTip = help ?? name
+            if let symbol {
+                item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)
+            } else {
+                item.title = name
+            }
+        }
+        switch id {
+        case .shot: set("截图", Mode.shot.symbol)
+        case .gif: set("GIF")
+        case .movie: set("录视频", Mode.video.symbol)
+        case .photoTools: set("识别文字、智能打码与置顶", "text.viewfinder")
+        case .recent: set("最近捕捉与打开图片", "clock.arrow.circlepath")
+        case .copyImage: set("复制", "square.on.square", help: "复制图片　⌘C")
+        case .saveImage: set("保存", help: "保存图片　⌘S，点按箭头选择格式")
+        case .recordAgain: set("重录", "arrow.counterclockwise", help: "重新录制")
+        case .exportClip: set(clip?.clip.mode == .gif ? "导出 GIF" : "导出 MP4", help: "导出选定片段　⌘S")
+        default: return nil
+        }
+        let captureKeys: [NSToolbarItem.Identifier: Shortcut] = [.shot: .screenshot, .gif: .gif, .movie: .movie]
+        if let key = captureKeys[id] {
+            Studio.shared.keys.$bindings.combineLatest(Studio.shared.keys.$failed)
+                .sink { [weak item] bindings, failed in
+                    let name = failed.contains(key) ? nil : bindings[key]?.display
+                    item?.toolTip = key.title + (name.map { "　" + $0 } ?? "")
+                }.store(in: &toolbarUpdates)
+        }
+        if id == .saveImage || id == .exportClip {
+            item.visibilityPriority = .high
+            if #available(macOS 26.0, *) {
+                item.style = .prominent
+                item.backgroundTintColor = Theme.tint
+            }
+        }
+        if let editor, id == .copyImage || id == .saveImage {
+            editor.$busy.sink { [weak item] busy in item?.isEnabled = !busy }.store(in: &toolbarUpdates)
+        }
+        if let clip, id == .exportClip {
+            clip.$duration.combineLatest(clip.$progress).map { $0 > 0 && $1 == nil }.removeDuplicates()
+                .sink { [weak item] ready in item?.isEnabled = ready }.store(in: &toolbarUpdates)
+        }
+        return item
+    }
+
+    @objc private func performToolbarAction(_ item: NSToolbarItem) {
+        switch item.itemIdentifier {
+        case .shot: Studio.shared.begin(.shot)
+        case .gif: Studio.shared.begin(.gif)
+        case .movie: Studio.shared.begin(.video)
+        case .copyImage: editor?.copyImage()
+        case .saveImage: editor?.save()
+        case .recordAgain: if let clip { Studio.shared.begin(clip.clip.mode) }
+        case .exportClip: clip?.export()
+        default: break
+        }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard let key = menu.identifier?.rawValue else { return }
+        menu.removeAllItems()
+        let studio = Studio.shared
+        switch NSToolbarItem.Identifier(key) {
+        case .shot:
+            for scope in Scope.allCases {
+                menu.addItem(MenuAction(scope.rawValue + "截图", scope.symbol) { studio.begin(.shot, scope: scope) })
+            }
+            for axis in ScrollAxis.allCases {
+                menu.addItem(MenuAction(axis.rawValue + "截图", axis.symbol) { studio.begin(.shot, scroll: axis) })
+            }
+        case .saveImage:
+            menu.addItem(.sectionHeader(title: "保存格式"))
+            for format in [UTType.png, .jpeg, .heic] {
+                let name = (format.preferredFilenameExtension ?? "").uppercased()
+                let action = MenuAction(name) { [weak self] in self?.editor?.format = format }
+                action.state = editor?.format == format ? .on : .off
+                menu.addItem(action)
+            }
+        case .photoTools:
+            guard let editor else { return }
+            menu.addItem(MenuAction("识别并复制文字", "text.viewfinder") { editor.scan(redact: false) })
+            menu.addItem(MenuAction("遮挡手机号与邮箱", "eye.slash") { editor.scan(redact: true) })
+            menu.addItem(MenuAction("置顶图片", "pin") { editor.pin() })
+        case .recent:
+            menu.addItem(MenuAction("打开图片…", "folder", action: studio.openFile))
+            menu.addItem(MenuAction("从剪贴板打开", "clipboard", action: studio.paste))
+            if !studio.history.isEmpty {
+                menu.addItem(.separator())
+                menu.addItem(.sectionHeader(title: "最近捕捉"))
+                for entry in studio.history {
+                    menu.addItem(MenuAction(entry.name, entry.symbol) { studio.reopen(entry) })
+                }
+            }
+            menu.addItem(.separator())
+            menu.addItem(MenuAction("打开示例", "photo", action: studio.example))
+            menu.addItem(MenuAction("设置…", "gearshape", action: studio.showSettings))
+            menu.addItem(MenuAction("快捷键…", "keyboard", action: studio.showShortcuts))
+            menu.addItem(MenuAction("使用帮助", "questionmark.circle", action: studio.shortcuts))
+        default: break
+        }
+    }
+}
