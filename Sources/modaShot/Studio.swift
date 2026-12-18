@@ -81,6 +81,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private let displayCache = DisplayCaptureCache()
     private var loading: Task<Void, Never>?
     private var countdown: NSPanel?
+    private var scanNotice: NSPanel?
     private var cancelKey: Any?
     private var recorder: Recorder?
     let recordings = RecordingStore()
@@ -256,6 +257,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }
         item(tr("区域截图"), "rectangle.dashed", .screenshot) { self.begin(.shot) }
         item(tr("隐私截图"), "lock.shield", .privateShot) { self.handle(.privateShot) }
+        item(Shortcut.captureText.title, "text.viewfinder", .captureText) { self.handle(.captureText) }
+        item(Shortcut.pinArea.title, "pin", .pinArea) { self.handle(.pinArea) }
         for axis in ScrollAxis.allCases {
             item(tr(axis.rawValue + "截图"), axis.symbol) { self.begin(.shot, scroll: axis) }
         }
@@ -358,7 +361,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         if privacyWindow != nil { showPrivacyWindow(); return }
         if NSApp.modalWindow != nil { return }
         switch key {
-        case .privateShot: begin(.shot, shortcut: .privateShot)
+        case .privateShot, .captureText, .pinArea: begin(.shot, shortcut: key)
         case .screenshot: begin(.shot)
         case .repeatArea, .quickCopy, .quickEdit, .quickSave: begin(.shot, shortcut: key)
         case .window: begin(.shot, scope: .window)
@@ -397,6 +400,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }.joined(separator: "\n")
         let text =
             [keySummary, selectionHelp, tr("空格切换窗口，回车确认，Esc 取消。"),
+             tr("⌥ 方向键扩展选区，加按 ⇧ 收缩。冻结画面按 Z 取色，C 复制 HEX，⇧C 复制 RGB。"),
+             SelectionCommand.allCases.map { $0.key.uppercased() + " " + $0.title }.joined(separator: "　"),
              DrawingTool.allCases.map { $0.key.uppercased() + " " + tr($0.rawValue) }.joined(separator: "　")]
             .joined(separator: "\n\n")
         alert.informativeText = text
@@ -848,6 +853,8 @@ extension Studio {
             permission(mic: false)
             return
         }
+        scanNotice?.close()
+        scanNotice = nil
         if shortcut == .privateShot { recall.clear() }
         keys.cancel()
         previousApp = NSWorkspace.shared.frontmostApplication
@@ -869,8 +876,13 @@ extension Studio {
                 let content = try await displayCache.content(mode: mode, scope: scope, shortcut: shortcut,
                     scroll: scroll, settings: settings)
                 try Task.checkCancellation()
+                let quickCommand: SelectionCommand? = switch shortcut {
+                case .captureText: .text
+                case .pinArea: .pin
+                default: nil
+                }
                 let picker = SelectionSession(
-                    mode: mode, scope: scope, content: content, settings: settings
+                    mode: mode, scope: scope, content: content, settings: settings, quickCommand: quickCommand
                 ) {
                     source, mode, screen, delay, shot in
                     self.selection = nil
@@ -968,11 +980,9 @@ extension Studio {
         }
     }
     func completeScreenshot(_ image: CGImage, shot: ShotOptions, screen: NSScreen, scale: CGFloat,
-        source: CaptureSource? = nil) async throws {
-        if shot.isPrivate {
-            showPrivacy(image, scale: scale)
-            return
-        }
+        source: CaptureSource? = nil, pasteboard: NSPasteboard = .general) async throws {
+        let command: SelectionCommand? = shot.isPrivate ? .privacy : shot.command
+        let request = command == .text || command == .qr ? ClipboardRequest(pasteboard) : nil
         var rendered: CGImage?
         if let annotations = shot.annotations {
             rendered = try await Task.detached(priority: .userInitiated) {
@@ -982,9 +992,45 @@ extension Studio {
             }.value
             try Task.checkCancellation()
         }
+        let output = rendered ?? image
+        // 专用操作只消费选区成图。隐私核对、提取和置顶都绕过普通截图的自动交付与归档。
+        switch command {
+        case .privacy:
+            showPrivacy(output, scale: scale)
+            return
+        case .pin:
+            PinnedImage(image: output).show(screen)
+            return
+        case .text, .qr:
+            let text = try await Task.detached(priority: .userInitiated) {
+                try TextScan.content(output, qr: command == .qr)
+            }.value
+            try Task.checkCancellation()
+            if !text.isEmpty { try request?.write([text as NSString]) }
+            showScanNotice(text.isEmpty ? tr("未识别到内容") : tr("已复制到剪贴板"), on: screen)
+            return
+        case nil: break
+        }
         if let region = source?.region, let id = screen.displayID { lastRegion = (id, region) }
         addImage(image, name: settings.fileName(tr("截屏")), capture: (screen, shot), scale: scale,
             edits: shot.annotations, source: source, rendered: rendered)
+    }
+
+    private func showScanNotice(_ text: String, on screen: NSScreen) {
+        scanNotice?.close()
+        let frame = screen.visibleFrame
+        let panel = floatingPanel(Text(text).font(.callout.weight(.medium)).frame(width: 208, height: 38)
+            .floatingSurface(Capsule()), size: CGSize(width: 208, height: 38),
+            origin: CGPoint(x: frame.midX - 104, y: frame.minY + 42))
+        panel.ignoresMouseEvents = true
+        panel.animationBehavior = .none
+        scanNotice = panel
+        Task { [weak self, weak panel] in
+            try? await Task.sleep(for: .milliseconds(1250))
+            guard let self, let panel, scanNotice === panel else { return }
+            panel.close()
+            scanNotice = nil
+        }
     }
 
     private func capture(_ mode: Mode, source: CaptureSource, screen: NSScreen, delay: Int, shot: ShotOptions) {

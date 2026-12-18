@@ -53,6 +53,12 @@
 "区域截图" = "Capture Area";
 "全屏截图" = "Capture Full Screen";
 "重复上次选区" = "Repeat Last Area";
+"框选复制文字" = "Capture Text";
+"框选并置顶" = "Capture and Pin";
+"放大镜与取色　Z" = "Magnifier and Color Picker  Z";
+"Z 取色" = "Z Pick Color";
+"C 复制 HEX　⇧C 复制 RGB　Esc 退出取色" = "C Copy HEX   ⇧C Copy RGB   Esc Exit Picker";
+"⌥ 方向键扩展选区，加按 ⇧ 收缩。冻结画面按 Z 取色，C 复制 HEX，⇧C 复制 RGB。" = "⌥ Arrow expands an edge. Add ⇧ to shrink. On a frozen screen, press Z to pick a color, C to copy HEX, or ⇧C for RGB.";
 "区域截图 1" = "Area Capture 1";
 "区域截图 2" = "Area Capture 2";
 "区域截图 3" = "Area Capture 3";

@@ -130,6 +130,7 @@ final class PinnedImage: ObservableObject {
         base = CGSize(width: max(210, CGFloat(image.width) * scale), height: max(70, CGFloat(image.height) * scale))
         let origin = CGPoint(x: frame.midX - base.width / 2, y: frame.midY - base.height / 2)
         panel = floatingPanel(PinView(pin: self), size: base, origin: origin)
+        panel?.title = tr("置顶图片")
     }
     func close() {
         panel?.contentView = nil
@@ -183,6 +184,26 @@ struct BackgroundPresets: View {
     }
 }
 
+private struct PinGestures: NSViewRepresentable {
+    let pin: PinnedImage
+
+    final class Surface: NSView {
+        weak var pin: PinnedImage?
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2 { pin?.zoom = 1 }
+            else { window?.performDrag(with: event) }
+        }
+        override func scrollWheel(with event: NSEvent) {
+            guard let pin else { return }
+            let factor: CGFloat = event.hasPreciseScrollingDeltas ? 0.006 : 0.10
+            pin.zoom = min(4, max(0.25, pin.zoom * exp(event.scrollingDeltaY * factor)))
+        }
+    }
+    func makeNSView(context: Context) -> Surface { Surface() }
+    func updateNSView(_ view: Surface, context: Context) { view.pin = pin }
+}
+
 struct PinView: View {
     @ObservedObject var pin: PinnedImage
     @ViewState private var hover = false
@@ -190,6 +211,7 @@ struct PinView: View {
         Image(decorative: pin.image, scale: 1).resizable().scaledToFit()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.white).clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay { PinGestures(pin: pin) }
             .overlay(alignment: .bottom) {
                 if hover {
                     HStack(spacing: 5) {

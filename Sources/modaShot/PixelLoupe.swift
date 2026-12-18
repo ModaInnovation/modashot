@@ -1,0 +1,74 @@
+import AppKit
+
+// 阅读冻结画面的原始像素，避免采到选区遮罩、光标工具或浮层。
+struct PixelSample {
+    let image: CGImage
+    let offset: CGPoint
+    let hex: String
+    let rgb: String
+    static let radius = 7
+
+    init?(_ frame: FrozenFrame, at point: CGPoint) {
+        guard CGRect(origin: .zero, size: frame.size).contains(point) else { return nil }
+        let x = floor(point.x * CGFloat(frame.image.width) / frame.size.width)
+        let y = floor(point.y * CGFloat(frame.image.height) / frame.size.height)
+        let radius = CGFloat(Self.radius)
+        let region = CGRect(x: x - radius, y: y - radius, width: radius * 2 + 1, height: radius * 2 + 1)
+        let bounds = CGRect(x: 0, y: 0, width: frame.image.width, height: frame.image.height)
+        let slice = region.intersection(bounds)
+        guard let part = frame.image.cropping(to: slice), let buffer = Artwork.bitmap(part.width, part.height) else { return nil }
+        buffer.draw(part, in: CGRect(origin: .zero, size: slice.size))
+        guard let image = buffer.makeImage(), let bytes = buffer.data else { return nil }
+        self.image = image
+        offset = CGPoint(x: slice.minX - region.minX, y: slice.minY - region.minY)
+        // Artwork.bitmap 已经转换为 sRGB。直接读取 RGBA 字节，避免 AppKit 再次校色。
+        let index = Int(y - slice.minY) * buffer.bytesPerRow + Int(x - slice.minX) * 4
+        let pixel = bytes.advanced(by: index).assumingMemoryBound(to: UInt8.self)
+        let red = Int(pixel[0])
+        let green = Int(pixel[1])
+        let blue = Int(pixel[2])
+        hex = String(format: "#%02X%02X%02X", red, green, blue)
+        rgb = "rgb(\(red), \(green), \(blue))"
+    }
+}
+
+final class PixelLoupe: NSView {
+    private(set) var sample: PixelSample?
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func show(_ frame: FrozenFrame, at point: CGPoint, in area: CGRect) {
+        sample = PixelSample(frame, at: point)
+        isHidden = sample == nil
+        let x = point.x + 22 + bounds.width <= area.maxX ? point.x + 22 : point.x - bounds.width - 22
+        let y = point.y + 22 + bounds.height <= area.maxY ? point.y + 22 : point.y - bounds.height - 22
+        setFrameOrigin(CGPoint(x: max(0, x), y: max(0, y)))
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let sample, let context = NSGraphicsContext.current?.cgContext else { return }
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 15, yRadius: 15)
+        NSColor.white.setFill()
+        shape.fill()
+        NSColor.black.withAlphaComponent(0.2).setStroke()
+        shape.stroke()
+        let cell: CGFloat = 10
+        let origin = CGPoint(x: 6, y: 6)
+        context.saveGState()
+        NSBezierPath(roundedRect: CGRect(origin: origin, size: CGSize(width: 150, height: 150)), xRadius: 10, yRadius: 10).addClip()
+        context.interpolationQuality = .none
+        context.drawUpright(sample.image, in: CGRect(x: origin.x + sample.offset.x * cell, y: origin.y + sample.offset.y * cell,
+            width: CGFloat(sample.image.width) * cell, height: CGFloat(sample.image.height) * cell))
+        context.restoreGState()
+        let inset = CGFloat(PixelSample.radius) * cell
+        let target = CGRect(origin: origin.offset(inset, inset), size: CGSize(width: cell, height: cell))
+        context.setStrokeColor(NSColor.black.cgColor)
+        context.stroke(target.insetBy(dx: -1, dy: -1), width: 2)
+        context.setStrokeColor(NSColor.white.cgColor)
+        context.stroke(target, width: 1)
+        let label = NSAttributedString(string: "C  " + sample.hex + "   ⇧C  RGB", attributes: [
+            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor(hex: 0x232a36)])
+        label.draw(at: CGPoint(x: (bounds.width - label.size().width) / 2, y: 164))
+    }
+}

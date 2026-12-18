@@ -24,6 +24,14 @@ extension Smoke {
         bitmap.setFillColor(NSColor.white.cgColor)
         bitmap.fill(area)
         let original = bitmap.makeImage()!
+        bitmap.setFillColor(NSColor(hex: 0x1a75d2).cgColor)
+        bitmap.fill(CGRect(x: 0, y: 399, width: 1, height: 1))
+        let frame = FrozenFrame(image: bitmap.makeImage()!, size: CGSize(width: 140, height: 200))
+        let topLeft = PixelSample(frame, at: .zero)
+        try check(topLeft?.hex == "#1A75D2" && topLeft?.rgb == "rgb(26, 117, 210)" && topLeft?.offset == CGPoint(x: 7, y: 7),
+            "放大镜边缘像素或颜色值错误。")
+        try check(PixelSample(frame, at: CGPoint(x: 0.5, y: 0))?.hex == "#FFFFFF"
+            && PixelSample(frame, at: CGPoint(x: 140, y: 200)) == nil, "取色未按屏幕倍率定位或越界。")
         let result = try PrivacyMask.flattened(original, masks: masks)
         let pixels = NSBitmapImageRep(cgImage: result)
         let covered = pixels.colorAt(x: 60, y: 20)!.usingColorSpace(.sRGB)!
@@ -219,6 +227,22 @@ extension Smoke {
         let origin = FrozenFrame(image: sample, size: CGSize(width: 800, height: 450))
         studio.recall.keep(origin, region: CGRect(x: 0, y: 0, width: 200, height: 200), for: UUID())
         var shot = ShotOptions(action: studio.settings.action, includeCursor: false, hideDesktopIcons: true)
+        shot.command = .text
+        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1, pasteboard: board)
+        try check(board.string(forType: .string)?.localizedCaseInsensitiveContains("Section") == true,
+            "选区没有直接复制识别文字。")
+        let payload = "https://example.com/modashot"
+        let qr = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data(payload.utf8)])!.outputImage!
+            .transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        let code = CIContext().createCGImage(qr, from: qr.extent)!
+        shot.command = .qr
+        try await studio.completeScreenshot(code, shot: shot, screen: screen, scale: 1, pasteboard: board)
+        try check(board.string(forType: .string) == payload && studio.history.isEmpty && studio.preview == nil,
+            "选区二维码识别错误或触发了默认交付。")
+        let previous = board.changeCount
+        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1, pasteboard: board)
+        try check(previous == board.changeCount, "没有二维码时改写了剪贴板。")
+        shot.command = nil
         shot.isPrivate = true
         try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
         guard let review = studio.privacy, let panel = studio.privacyWindow else { throw ShotError("未打开隐私核对。") }
@@ -240,12 +264,37 @@ extension Smoke {
         var annotated = Artwork(sample)
         annotated.edits.marks = [Mark(tool: .rect, a: CGPoint(x: 12, y: 30), b: CGPoint(x: 230, y: 165), ink: Ink(.rect))]
         shot.annotations = annotated.edits
+        shot.command = .privacy
+        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
+        guard let reviewImage = studio.privacy?.image else { throw ShotError("没有在选区进入隐私核对。") }
+        let reviewBytes = try await ImageActions.encodePNG(Artwork(reviewImage)).value
+        let expected = try await ImageActions.encodePNG(annotated).value
+        try check(reviewBytes == expected && studio.history.isEmpty && studio.preview == nil,
+            "隐私核对遗漏选区标注或触发了自动输出。")
+        studio.privacyWindow?.close()
+        shot.command = nil
         try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
         guard let preview = studio.preview else { throw ShotError("未显示标注结果。") }
-        let expected = try await ImageActions.encodePNG(annotated).value
         let actual = try await ImageActions.encodePNG(Artwork(preview.image)).value
         try check(expected == actual && studio.lastScreenshot?.screenshot?.edits == annotated.edits,
             "浮窗未显示标注，或重新编辑时丢失矢量图层。")
+        let previousPanels = Set(NSApp.windows)
+        preview.pin()
+        shot.command = .pin
+        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
+        func visiblePins() -> [NSWindow] {
+            NSApp.windows.filter { !previousPanels.contains($0) && $0.isVisible && $0.title == tr("置顶图片") }
+        }
+        for _ in 0..<30 where visiblePins().count < 2 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let pinned = visiblePins()
+        try check(pinned.count == 2 && studio.preview == nil && studio.history.count == 1,
+            "浮窗或选区没有独立置顶，或置顶导致重复归档。")
+        for panel in pinned {
+            panel.contentView = nil
+            panel.close()
+        }
         studio.showLibrary()
         try await Task.sleep(for: .milliseconds(620))
         guard let library = studio.libraryWindow else { throw ShotError("搜索窗口未显示。") }

@@ -596,7 +596,7 @@ final class DrawingView: NSView, NSTextFieldDelegate {
             }
             switch event.keyCode {
             case 51, 117: break
-            case 123...126 where model.selected != nil: break
+            case 123...126 where model.selected != nil && !event.modifierFlags.contains(.option): break
             default: capture.keyDown(with: event); return
             }
         }

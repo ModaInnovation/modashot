@@ -21,6 +21,7 @@ struct ShotOptions {
     var windowShadow = false
     var windowClear = true
     var annotations: Edits?
+    var command: SelectionCommand?
 }
 
 final class SelectionPanel: NSPanel {
@@ -102,9 +103,18 @@ final class SelectionSession: ObservableObject {
     }
     let choices: [ScreenshotAction]
     let instantShot: Bool
+    let quickCommand: SelectionCommand?
     private let settings: ScreenshotSettings
     @Published private(set) var inlineEditor: EditorModel?
     @Published private(set) var hasArea = false
+    var canInspect: Bool { scope == .area && freezes && !shot.isPrivate }
+    @Published var inspecting = false {
+        didSet {
+            guard inspecting != oldValue else { return }
+            active?.updateLoupe()
+            active?.needsDisplay = true
+        }
+    }
     var reviewing: Bool { hasArea && scope == .area && mode == .shot && shot.scroll == nil }
 
     func updateArea(_ rect: CGRect) {
@@ -159,11 +169,13 @@ final class SelectionSession: ObservableObject {
 
     init(
         mode: Mode, scope: Scope, content: SCShareableContent, settings: ScreenshotSettings,
+        quickCommand: SelectionCommand? = nil,
         completion: @escaping (CaptureSource?, Mode, NSScreen?, Int, ShotOptions) -> Void
     ) {
         self.mode = mode
         self.settings = settings
-        instantShot = settings.instantShot
+        self.quickCommand = quickCommand
+        instantShot = settings.instantShot || quickCommand != nil
         freezeScreen = settings.freezeScreen
         choices = settings.choices
         shot = ShotOptions(
@@ -255,6 +267,7 @@ final class SelectionSession: ObservableObject {
         }
     }
     private func refreshFrames(invalidate: Bool = false) {
+        if !canInspect || invalidate { inspecting = false }
         updateEditor()
         guard !panels.isEmpty, !closed else { return }
         refresh?.cancel()
@@ -342,6 +355,7 @@ final class SelectionSession: ObservableObject {
     }
     func select(_ newScope: Scope) {
         guard newScope != scope else { return }
+        inspecting = false
         detachEditor()
         active?.suspendArea()
         let enteringWindow = scope != .window && newScope == .window
@@ -388,12 +402,13 @@ final class SelectionSession: ObservableObject {
         filter.includeMenuBar = true
         return filter
     }
-    func confirm(action: ScreenshotAction? = nil) {
-        guard let view = active, !closed, action == nil || (reviewing && !shot.isPrivate) else { return }
+    func confirm(action: ScreenshotAction? = nil, command: SelectionCommand? = nil) {
+        guard let view = active, !closed,
+            (action == nil && command == nil) || (reviewing && !shot.isPrivate) else { return }
         if let refresh {
             Task { [weak self] in
                 await refresh.value
-                if !refresh.isCancelled { self?.confirm(action: action) }
+                if !refresh.isCancelled { self?.confirm(action: action, command: command) }
             }
             return
         }
@@ -403,6 +418,7 @@ final class SelectionSession: ObservableObject {
                 return
             }
             shot.sourceApp = window.owningApplication?.applicationName
+            shot.command = quickCommand
             let frozen = frame(for: view.display)
             let filter = frozen == nil ? SCContentFilter(desktopIndependentWindow: window) : displayFilter(view.display)
             let source = CaptureSource(
@@ -426,6 +442,10 @@ final class SelectionSession: ObservableObject {
                 }
             }
             if let action { shot.action = action }
+            if !shot.isPrivate && action == nil && mode == .shot && shot.scroll == nil {
+                shot.command = command ?? quickCommand
+                if shot.command == .privacy { shot.isPrivate = true }
+            }
             close(source: CaptureSource(filter: filter, region: box, frozen: frame(for: view.display)))
         }
     }
@@ -460,6 +480,7 @@ final class SelectionView: NSView {
     private var drag: BoxDrag?
     private var editorChanges: AnyCancellable?
     private weak var canvas: DrawingView?
+    private var loupe: PixelLoupe?
     private var cursorPoint: CGPoint = .zero
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -539,6 +560,7 @@ final class SelectionView: NSView {
         if bar.frame.origin != origin { bar.setFrameOrigin(origin) }
     }
     func suspendArea() {
+        loupe?.isHidden = true
         if session?.scope == .area { savedArea = drag?.initial ?? selection }
         drag = nil
         hovered = nil
@@ -552,6 +574,7 @@ final class SelectionView: NSView {
         if session?.scope == .display { selection = bounds }
         if session?.scope == .window { highlight() }
         placeBar()
+        updateLoupe()
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
     }
@@ -571,7 +594,9 @@ final class SelectionView: NSView {
     override func mouseMoved(with event: NSEvent) {
         guard let session else { return }
         session.activate(self)
+        guard bar?.isHidden == false else { return }
         cursorPoint = convert(event.locationInWindow, from: nil)
+        updateLoupe()
         guard bar?.frame.contains(cursorPoint) != true else {
             NSCursor.arrow.set()
             return
@@ -619,11 +644,13 @@ final class SelectionView: NSView {
     }
     override func mouseDragged(with event: NSEvent) {
         guard let drag else { return }
-        let next = drag.updated(convert(event.locationInWindow, from: nil), in: bounds).integral.intersection(bounds)
+        cursorPoint = convert(event.locationInWindow, from: nil)
+        let next = drag.updated(cursorPoint, in: bounds).integral.intersection(bounds)
         guard next != selection else { return }
         let previous = selection
         selection = next
         canvas?.frame = next
+        updateLoupe()
         guard !previous.isEmpty, !next.isEmpty, previous.intersects(next) else {
             needsDisplay = true
             return
@@ -660,11 +687,26 @@ final class SelectionView: NSView {
             return
         }
         session.updateArea(selection)
+        if session.inspecting { session.inspecting = false }
         placeBar()
         bar?.isHidden = false
         window?.invalidateCursorRects(for: self)
     }
     override func rightMouseDown(with event: NSEvent) { session?.cancel() }
+    fileprivate func updateLoupe() {
+        guard let session, session.inspecting, session.canInspect,
+            let frame = session.frame(for: display), bar?.isHidden == true || bar?.frame.contains(cursorPoint) != true else {
+            loupe?.isHidden = true
+            return
+        }
+        if loupe == nil {
+            let view = PixelLoupe(frame: CGRect(x: 0, y: 0, width: 162, height: 188))
+            view.wantsLayer = true
+            addSubview(view, positioned: .below, relativeTo: bar)
+            loupe = view
+        }
+        loupe?.show(frame, at: cursorPoint, in: bounds)
+    }
     func handleCommand(_ event: NSEvent) -> Bool {
         guard let session, let model = session.inlineEditor, model.canvas?.isEditingText != true else { return false }
         let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
@@ -680,6 +722,27 @@ final class SelectionView: NSView {
     override func keyDown(with event: NSEvent) {
         guard let session else { return }
         if handleCommand(event) { return }
+        let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if session.canInspect, flags.isEmpty, key == "z", !event.isARepeat {
+            session.inspecting.toggle()
+            return
+        }
+        if key == "c", session.inspecting, flags.isEmpty || flags == .shift,
+            let loupe, !loupe.isHidden, let sample = loupe.sample {
+            do {
+                let value = flags == .shift ? sample.rgb : sample.hex
+                try ClipboardRequest().write([value as NSString])
+                session.inspecting = false
+                if !session.hasArea && drag == nil { session.cancel() }
+            } catch { NSSound.beep() }
+            return
+        }
+        if session.inlineEditor != nil, drag == nil, !event.isARepeat,
+            flags.isEmpty, let command = SelectionCommand.allCases.first(where: { $0.key == key }) {
+            session.confirm(command: command)
+            return
+        }
         if let model = session.inlineEditor, event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
             let tool = DrawingTool.allCases.first(where: { $0.key == event.charactersIgnoringModifiers?.lowercased() }),
             tool != .crop {
@@ -688,7 +751,9 @@ final class SelectionView: NSView {
         }
         switch event.keyCode {
         case 53:
-            if let drag {
+            if session.inspecting {
+                session.inspecting = false
+            } else if let drag {
                 selection = drag.initial
                 self.drag = nil
                 canvas?.frame = selection
@@ -704,12 +769,22 @@ final class SelectionView: NSView {
         case 49:
             if drag == nil && !event.isARepeat { session.select(session.scope == .window ? .area : .window) }
         case 123...126:
-            guard session.scope == .area else { return }
-            let d: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
+            guard session.scope == .area, !selection.isEmpty, drag == nil, flags.intersection([.command, .control]).isEmpty else { return }
+            let resize = flags.contains(.option)
+            let d: CGFloat = flags.contains(.shift) && !resize ? 10 : 1
             let dx: CGFloat = event.keyCode == 123 ? -d : event.keyCode == 124 ? d : 0
             let dy: CGFloat = event.keyCode == 126 ? -d : event.keyCode == 125 ? d : 0
-            let r = selection.offsetBy(dx: dx, dy: dy)
-            if bounds.contains(r) {
+            var r = selection.offsetBy(dx: dx, dy: dy)
+            if resize {
+                // ⌥ 向外扩展对应的边，增加 ⇧ 改为向内收缩。
+                let step: CGFloat = flags.contains(.shift) ? -1 : 1
+                r = selection
+                if dx < 0 { r.origin.x -= step }
+                if dy < 0 { r.origin.y -= step }
+                r.size.width += abs(dx) * step
+                r.size.height += abs(dy) * step
+            }
+            if r.width >= 4 && r.height >= 4 && bounds.contains(r) {
                 selection = r
                 canvas?.frame = r
                 placeBar()
@@ -736,10 +811,13 @@ final class SelectionView: NSView {
             bounds.fill(using: .copy)
         }
         drawSelection(selection, within: bounds, knob: session.scope == .area ? 9 : 0)
-        let label: String
+        var label: String
         if session.scope == .area && selection.isEmpty {
-            if session.mode == .shot {
+            if session.inspecting {
+                label = tr("C 复制 HEX　⇧C 复制 RGB　Esc 退出取色")
+            } else if session.mode == .shot {
                 label = session.instantShot ? tr("拖动截图　⇧ 保留选区　空格切换窗口　Esc 取消") : tr("拖动选区　回车截图　空格切换窗口　Esc 取消")
+                if session.canInspect && bounds.width >= 720 { label += "　" + tr("Z 取色") }
             } else {
                 label = tr("拖动选择录制范围　空格切换窗口　Esc 取消")
             }
@@ -787,7 +865,9 @@ struct CaptureBar: View {
                 SelectionTools(model: model, compact: availableWidth < 980)
                 Separator()
             }
-            if session.shot.isPrivate {
+            if let quick = session.quickCommand, !session.reviewing {
+                Image(systemName: quick.symbol)
+            } else if session.shot.isPrivate {
                 Label(tr("隐私截图"), systemImage: "lock.shield")
                 scopes.labelsHidden().pickerStyle(.segmented).fixedSize()
             } else if !session.reviewing {
@@ -809,49 +889,25 @@ struct CaptureBar: View {
                     active: systemAudio
                 ) { systemAudio.toggle() }
             }
-            if !session.shot.isPrivate {
+            if !session.shot.isPrivate && (session.quickCommand == nil || session.reviewing) {
                 Menu {
-                    if session.reviewing {
-                        Menu(tr("选择捕捉方式")) { modes }
-                        scopes
-                        Divider()
-                    }
-                    Picker(tr("倒计时"), selection: $session.delay) {
-                        Text(tr("立即")).tag(0)
-                        Text(tr("3 秒")).tag(3)
-                        Text(tr("5 秒")).tag(5)
-                    }
-                    if session.mode.isMovie {
-                        let gif = session.mode == .gif
-                        RecordingQuality(gif: gif, fps: gif ? $gifFPS : $videoFPS, size: gif ? $gifSize : $videoSize)
-                        Divider()
-                        Toggle(tr("显示指针"), isOn: Binding(get: { !hideCursor }, set: { hideCursor = !$0 }))
-                        Toggle(tr("突出显示点击"), isOn: $clicks).disabled(hideCursor)
-                    } else {
-                        Divider()
-                        Picker(tr("仅本次截图"), selection: $session.shot.action) {
-                            ForEach(session.choices, id: \.self) { action in Text(action.title).tag(action) }
-                        }.pickerStyle(.inline)
-                        if session.scope == .area {
-                            Picker(tr("滚动截图"), selection: $session.shot.scroll) {
-                                Text(tr("关闭")).tag(ScrollAxis?.none)
-                                ForEach(ScrollAxis.allCases, id: \.self) { axis in
-                                    Text(tr(axis.rawValue)).tag(Optional(axis))
-                                }
+                    if session.inlineEditor != nil {
+                        ForEach(SelectionCommand.allCases, id: \.self) { command in
+                            Button { session.confirm(command: command) } label: {
+                                Label(command.title + "　" + command.key.uppercased(), systemImage: command.symbol)
                             }
                         }
-                        if session.scope == .window {
-                            Toggle(tr("窗口阴影"), isOn: $session.shot.windowShadow)
-                            Toggle(tr("透明背景"), isOn: $session.shot.windowClear)
-                        }
-                        Toggle(tr("包含鼠标指针"), isOn: $session.shot.includeCursor).disabled(session.shot.scroll != nil)
-                        if session.scope != .window {
-                            Toggle(tr("隐藏桌面图标"), isOn: $session.shot.hideDesktopIcons)
-                        }
+                        Divider()
+                    }
+                    if session.canInspect {
+                        Toggle(tr("放大镜与取色　Z"), isOn: $session.inspecting)
+                    }
+                    if session.quickCommand == nil {
+                        captureOptions
                     }
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "slider.horizontal.3")
+                        Image(systemName: session.reviewing ? "ellipsis.circle" : "slider.horizontal.3")
                         if session.mode.isMovie {
                             Text("\(session.mode == .gif ? gifFPS : videoFPS) fps")
                         } else if !session.reviewing && availableWidth >= 660 {
@@ -860,12 +916,12 @@ struct CaptureBar: View {
                         if session.delay > 0 { Text(tr("%ld 秒", session.delay)) }
                     }
                 }.menuStyle(.borderlessButton).fixedSize().tint(Theme.ink)
-                    .accessibilityLabel(tr("捕捉选项与倒计时")).help(tr("捕捉选项与倒计时"))
+                    .accessibilityLabel(optionsTitle).help(optionsTitle)
                 if session.inlineEditor != nil {
-                    if session.shot.action != .file {
+                    if session.quickCommand != nil || session.shot.action != .file {
                         ToolButton(symbol: "square.and.arrow.down", title: tr("保存图片　⌘S")) { session.confirm(action: .file) }
                     }
-                    if session.shot.action != .clipboard {
+                    if session.quickCommand != nil || session.shot.action != .clipboard {
                         ToolButton(symbol: "square.on.square", title: tr("复制图片　⌘C")) { session.confirm(action: .clipboard) }
                     }
                 }
@@ -875,6 +931,48 @@ struct CaptureBar: View {
             }.primaryAction(session.mode.isMovie ? .red : Theme.accent)
                 .disabled(session.scope == .area && !session.hasArea)
         }.padding(9).floatingSurface(Capsule()).environment(\.appearsActive, true).preferredColorScheme(.light)
+    }
+    private var optionsTitle: String { session.reviewing ? tr("更多操作") : tr("捕捉选项与倒计时") }
+
+    @ViewBuilder private var captureOptions: some View {
+        if session.reviewing {
+            Menu(tr("选择捕捉方式")) { modes }
+            scopes
+            Divider()
+        }
+        Picker(tr("倒计时"), selection: $session.delay) {
+            Text(tr("立即")).tag(0)
+            Text(tr("3 秒")).tag(3)
+            Text(tr("5 秒")).tag(5)
+        }
+        if session.mode.isMovie {
+            let gif = session.mode == .gif
+            RecordingQuality(gif: gif, fps: gif ? $gifFPS : $videoFPS, size: gif ? $gifSize : $videoSize)
+            Divider()
+            Toggle(tr("显示指针"), isOn: Binding(get: { !hideCursor }, set: { hideCursor = !$0 }))
+            Toggle(tr("突出显示点击"), isOn: $clicks).disabled(hideCursor)
+        } else {
+            Divider()
+            Picker(tr("仅本次截图"), selection: $session.shot.action) {
+                ForEach(session.choices, id: \.self) { action in Text(action.title).tag(action) }
+            }.pickerStyle(.inline)
+            if session.scope == .area {
+                Picker(tr("滚动截图"), selection: $session.shot.scroll) {
+                    Text(tr("关闭")).tag(ScrollAxis?.none)
+                    ForEach(ScrollAxis.allCases, id: \.self) { axis in
+                        Text(tr(axis.rawValue)).tag(Optional(axis))
+                    }
+                }
+            }
+            if session.scope == .window {
+                Toggle(tr("窗口阴影"), isOn: $session.shot.windowShadow)
+                Toggle(tr("透明背景"), isOn: $session.shot.windowClear)
+            }
+            Toggle(tr("包含鼠标指针"), isOn: $session.shot.includeCursor).disabled(session.shot.scroll != nil)
+            if session.scope != .window {
+                Toggle(tr("隐藏桌面图标"), isOn: $session.shot.hideDesktopIcons)
+            }
+        }
     }
 
     private var modes: some View {
@@ -897,6 +995,7 @@ struct CaptureBar: View {
     }
 
     private var confirmTitle: String {
+        if let quick = session.quickCommand { return quick.title }
         if session.shot.isPrivate { return tr("核对遮挡") }
         if session.mode.isMovie { return tr("开始录制") }
         if session.shot.scroll != nil { return tr("开始拼接") }

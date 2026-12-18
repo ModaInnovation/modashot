@@ -417,6 +417,11 @@ final class PreviewCard: NSObject, ObservableObject {
         close()
         Studio.shared.reopen(entry)
     }
+    func pin() {
+        guard let screen = panel?.screen ?? NSScreen.main else { return }
+        PinnedImage(image: image).show(screen)
+        close()
+    }
     func scan(qr: Bool, pasteboard: NSPasteboard = .general) {
         guard !working else { return }
         working = true
@@ -539,6 +544,7 @@ struct PreviewView: View {
             }
             Button(tr("识别并复制文字")) { card.scan(qr: false) }
             Button(tr("复制二维码内容")) { card.scan(qr: true) }
+            Button(tr("置顶图片")) { card.pin() }
             Divider()
             Button(tr("复制为文件")) { card.action(copy: true, format: .file) }
             Button(tr("复制文件路径")) { card.action(copy: true, format: .path) }
@@ -565,6 +571,10 @@ struct PreviewView: View {
             ) {
                 card.action(copy: false)
             }.disabled(card.working)
+            if card.size.width >= 188 && card.size.height >= 115 {
+                ToolButton(symbol: "pin", title: tr("置顶图片"), size: 15, perform: card.pin)
+                    .disabled(card.working)
+            }
             Button(action: card.edit) {
                 Image(systemName: "pencil").font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white).frame(width: 34, height: 34)

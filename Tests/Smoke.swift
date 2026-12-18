@@ -134,7 +134,8 @@ struct Smoke {
         let toolKeys = DrawingTool.allCases.map(\.rawValue) + AnnotationFont.allCases.map(\.rawValue)
         let styleKeys = ArrowShape.allCases.map { $0.rawValue + "箭头" }
         let deliveryKeys = ["隐私截图", "核对遮挡", "搜索截图", "录制缓存", "复制文件路径", "上一张截图", "调整截图范围", "移除中间区域", "批量处理截图…", "复制二维码内容", "文件大小上限"]
-        for key in menuKeys + toolKeys + styleKeys + deliveryKeys + SettingsPage.allCases.map(\.rawValue) {
+        let selectionKeys = ["框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色"]
+        for key in menuKeys + toolKeys + styleKeys + deliveryKeys + selectionKeys + SettingsPage.allCases.map(\.rawValue) {
             try check(locale.string(key) != key, "缺少英文文案：" + key)
         }
         try check(AppLocale(defaults: defaults).language == .english, "语言偏好未持久化。")
@@ -157,12 +158,14 @@ struct Smoke {
         prefs.action = ScreenshotAction(destination: .stay, copies: true, saves: true)
         var results: [(CGRect?, ScreenshotAction)] = []
         var annotations: Edits?
-        func picker(_ mode: Mode = .shot) -> (SelectionSession, SelectionView) {
+        var completedShot: ShotOptions?
+        func picker(_ mode: Mode = .shot, quick: SelectionCommand? = nil) -> (SelectionSession, SelectionView) {
             let session = SelectionSession(
-                mode: mode, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)
+                mode: mode, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults), quickCommand: quick
             ) { source, _, _, _, shot in
                 results.append((source?.region, shot.action))
                 annotations = shot.annotations
+                completedShot = shot
             }
             let view = SelectionView(session: session, display: display, screen: screen)
             session.activate(view)
@@ -182,10 +185,10 @@ struct Smoke {
                 }
             }
         }
-        func key(_ view: SelectionView, _ code: Int) {
+        func key(_ view: SelectionView, _ code: Int, flags: NSEvent.ModifierFlags = [], character: String = "") {
             view.keyDown(with: NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
-                context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false,
+                with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0,
+                context: nil, characters: character, charactersIgnoringModifiers: character, isARepeat: false,
                 keyCode: UInt16(code))!)
         }
         let start = CGPoint(x: 80, y: 90)
@@ -206,6 +209,16 @@ struct Smoke {
         try check(model.edits.marks.isEmpty && model.canRedo, "选区内撤销失败。")
         model.undo(true)
         let firstArea = view.selection
+        for code in [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow] {
+            key(view, code, flags: .option)
+            try check(view.selection.contains(firstArea) && view.selection != firstArea, "键盘扩展边界失败。")
+            key(view, code, flags: [.option, .shift])
+            try check(view.selection == firstArea, "键盘收缩边界失败。")
+        }
+        key(view, kVK_ANSI_Z, character: "z")
+        try check(review.inspecting, "未进入取色模式。")
+        key(view, kVK_Escape)
+        try check(!review.inspecting && review.reviewing && model.edits.marks.count == 1, "退出取色丢失标注。")
         key(view, kVK_Space)
         try check(review.scope == .window && review.inlineEditor == nil, "窗口模式不应显示区域标注。")
         key(view, kVK_Space)
@@ -280,8 +293,25 @@ struct Smoke {
         privateShot.shot.isPrivate = true
         drag(privateView, start, end, shift: true)
         privateShot.confirm(action: .clipboard)
+        privateShot.confirm(command: .text)
+        privateShot.confirm(command: .pin)
         try check(privateShot.inlineEditor == nil && results.count == 4, "隐私截图绕过了遮挡核对。")
         privateShot.cancel()
+        prefs.instantShot = false
+        for command in SelectionCommand.allCases {
+            let (session, area) = picker()
+            drag(area, start, end)
+            session.inlineEditor?.put(Mark(tool: .rect, a: start, b: end, ink: Ink(.rect)))
+            key(area, 0, character: command.key)
+            try check(completedShot?.command == command && completedShot?.isPrivate == (command == .privacy)
+                && completedShot?.annotations?.marks.count == 1, "选区操作丢失了标注或使用了错误的交付方式。")
+        }
+        for command in [SelectionCommand.text, .pin] {
+            let (session, area) = picker(quick: command)
+            drag(area, start, end)
+            try check(session.instantShot && completedShot?.command == command && !prefs.instantShot,
+                "专用快捷键未直接交付或改变了默认操作。")
+        }
         print("选区保留、移动、缩放、微调、编辑、回车、取消与模式切换通过")
     }
 

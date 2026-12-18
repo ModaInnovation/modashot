@@ -4,7 +4,7 @@ import SwiftUI
 
 enum Shortcut: String, CaseIterable, Codable {
     case screenshot, window, display, gif, movie, pause, stop, repeatArea, quickCopy, quickEdit, quickSave
-    case editLast, copyLast, reframeLast, privateShot
+    case editLast, copyLast, reframeLast, privateShot, captureText, pinArea
 
     var title: String {
         switch self {
@@ -17,6 +17,8 @@ enum Shortcut: String, CaseIterable, Codable {
         case .stop: tr("停止录制")
         case .repeatArea: tr("重复上次选区")
         case .privateShot: tr("隐私截图")
+        case .captureText: tr("框选复制文字")
+        case .pinArea: tr("框选并置顶")
         case .editLast: tr("编辑上一张截图")
         case .copyLast: tr("复制上一张截图")
         case .reframeLast: tr("调整上一张截图范围")
@@ -36,7 +38,8 @@ enum Shortcut: String, CaseIterable, Codable {
         case .movie: key = (kVK_ANSI_V, "V")
         case .pause: key = (kVK_ANSI_P, "P")
         case .stop: key = (kVK_ANSI_S, "S")
-        case .window, .display, .repeatArea, .quickCopy, .quickEdit, .quickSave, .editLast, .copyLast, .reframeLast, .privateShot: return nil
+        case .window, .display, .repeatArea, .quickCopy, .quickEdit, .quickSave, .editLast, .copyLast, .reframeLast,
+            .privateShot, .captureText, .pinArea: return nil
         }
         return KeyCombo(code: UInt32(key.0), modifiers: UInt32(controlKey | optionKey), name: key.1)
     }
@@ -274,6 +277,8 @@ struct ShortcutPreferences: View {
                     row(.display, "display")
                     row(.repeatArea, "repeat")
                     row(.privateShot, "lock.shield")
+                    row(.captureText, "text.viewfinder")
+                    row(.pinArea, "pin")
                 }
                 Section(tr("录制")) {
                     row(.gif, Mode.gif.symbol)

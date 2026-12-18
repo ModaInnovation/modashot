@@ -1,5 +1,34 @@
 import SwiftUI
 
+enum SelectionCommand: CaseIterable {
+    case text, qr, pin, privacy
+
+    var title: String {
+        switch self {
+        case .text: tr("识别并复制文字")
+        case .qr: tr("复制二维码内容")
+        case .pin: tr("置顶图片")
+        case .privacy: tr("核对遮挡")
+        }
+    }
+    var key: String {
+        switch self {
+        case .text: "e"
+        case .qr: "q"
+        case .pin: "i"
+        case .privacy: "d"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .text: "text.viewfinder"
+        case .qr: "qrcode.viewfinder"
+        case .pin: "pin"
+        case .privacy: "lock.shield"
+        }
+    }
+}
+
 extension EditorModel {
     func annotations(in area: CGRect) -> Edits? {
         guard !edits.marks.isEmpty else { return nil }
