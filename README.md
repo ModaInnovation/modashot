@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://modainnovation.com/modashot/download"><strong>Download for Mac</strong></a> ·
   <a href="https://modainnovation.com/modashot">Try the interactive demo</a> ·
-  <a href="https://modainnovation.com/modashot#film">Watch the film (36s)</a> ·
+  <a href="https://modainnovation.com/modashot#film">Watch the film (48s)</a> ·
   <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
 </p>
 

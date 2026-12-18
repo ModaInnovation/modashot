@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://modainnovation.com/modashot/download"><strong>下载 Mac 版</strong></a> ·
   <a href="https://modainnovation.com/modashot">在线体验</a> ·
-  <a href="https://modainnovation.com/modashot#film">观看宣传片（36 秒）</a> ·
+  <a href="https://modainnovation.com/modashot#film">观看宣传片（48 秒）</a> ·
   <a href="README.md" lang="en">English</a>
 </p>
 
