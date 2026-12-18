@@ -205,6 +205,39 @@ struct Smoke {
         model.undo()
         try check(model.edits.marks.isEmpty && model.canRedo, "选区内撤销失败。")
         model.undo(true)
+        let firstArea = view.selection
+        key(view, kVK_Space)
+        try check(review.scope == .window && review.inlineEditor == nil, "窗口模式不应显示区域标注。")
+        key(view, kVK_Space)
+        try check(view.selection == firstArea && review.inlineEditor === model, "切回区域丢失了选区或标注。")
+        review.shot.scroll = .right
+        try check(review.inlineEditor == nil, "滚动截图不应携带单帧标注。")
+        review.shot.scroll = nil
+        review.mode = .video
+        try check(review.inlineEditor == nil, "切换到录制时仍显示标注。")
+        review.mode = .shot
+        try check(view.selection == firstArea && review.inlineEditor === model && model.edits.marks.count == 1 && model.canUndo,
+            "切换捕捉模式丢失了原有标注或撤销记录。")
+        model.undo()
+        review.select(.display)
+        review.select(.area)
+        model.undo(true)
+        try check(model.edits.marks.count == 1, "切换全屏后无法重做。")
+        key(view, kVK_Escape)
+        try check(review.reviewing && results.isEmpty && model.tool == .select, "退出标注工具时意外取消了截图。")
+        drag(view, .zero, CGPoint(x: 1, y: 1))
+        try check(view.selection == firstArea, "误点选区外部清空了选区。")
+        let other = SelectionView(session: review, display: display, screen: screen)
+        review.activate(other, onClick: true)
+        drag(other, start, start.offset(8, 8))
+        try check(review.inlineEditor !== model && review.inlineEditor?.canvas?.hitTest(other.selection.center) == nil,
+            "另一块屏幕复用了前一个选区的标注。")
+        review.inlineEditor?.choose(.pen)
+        try check(review.inlineEditor?.canvas?.hitTest(other.selection.center) != nil, "小选区中心无法绘图。")
+        review.activate(view, onClick: true)
+        try check(view.selection == firstArea && review.inlineEditor === model, "返回原屏幕时未恢复标注。")
+        let compact = NSHostingView(rootView: CaptureBar(session: review, availableWidth: 616).fixedSize())
+        try check(compact.fittingSize.width <= 616, "窄屏标注栏超出屏幕。")
         model.choose(.select)
         drag(view, CGPoint(x: 110, y: 120), CGPoint(x: 130, y: 140))
         drag(view, CGPoint(x: 320, y: 240), CGPoint(x: 350, y: 270))
@@ -664,13 +697,22 @@ struct Smoke {
         if CGPreflightScreenCaptureAccess(), let display = content.displays.first(where: { $0.frame.contains(point) }) {
             let sample = CGRect(x: point.x - display.frame.minX - 8, y: point.y - display.frame.minY - 8,
                 width: 16, height: 16)
-            let displaySource = CaptureSource(filter: picker.displayFilter(display), region: sample)
+            let filter = picker.displayFilter(display)
+            let locked = (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
+            let displaySource: CaptureSource
+            if locked, #available(macOS 15.2, *) {
+                // 锁屏层覆盖整个显示器。先验证系统过滤器，再单独取测试窗口的像素。
+                try check(filter.includedWindows.contains { $0.windowID == top.windowID }, "系统过滤器未包含测试弹窗。")
+                displaySource = CaptureSource(filter: SCContentFilter(display: display, including: [top]), region: sample)
+            } else {
+                displaySource = CaptureSource(filter: filter, region: sample)
+            }
             let pixels = try await displaySource.screenshot()
             guard let color = NSBitmapImageRep(cgImage: pixels).colorAt(x: pixels.width / 2, y: pixels.height / 2)?
                 .usingColorSpace(.sRGB) else { throw ShotError("无法读取弹窗像素。") }
             try check(color.blueComponent > 0.75 && color.redComponent < 0.3,
                 "区域与全屏截图的过滤器遗漏本应用弹窗。")
-            print("显示器过滤器保留了测试弹窗像素")
+            print(locked ? "锁屏中，已核对过滤器与独立弹窗像素，整屏合成待解锁复验" : "显示器过滤器保留了测试弹窗像素")
         }
         picker.mode = .video
         try check(picker.window(at: point) == nil, "录制窗口不应包含自己的浮层或编辑器。")

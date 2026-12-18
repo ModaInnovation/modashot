@@ -87,14 +87,14 @@ final class DisplayCaptureCache {
 
 @MainActor
 final class SelectionSession: ObservableObject {
-    @Published var mode: Mode { didSet { refreshFrames() } }
+    @Published var mode: Mode { didSet { if mode != oldValue { refreshFrames() } } }
     @Published var scope: Scope
     @Published var delay = 0 { didSet { refreshFrames() } }
     @Published var shot: ShotOptions {
         didSet {
-            if oldValue.includeCursor != shot.includeCursor || oldValue.hideDesktopIcons != shot.hideDesktopIcons
-                || oldValue.scroll != shot.scroll {
-                refreshFrames()
+            let filterChanged = oldValue.includeCursor != shot.includeCursor || oldValue.hideDesktopIcons != shot.hideDesktopIcons
+            if filterChanged || oldValue.scroll != shot.scroll {
+                refreshFrames(invalidate: filterChanged)
             } else if oldValue.windowClear != shot.windowClear || oldValue.windowShadow != shot.windowShadow {
                 prepareWindows()
             }
@@ -115,14 +115,16 @@ final class SelectionSession: ObservableObject {
     private func updateEditor() {
         guard let active else { return }
         if !reviewing || shot.isPrivate {
-            if inlineEditor != nil {
-                active.installEditor(nil)
-                inlineEditor = nil
-            }
+            detachEditor()
             return
         }
         if let inlineEditor {
             inlineEditor.canvas?.frame = active.selection
+            return
+        }
+        if let model = active.draftEditor {
+            inlineEditor = model
+            active.installEditor(model)
             return
         }
         let scale = active.screen.backingScaleFactor
@@ -133,8 +135,15 @@ final class SelectionSession: ObservableObject {
         let model = EditorModel(art, name: "", settings: settings) { _ in }
         model.tool = .select
         model.sourceScale = scale
+        active.draftEditor = model
         inlineEditor = model
         active.installEditor(model)
+    }
+    private func detachEditor() {
+        guard let inlineEditor else { return }
+        inlineEditor.canvas?.finishEditing()
+        active?.installEditor(nil)
+        self.inlineEditor = nil
     }
     private let freezeScreen: Bool
     private var frames: [CGDirectDisplayID: FrozenFrame] = [:]
@@ -245,15 +254,20 @@ final class SelectionSession: ObservableObject {
                 includeCursor: shot.includeCursor, shadow: shot.windowShadow, transparent: shot.windowClear)
         }
     }
-    private func refreshFrames() {
+    private func refreshFrames(invalidate: Bool = false) {
         updateEditor()
         guard !panels.isEmpty, !closed else { return }
         refresh?.cancel()
         refresh = nil
-        frames.removeAll()
+        // 临时查看录制或长图选项时保留原帧，实时模式只显示并采集实时画面。
+        if invalidate { frames.removeAll() }
         redraw()
         clearWindows()
         guard freezes else { return }
+        if !frames.isEmpty {
+            prepareWindows()
+            return
+        }
         refresh = Task {
             do {
                 try await prepareFrames()
@@ -271,7 +285,7 @@ final class SelectionSession: ObservableObject {
         inlineEditor?.canvas?.refreshCapture()
     }
     func frame(for display: SCDisplay) -> FrozenFrame? {
-        frames[display.displayID]
+        freezes ? frames[display.displayID] : nil
     }
     private func buildPanels() {
         guard panels.isEmpty, !closed else { return }
@@ -286,6 +300,8 @@ final class SelectionSession: ObservableObject {
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
+            // 关闭动画会让上一轮遮罩在系统窗口列表中残留，干扰下一次冻结。
+            panel.animationBehavior = .none
             panel.isReleasedWhenClosed = false
             panel.hasShadow = false
             panel.acceptsMouseMovedEvents = true
@@ -315,7 +331,8 @@ final class SelectionSession: ObservableObject {
         guard view !== active, !closed else { return }
         // 鼠标经过另一块屏幕时保留当前选区，按下后才开始重新框选。
         guard !reviewing || onClick else { return }
-        active?.reset()
+        detachEditor()
+        active?.suspendArea()
         active?.bar?.isHidden = true
         active = view
         view.window?.makeKeyAndOrderFront(nil)
@@ -324,6 +341,9 @@ final class SelectionSession: ObservableObject {
         view.reset()
     }
     func select(_ newScope: Scope) {
+        guard newScope != scope else { return }
+        detachEditor()
+        active?.suspendArea()
         let enteringWindow = scope != .window && newScope == .window
         scope = newScope
         if scope != .area { shot.scroll = nil }
@@ -432,6 +452,10 @@ final class SelectionView: NSView {
     let screen: NSScreen
     private(set) var bar: NSView?
     var selection: CGRect = .zero
+    // 每块屏幕独立保存选区和撤销栈，切换时只拆除当前绘图视图。
+    fileprivate var draftEditor: EditorModel?
+    private var savedArea: CGRect = .zero
+    var handleRadius: CGFloat { max(1, min(9, min(selection.width, selection.height) / 5)) }
     var hovered: SCWindow?
     private var drag: BoxDrag?
     private var editorChanges: AnyCancellable?
@@ -445,7 +469,7 @@ final class SelectionView: NSView {
         self.display = display
         self.screen = screen
         super.init(frame: CGRect(origin: .zero, size: screen.frame.size))
-        let controls = CaptureBar(session: session).fixedSize()
+        let controls = CaptureBar(session: session, availableWidth: screen.frame.width - 24).fixedSize()
             .onGeometryChange(for: CGSize.self) {
                 $0.size
             } action: { [weak self] size in
@@ -472,6 +496,7 @@ final class SelectionView: NSView {
         if let canvas {
             canvas.finishEditing(cancel: true)
             canvas.removeFromSuperview()
+            self.canvas = nil
             window?.makeFirstResponder(self)
         }
         guard let model else { return }
@@ -501,17 +526,28 @@ final class SelectionView: NSView {
                 origin.y = selection.maxY + 14
             } else if above >= top {
                 origin.y = above
+            } else if selection.maxX + 26 + bar.frame.width <= bounds.maxX {
+                origin.x = selection.maxX + 14
+            } else if selection.minX >= bar.frame.width + 26 {
+                origin.x = selection.minX - 14 - bar.frame.width
+            } else if selection.midY > bounds.midY {
+                origin.y = top
             }
         } else if selection.maxY > bottom && selection.midY > bounds.midY && selection.minY > top + bar.frame.height {
             origin.y = top
         }
         if bar.frame.origin != origin { bar.setFrameOrigin(origin) }
     }
-    func reset() {
-        session?.updateArea(.zero)
+    func suspendArea() {
+        if session?.scope == .area { savedArea = drag?.initial ?? selection }
         drag = nil
         hovered = nil
         selection = .zero
+        needsDisplay = true
+    }
+    func reset() {
+        selection = session?.scope == .area ? savedArea : .zero
+        session?.updateArea(selection)
         cursorPoint = convert(window?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)
         if session?.scope == .display { selection = bounds }
         if session?.scope == .window { highlight() }
@@ -543,7 +579,7 @@ final class SelectionView: NSView {
         if session.scope == .window {
             highlight()
         } else if session.scope == .area {
-            let knob = selection.handles.firstIndex(where: { $0.distance(to: cursorPoint) < 9 })
+            let knob = selection.handles.firstIndex(where: { $0.distance(to: cursorPoint) < handleRadius })
             if knob == 1 || knob == 5 {
                 NSCursor.resizeUpDown.set()
             } else if knob == 3 || knob == 7 {
@@ -577,7 +613,7 @@ final class SelectionView: NSView {
             return
         }
         drag = BoxDrag(
-            cursorPoint, selection: selection, radius: 9, forceNew: event.modifierFlags.contains(.option))
+            cursorPoint, selection: selection, radius: handleRadius, forceNew: event.modifierFlags.contains(.option))
         if let model = session.inlineEditor { model.selection = nil }
         bar?.isHidden = true
     }
@@ -611,8 +647,14 @@ final class SelectionView: NSView {
         guard let drag, let session else { return }
         mouseDragged(with: event)
         self.drag = nil
+        let valid = selection.width >= 4 && selection.height >= 4
+        if !valid {
+            selection = drag.initial
+            canvas?.frame = selection
+            needsDisplay = true
+        }
         if case .fresh = drag.kind, session.mode == .shot, session.instantShot,
-            !event.modifierFlags.contains(.shift), selection.width >= 4, selection.height >= 4,
+            !event.modifierFlags.contains(.shift), valid,
             session.inlineEditor == nil {
             session.confirm()
             return
@@ -645,9 +687,22 @@ final class SelectionView: NSView {
             return
         }
         switch event.keyCode {
-        case 53: session.cancel()
-        case 36, 76: session.confirm()
-        case 49: session.select(session.scope == .window ? .area : .window)
+        case 53:
+            if let drag {
+                selection = drag.initial
+                self.drag = nil
+                canvas?.frame = selection
+                bar?.isHidden = false
+                needsDisplay = true
+            } else if let model = session.inlineEditor, model.tool != .select || model.selected != nil {
+                model.choose(.select)
+            } else {
+                session.cancel()
+            }
+        case 36, 76:
+            if drag == nil && !event.isARepeat { session.confirm() }
+        case 49:
+            if drag == nil && !event.isARepeat { session.select(session.scope == .window ? .area : .window) }
         case 123...126:
             guard session.scope == .area else { return }
             let d: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
@@ -715,6 +770,7 @@ final class SelectionView: NSView {
 
 struct CaptureBar: View {
     @ObservedObject var session: SelectionSession
+    let availableWidth: CGFloat
     @AppStorage("gifFPS") var gifFPS = 12
     @AppStorage("videoFPS") var videoFPS = 30
     @AppStorage("gifSize") var gifSize = 960
@@ -728,7 +784,7 @@ struct CaptureBar: View {
             ToolButton(symbol: "xmark", title: tr("取消　Esc"), size: 13) { session.cancel() }
             if let model = session.inlineEditor {
                 Separator()
-                SelectionTools(model: model)
+                SelectionTools(model: model, compact: availableWidth < 980)
                 Separator()
             }
             if session.shot.isPrivate {
@@ -798,7 +854,7 @@ struct CaptureBar: View {
                         Image(systemName: "slider.horizontal.3")
                         if session.mode.isMovie {
                             Text("\(session.mode == .gif ? gifFPS : videoFPS) fps")
-                        } else if !session.reviewing {
+                        } else if !session.reviewing && availableWidth >= 660 {
                             Text(session.shot.action.title)
                         }
                         if session.delay > 0 { Text(tr("%ld 秒", session.delay)) }
@@ -815,7 +871,7 @@ struct CaptureBar: View {
                 }
             }
             Button { session.confirm() } label: {
-                Text(confirmTitle).frame(minWidth: 52)
+                Text(confirmTitle).lineLimit(1).frame(minWidth: 52, maxWidth: max(64, min(200, availableWidth - 420)))
             }.primaryAction(session.mode.isMovie ? .red : Theme.accent)
                 .disabled(session.scope == .area && !session.hasArea)
         }.padding(9).floatingSurface(Capsule()).environment(\.appearsActive, true).preferredColorScheme(.light)

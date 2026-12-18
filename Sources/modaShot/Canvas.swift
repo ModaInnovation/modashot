@@ -397,7 +397,7 @@ final class DrawingView: NSView, NSTextFieldDelegate {
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let target = super.hitTest(point) else { return nil }
         guard target === self, let capture else { return target }
-        if capture.selection.handles.contains(where: { $0.distance(to: point) < 9 }) { return nil }
+        if capture.selection.handles.contains(where: { $0.distance(to: point) < capture.handleRadius }) { return nil }
         guard model.tool == .select else { return self }
         let pixel = point.applying(CGAffineTransform(scaleX: model.sourceScale, y: model.sourceScale))
         let unit = model.artwork.unit
@@ -534,12 +534,13 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         input.bezelStyle = .roundedBezel
         input.delegate = self
         input.maximumNumberOfLines = 1
-        let center = imageOffset.offset(point.x * scale, point.y * scale)
+        let host: NSView = capture ?? self
+        let center = convert(imageOffset.offset(point.x * scale, point.y * scale), to: host)
         input.frame = CGRect(
-            x: max(4, min(bounds.width - 256, center.x - 125)), y: max(4, min(bounds.height - 36, center.y - 17)),
-            width: max(1, min(250, bounds.width - 8)), height: 32)
+            x: max(4, min(host.bounds.width - 256, center.x - 125)), y: max(4, min(host.bounds.height - 36, center.y - 17)),
+            width: max(1, min(250, host.bounds.width - 8)), height: 32)
         editing = (input, point, index)
-        addSubview(input)
+        host.addSubview(input)
         window?.makeFirstResponder(input)
         input.currentEditor()?.selectAll(nil)
     }
@@ -586,6 +587,13 @@ final class DrawingView: NSView, NSTextFieldDelegate {
     }
     override func keyDown(with event: NSEvent) {
         if let capture {
+            if event.keyCode == 53 && (draft != nil || boxDrag != nil) {
+                draft = nil
+                original = nil
+                boxDrag = nil
+                needsDisplay = true
+                return
+            }
             switch event.keyCode {
             case 51, 117: break
             case 123...126 where model.selected != nil: break

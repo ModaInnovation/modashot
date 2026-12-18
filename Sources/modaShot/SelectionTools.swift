@@ -11,14 +11,28 @@ extension EditorModel {
 
 struct SelectionTools: View {
     @ObservedObject var model: EditorModel
+    let compact: Bool
     @ViewState private var showStyle = false
+    private var tools: [DrawingTool] { DrawingTool.allCases.filter { $0 != .crop } }
 
     var body: some View {
         HStack(spacing: 2) {
-            ForEach(DrawingTool.allCases.filter { $0 != .crop }, id: \.self) { tool in
-                ToolButton(symbol: tool.symbol, title: tr(tool.rawValue) + "　" + tool.key.uppercased(),
-                    active: model.tool == tool, size: 16) {
-                    model.choose(tool)
+            if compact {
+                Menu {
+                    ForEach(tools, id: \.self) { tool in
+                        Button { model.choose(tool) } label: {
+                            Label(tr(tool.rawValue) + "　" + tool.key.uppercased(), systemImage: tool.symbol ?? "checkerboard.rectangle")
+                        }
+                    }
+                } label: {
+                    Image(systemName: model.tool.symbol ?? "checkerboard.rectangle").font(.system(size: 16))
+                }.menuStyle(.borderlessButton).fixedSize().help(tr(model.tool.rawValue))
+            } else {
+                ForEach(tools, id: \.self) { tool in
+                    ToolButton(symbol: tool.symbol, title: tr(tool.rawValue) + "　" + tool.key.uppercased(),
+                        active: model.tool == tool, size: 16) {
+                        model.choose(tool)
+                    }
                 }
             }
             Button {
