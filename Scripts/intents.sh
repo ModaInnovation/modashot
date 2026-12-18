@@ -7,7 +7,7 @@ resources="$app/Contents/Resources"
 values="$PWD/$work/modaShot.swiftconstvalues"
 # 标签构建可复用主分支的可执行文件，单独提取同一提交的快捷指令声明。
 swiftc -typecheck -whole-module-optimization -target arm64-apple-macos15.0 -swift-version 5 \
-    -module-name modaShot -F "$sparkle" -Xfrontend -const-gather-protocols-list \
+    -module-name modaShot -F "$sparkle" -Xfrontend -const-gather-protocols-file \
     -Xfrontend Scripts/intent-protocols.json -emit-const-values-path "$values" Sources/modaShot/*.swift
 printf '%s\n' "$values" > "$work/values.list"
 printf '%s\n' "$PWD"/Sources/modaShot/*.swift > "$work/sources.list"
