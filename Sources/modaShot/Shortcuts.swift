@@ -4,7 +4,7 @@ import SwiftUI
 
 enum Shortcut: String, CaseIterable, Codable {
     case screenshot, window, display, gif, movie, pause, stop, repeatArea, quickCopy, quickEdit, quickSave
-    case editLast, copyLast, reframeLast, privateShot, captureText, pinArea
+    case editLast, copyLast, reframeLast, privateShot, captureText, pinArea, multiArea
 
     var title: String {
         switch self {
@@ -16,6 +16,7 @@ enum Shortcut: String, CaseIterable, Codable {
         case .pause: tr("暂停或继续")
         case .stop: tr("停止录制")
         case .repeatArea: tr("重复上次选区")
+        case .multiArea: tr("连续框选")
         case .privateShot: tr("隐私截图")
         case .captureText: tr("框选复制文字")
         case .pinArea: tr("框选并置顶")
@@ -39,7 +40,7 @@ enum Shortcut: String, CaseIterable, Codable {
         case .pause: key = (kVK_ANSI_P, "P")
         case .stop: key = (kVK_ANSI_S, "S")
         case .window, .display, .repeatArea, .quickCopy, .quickEdit, .quickSave, .editLast, .copyLast, .reframeLast,
-            .privateShot, .captureText, .pinArea: return nil
+            .privateShot, .captureText, .pinArea, .multiArea: return nil
         }
         return KeyCombo(code: UInt32(key.0), modifiers: UInt32(controlKey | optionKey), name: key.1)
     }
@@ -276,6 +277,7 @@ struct ShortcutPreferences: View {
                     row(.window, "macwindow")
                     row(.display, "display")
                     row(.repeatArea, "repeat")
+                    row(.multiArea, "rectangle.stack.badge.plus")
                     row(.privateShot, "lock.shield")
                     row(.captureText, "text.viewfinder")
                     row(.pinArea, "pin")

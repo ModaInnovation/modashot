@@ -286,6 +286,18 @@ struct Clip {
     let mode: Mode
     let fps: Int
     let name: String
+    var gifMaxEdge: Int?
+    var importedFrom: URL?
+
+    func converted(to format: Mode, defaults: UserDefaults = .standard) -> Clip {
+        guard mode != format else { return self }
+        let options = RecordingOptions(.gif, defaults: defaults)
+        return Clip(files: files, mode: format, fps: format == .gif ? min(fps, options.fps) : fps,
+            name: name, gifMaxEdge: format == .gif ? options.maxEdge : nil, importedFrom: importedFrom)
+    }
+
+    var type: UTType { mode == .gif ? .gif : .mpeg4Movie }
+    var fileExtension: String { mode == .gif ? "gif" : "mp4" }
 
     func asset() async throws -> AVAsset {
         guard let first = files.first else { throw ShotError(tr("没有可用的录制片段。")) }
@@ -312,7 +324,13 @@ enum MediaExport {
         if let expected, time.seconds + 0.15 < expected { throw ShotError(tr("无法验证导出文件。")) }
         let generator = AVAssetImageGenerator(asset: asset)
         generator.maximumSize = CGSize(width: 96, height: 96)
-        _ = try await generator.image(at: .zero)
+        do {
+            _ = try await generator.image(at: .zero)
+        } catch let error as AVError where error.code == .noImageAtTime {
+            // 跨片段裁剪可能在时间零点留下空隙。仍须实际解码一帧才能通过校验。
+            try Task.checkCancellation()
+            _ = try await generator.image(at: CMTimeMultiplyByFloat64(time, multiplier: 0.5))
+        }
     }
 
     static func validateGIF(_ url: URL) throws {
@@ -346,6 +364,9 @@ enum MediaExport {
     ) async throws {
         let cache = RecordingStore.directory.resolvingSymlinksInPath().path + "/"
         let output = url.resolvingSymlinksInPath()
+        if clip.importedFrom?.resolvingSymlinksInPath() == output {
+            throw ShotError(tr("请另选位置，避免覆盖源文件。"))
+        }
         guard !output.path.hasPrefix(cache), !clip.files.contains(output) else {
             throw ShotError(tr("请选择录制缓存之外的保存位置。"))
         }
@@ -365,6 +386,10 @@ enum MediaExport {
         }) { temp in
             if clip.mode == .gif {
                 var scale: CGFloat = 1
+                if let limit = clip.gifMaxEdge, let track = try await asset.loadTracks(withMediaType: .video).first {
+                    let size = try await track.load(.naturalSize)
+                    scale = min(1, CGFloat(limit) / max(size.width, size.height, 1))
+                }
                 for _ in 0..<5 {
                     try await gif(asset: asset, range: range, fps: clip.fps, output: temp, scale: scale, progress: progress)
                     guard let byteLimit else { return }
@@ -424,6 +449,9 @@ enum MediaExport {
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw ShotError(tr("录制文件没有视频轨道。"))
         }
+        let transform = try await track.load(.preferredTransform)
+        let flip = CGAffineTransform(scaleX: 1, y: -1)
+        let orientation = flip.concatenating(transform).concatenating(flip)
         let reader = try AVAssetReader(asset: asset)
         let frames = AVAssetReaderTrackOutput(
             track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
@@ -448,7 +476,7 @@ enum MediaExport {
                     next = frames.copyNextSampleBuffer()
                 }
                 if let pixel = current?.imageBuffer {
-                    let ci = CIImage(cvPixelBuffer: pixel)
+                    let ci = CIImage(cvPixelBuffer: pixel).transformed(by: orientation)
                     let scaled = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
                     image = context.createCGImage(scaled, from: scaled.extent.integral)
                 }

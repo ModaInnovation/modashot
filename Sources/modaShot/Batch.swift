@@ -1,6 +1,75 @@
 import AppKit
 import SwiftUI
 
+struct FrozenRegion {
+    static let limit = 6
+    let frame: FrozenFrame
+    let display: CGDirectDisplayID
+    let box: CGRect
+    let scale: CGFloat
+    let edits: Edits?
+    let application: String?
+
+    static func prepare(_ regions: [Self], name: String, in directory: URL) async throws -> [SavedShot] {
+        var files: [URL] = []
+        do {
+            return try regions.map { region in
+                try Task.checkCancellation()
+                let id = UUID()
+                let url = directory.appendingPathComponent(id.uuidString + ".png")
+                files.append(url)
+                return try autoreleasepool {
+                    let image = try region.frame.cropped(to: region.box)
+                    try Artwork.write(image, to: url)
+                    return SavedShot(id: id, name: name, date: Date(), size: CGSize(width: image.width, height: image.height),
+                        scale: region.scale, bytes: try ExportSize.bytes(url), sourceApp: region.application)
+                }
+            }
+        } catch {
+            for url in files { try? FileManager.default.removeItem(at: url) }
+            throw error
+        }
+    }
+}
+
+enum JoinLayout: String, CaseIterable {
+    case vertical = "纵向拼接"
+    case horizontal = "横向拼接"
+    case grid = "网格拼接"
+}
+
+struct JoinOptions {
+    var layout: JoinLayout = .vertical
+    var spacing = 0
+    var numbered = false
+
+    // 每列取最大宽度，每行取最大高度。编号在独立的上边距中，避免遮住截图。
+    func frames(for images: [BatchImage]) -> [CGRect] {
+        guard !images.isEmpty else { return [] }
+        let columns: Int
+        switch layout {
+        case .horizontal: columns = images.count
+        case .vertical: columns = 1
+        case .grid: columns = Int(ceil(sqrt(Double(images.count))))
+        }
+        let gap = CGFloat(spacing)
+        let header: CGFloat = numbered ? 34 : 0
+        var widths = [CGFloat](repeating: 0, count: columns)
+        var heights = [CGFloat](repeating: 0, count: (images.count + columns - 1) / columns)
+        for (index, image) in images.enumerated() {
+            let column = index % columns, row = index / columns
+            widths[column] = max(widths[column], image.size.width, numbered ? 34 : 0)
+            heights[row] = max(heights[row], image.size.height + header)
+        }
+        return images.enumerated().map { index, image in
+            let column = index % columns, row = index / columns
+            let x = widths.prefix(column).reduce(0, +) + CGFloat(column) * gap
+            let y = heights.prefix(row).reduce(0, +) + CGFloat(row) * gap + header
+            return CGRect(origin: CGPoint(x: x, y: y), size: image.size)
+        }
+    }
+}
+
 struct BatchImage: Identifiable {
     let id: UUID
     // 仅展示或拼接时，窗口关闭就可以释放中间文件。拖出或复制的文件保留至退出。
@@ -20,34 +89,105 @@ struct BatchImage: Identifiable {
 
     static func prepare(id: UUID, art: Artwork, name: String, scale: CGFloat, folder: URL, selected: Bool) throws -> Self {
         let file = try ImageActions.transferFile(art, name: name, in: folder, scale: scale)
+        let size = art.edits.output.size
+        return try prepare(id: id, file: file, size: CGSize(width: max(1, (size.width / scale).rounded()),
+            height: max(1, (size.height / scale).rounded())), selected: selected)
+    }
+
+    @MainActor static func prepare(_ entry: Recent, oneX: Bool, folder: URL, selected: Bool) async throws -> Self {
+        guard let photo = entry.screenshot else { throw ShotError(tr("没有可用的截图。")) }
+        let scale = oneX ? entry.scale : 1
+        let id = entry.id, name = entry.name
+        let size = photo.originalSize
+        if scale == 1 && photo.archived && photo.edits == Edits(crop: CGRect(origin: .zero, size: size)) {
+            // 未修改的 PNG 直接复制到交付目录，避免整图解码后再次压缩。交付文件可由接收方修改。
+            let source = photo.file
+            return try await Task.detached {
+                let file = try ImageActions.transferFile(name: name, in: folder) { url in
+                    try FileManager.default.copyItem(at: source, to: url)
+                }
+                return try prepare(id: id, file: file, size: size, selected: selected)
+            }.value
+        }
+        let art = try await photo.artwork()
+        return try await Task.detached {
+            try prepare(id: id, art: art, name: name, scale: scale, folder: folder, selected: selected)
+        }.value
+    }
+
+    private static func prepare(id: UUID, file: URL, size: CGSize, selected: Bool) throws -> Self {
         let transfer = Transfer(file)
         guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
             let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 220,
             ] as CFDictionary) else { throw ShotError(tr("无法生成图片。")) }
-        let size = art.edits.output.size
-        return Self(id: id, transfer: transfer, thumbnail: thumb,
-            size: CGSize(width: max(1, (size.width / scale).rounded()), height: max(1, (size.height / scale).rounded())),
-            selected: selected)
+        return Self(id: id, transfer: transfer, thumbnail: thumb, size: size, selected: selected)
     }
 
-    static func join(_ images: [Self], horizontal: Bool) throws -> CGImage {
-        let width = horizontal ? images.reduce(0) { $0 + $1.size.width } : images.map(\.size.width).max() ?? 0
-        let height = horizontal ? images.map(\.size.height).max() ?? 0 : images.reduce(0) { $0 + $1.size.height }
+    func filename(at position: Int) -> String { "\(position + 1) - " + url.lastPathComponent }
+
+    // 交付时按当前排序生成文件名。重新排序不会改写已经放到剪贴板上的路径。
+    static func orderedFiles(_ images: [Self]) throws -> [NSURL] {
+        let files = try images.enumerated().map { position, image in
+            let target = image.url.deletingLastPathComponent().appendingPathComponent(image.filename(at: position))
+            if !FileManager.default.fileExists(atPath: target.path) {
+                try FileManager.default.linkItem(at: image.url, to: target)
+            }
+            return target as NSURL
+        }
+        for image in images { image.transfer.handedOff = true }
+        return files
+    }
+
+    static func save(_ images: [Self], to folder: URL) async throws -> URL {
+        let manager = FileManager.default
+        let staging = folder.appendingPathComponent(".modaShot-" + UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: staging) }
+        for (index, image) in images.enumerated() {
+            try Task.checkCancellation()
+            try manager.copyItem(at: image.url, to: staging.appendingPathComponent(image.filename(at: index)))
+        }
+        try Task.checkCancellation()
+        var number = 1
+        while true {
+            let name = number == 1 ? "modaShot" : "modaShot (\(number))"
+            let destination = folder.appendingPathComponent(name, isDirectory: true)
+            if renamex_np(staging.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return destination }
+            let code = errno
+            guard code == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+            number += 1
+        }
+    }
+
+    static func join(_ images: [Self], options: JoinOptions) throws -> CGImage {
+        let frames = options.frames(for: images)
+        let width = frames.map { max($0.maxX, $0.minX + (options.numbered ? 34 : 0)) }.max() ?? 0
+        let height = frames.map(\.maxY).max() ?? 0
         guard images.count >= 2, max(width, height) <= 60000, width * height <= 64_000_000,
             let g = Artwork.bitmap(Int(width), Int(height)) else { throw ShotError(tr("拼接尺寸过大，请减少图片数量。")) }
         g.setFillColor(NSColor.white.cgColor)
         g.fill(CGRect(x: 0, y: 0, width: width, height: height))
         g.translateBy(x: 0, y: height)
         g.scaleBy(x: 1, y: -1)
-        var origin = CGPoint.zero
-        for image in images {
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: g, flipped: true)
+        for (index, image) in images.enumerated() {
             try Task.checkCancellation()
+            let frame = frames[index]
             try autoreleasepool {
                 let part = try Artwork.load(image.url)
-                g.drawUpright(part, in: CGRect(origin: origin, size: image.size))
+                g.drawUpright(part, in: frame)
             }
-            if horizontal { origin.x += image.size.width } else { origin.y += image.size.height }
+            if options.numbered {
+                let badge = CGRect(x: frame.minX + 4, y: frame.minY - 30, width: 26, height: 26)
+                g.setFillColor(NSColor(hex: 0x363b54).cgColor)
+                g.fillEllipse(in: badge)
+                let text = NSAttributedString(string: String(index + 1), attributes: [
+                    .font: NSFont.systemFont(ofSize: 15, weight: .semibold), .foregroundColor: NSColor.white])
+                text.draw(at: badge.center.offset(-text.size().width / 2, -text.size().height / 2))
+            }
         }
         guard let result = g.makeImage() else { throw ShotError(tr("无法生成图片。")) }
         return result
@@ -55,17 +195,18 @@ struct BatchImage: Identifiable {
 }
 
 extension Studio {
-    var batchCandidates: [Recent] { Array(history.filter { $0.screenshot != nil }.prefix(6).reversed()) }
+    var batchCandidates: [Recent] { Array(history.filter { $0.screenshot != nil }.prefix(FrozenRegion.limit).reversed()) }
 
-    func showBatch() {
-        let entries = batchCandidates
-        guard entries.count > 1, let latest = entries.last else { return }
+    func showBatch(group: [Recent]? = nil) {
+        let entries = group ?? batchCandidates
+        guard let latest = entries.last else { return }
+        if group != nil { batchWindow?.close() }
         if let batchWindow {
             presentWindow(batchWindow)
             return
         }
         finishOpenEdits()
-        let selected = Set(previews.map { $0.entry.id }).intersection(entries.map(\.id))
+        let selected = group != nil ? Set(entries.map(\.id)) : Set(previews.map { $0.entry.id }).intersection(entries.map(\.id))
         let view = BatchView(entries: entries, selectedIDs: selected.isEmpty ? [latest.id] : selected,
             oneX: settings.output.saveAtOne, directory: sessionURL)
         let window = NSWindow(contentViewController: NSHostingController(rootView: view.appLocale()))
@@ -87,8 +228,9 @@ private struct BatchView: View {
     let directory: URL
     @ViewState private var images: [BatchImage] = []
     @ViewState private var status = ""
+    @ViewState private var options = JoinOptions()
     @ViewState private var busy = true
-    @ViewState private var joining: Task<Void, Never>?
+    @ViewState private var operation: Task<Void, Never>?
     private var selected: [BatchImage] { images.filter(\.selected) }
 
     var body: some View {
@@ -108,7 +250,7 @@ private struct BatchView: View {
                                 get: { item.selected }, set: { images[index].selected = $0; status = "" }
                             )).labelsHidden().toggleStyle(.checkbox)
                             Image(decorative: item.thumbnail, scale: 1).resizable().scaledToFit().frame(width: 96, height: 54)
-                            Text(item.url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                            Text(item.filename(at: index)).lineLimit(1).truncationMode(.middle)
                             Spacer()
                             Button { images.swapAt(index, index - 1) } label: { Image(systemName: "arrow.up") }
                                 .disabled(index == 0).help(tr("上移"))
@@ -125,54 +267,83 @@ private struct BatchView: View {
                     }
                 }
             }
+            if images.count > 1 {
+                HStack(spacing: 12) {
+                    Picker(tr("布局"), selection: $options.layout) {
+                        ForEach(JoinLayout.allCases, id: \.self) { Text(tr($0.rawValue)).tag($0) }
+                    }.labelsHidden().fixedSize()
+                    Picker(tr("间距"), selection: $options.spacing) {
+                        ForEach([0, 4, 8, 16, 24, 32, 48, 64], id: \.self) { Text("\($0) px").tag($0) }
+                    }.fixedSize()
+                    Toggle(tr("自动编号"), isOn: $options.numbered)
+                    Spacer()
+                    Button(tr("拼接并编辑")) { join() }
+                }.disabled(selected.count < 2)
+                Divider()
+            }
             HStack(spacing: 12) {
                 Text(tr("拖出 %ld 张", selected.count)).foregroundStyle(Theme.accent)
                     .padding(8).overlay(BatchDrag(items: busy ? [] : selected)).opacity(selected.isEmpty ? 0.45 : 1)
                 Spacer()
-                Button(tr("横向拼接")) { join(horizontal: true) }.disabled(selected.count < 2)
-                Button(tr("纵向拼接")) { join(horizontal: false) }.disabled(selected.count < 2)
+                Button(tr("保存到文件夹…")) { save() }.disabled(selected.isEmpty)
                 Button(tr("复制文件")) {
                     do {
-                        try ClipboardRequest().write(selected.map { $0.url as NSURL })
-                        for image in selected { image.transfer.handedOff = true }
+                        try ClipboardRequest().write(BatchImage.orderedFiles(selected))
                         status = tr("已复制，临时文件保留至退出")
                     } catch { status = error.localizedDescription }
                 }.disabled(selected.isEmpty).buttonStyle(.borderedProminent)
             }
-        }.disabled(busy).padding(18).frame(width: 610, height: min(620, 135 + CGFloat(entries.count) * 80))
+        }.disabled(busy).padding(18).frame(width: 630, height: min(620, 182 + CGFloat(entries.count) * 80))
             .background(Color(nsColor: Theme.workspace)).tint(Theme.accent).preferredColorScheme(.light)
-            .onDisappear { joining?.cancel() }
+            .onDisappear { operation?.cancel() }
             .task {
                 defer { busy = false }
                 do {
-                    for (index, entry) in entries.enumerated() {
+                    for entry in entries {
                         try Task.checkCancellation()
-                        guard let photo = entry.screenshot else { continue }
-                        let art = try await photo.artwork()
-                        let scale = oneX ? entry.scale : 1
-                        let name = "\(index + 1) - " + entry.name
-                        let id = entry.id
-                        let chosen = selectedIDs.contains(id)
-                        let folder = directory
-                        let item = try await Task.detached {
-                            try BatchImage.prepare(id: id, art: art, name: name, scale: scale, folder: folder, selected: chosen)
-                        }.value
+                        let item = try await BatchImage.prepare(entry, oneX: oneX, folder: directory,
+                            selected: selectedIDs.contains(entry.id))
+                        try Task.checkCancellation()
                         images.append(item)
                     }
                 } catch { status = error.localizedDescription }
             }
     }
 
-    private func join(horizontal: Bool) {
+    private func save() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
         let chosen = selected
         busy = true
-        joining = Task {
+        Studio.shared.batchSaves += 1
+        operation = Task {
             defer {
+                Studio.shared.batchSaves -= 1
                 busy = false
-                joining = nil
+                operation = nil
             }
             do {
-                let image = try await Task.detached { try BatchImage.join(chosen, horizontal: horizontal) }.value
+                let destination = try await BatchImage.save(chosen, to: folder)
+                status = tr("已保存 %@", destination.lastPathComponent)
+            } catch { status = error.localizedDescription }
+        }
+    }
+
+    private func join() {
+        let options = options
+        let chosen = selected
+        busy = true
+        operation = Task {
+            defer {
+                busy = false
+                operation = nil
+            }
+            do {
+                let task = Task.detached { try BatchImage.join(chosen, options: options) }
+                let image = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
                 try Task.checkCancellation()
                 Studio.shared.batchWindow?.close()
                 Studio.shared.openResult(Artwork(image), scale: 1)
@@ -193,9 +364,14 @@ private struct BatchDrag: NSViewRepresentable {
         override func mouseDragged(with event: NSEvent) {
             guard !items.isEmpty else { return }
             let location = convert(event.locationInWindow, from: nil)
-            let files = items.map { image in
-                image.transfer.handedOff = true
-                let item = NSDraggingItem(pasteboardWriter: image.url as NSURL)
+            let urls: [NSURL]
+            do { urls = try BatchImage.orderedFiles(items) }
+            catch {
+                Studio.shared.error(error)
+                return
+            }
+            let files = zip(items, urls).map { image, url in
+                let item = NSDraggingItem(pasteboardWriter: url)
                 item.setDraggingFrame(CGRect(x: location.x - 32, y: location.y - 18, width: 64, height: 36),
                     contents: image.thumbnail)
                 return item

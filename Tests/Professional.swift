@@ -216,10 +216,27 @@ extension Smoke {
             folder: folder, selected: true)
         let second = try BatchImage.prepare(id: UUID(), art: Artwork(columns), name: "2", scale: 1,
             folder: folder, selected: true)
-        let wide = try BatchImage.join([first, second], horizontal: true)
-        let tall = try BatchImage.join([second, first], horizontal: false)
+        let wide = try BatchImage.join([first, second], options: JoinOptions(layout: .horizontal))
+        let tall = try BatchImage.join([second, first], options: JoinOptions())
         try check(wide.width == 878 && wide.height == 300 && tall.width == 500 && tall.height == 528, "多图拼接尺寸错误。")
-        try ClipboardRequest(board).write([first.url as NSURL, second.url as NSURL])
+        let grid = JoinOptions(layout: .grid, spacing: 16, numbered: true)
+        let cells = grid.frames(for: [first, second, second, first])
+        let result = try BatchImage.join([first, second, second, first], options: grid)
+        try check(cells[0].minY == 34 && cells[1].minX == 516 && cells[2].minY == 384
+            && result.width == 1016 && result.height == 684, "网格拼接、间距或编号占位错误。")
+        let saved = try await BatchImage.save([second, first], to: folder)
+        let duplicate = try await BatchImage.save([first, second], to: folder)
+        try check(saved != duplicate && FileManager.default.fileExists(atPath: saved.appendingPathComponent("1 - 2.png").path),
+            "批量保存覆盖了同名目录或打乱了文件顺序。")
+        let areas = [region, band].map { box in
+            FrozenRegion(frame: frame, display: 1, box: box, scale: 2, edits: nil, application: nil)
+        }
+        let prepared = try await FrozenRegion.prepare(areas, name: "test", in: folder)
+        try check(prepared.map(\.size) == [CGSize(width: 500, height: 300), CGSize(width: 280, height: 180)],
+            "同帧裁剪丢失了选区或屏幕倍率。")
+        let ordered = try BatchImage.orderedFiles([second, first])
+        try check(ordered.first?.lastPathComponent == "1 - 2.png", "复制或拖出的编号没有跟随排序。")
+        try ClipboardRequest(board).write(ordered)
         try check(board.pasteboardItems?.count == 2, "批量复制丢失文件。")
         let stale = ClipboardRequest(board)
         try await ImageActions.deliver(art, name: "截图", format: .path, scale: 2, request: ClipboardRequest(board), directory: folder)

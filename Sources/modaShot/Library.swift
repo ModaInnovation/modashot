@@ -13,7 +13,8 @@ final class PhotoEntry {
     let storedID: UUID?
     private let storedPreview: URL?
     private var needsPreview: Bool
-    private let originalSize: CGSize
+    let originalSize: CGSize
+    private(set) var archived = false
     private static let thumbnails: NSCache<NSUUID, CGImage> = {
         let cache = NSCache<NSUUID, CGImage>()
         cache.totalCostLimit = 16 * 1024 * 1024
@@ -28,18 +29,19 @@ final class PhotoEntry {
     deinit { cache.removeObject(forKey: thumbnailKey) }
     private var loaded: CGImage?
     var scale: CGFloat = 1
-    init(saved: SavedShot, url: URL, preview: URL? = nil) {
+    init(saved: SavedShot, url: URL, preview: URL? = nil, capture: Bool = false) {
+        archived = true
         storedPreview = preview
         needsPreview = saved.previewBytes == nil
         originalSize = saved.size
         name = saved.name
         date = saved.date
         sourceApp = saved.sourceApp
-        storedID = saved.id
+        storedID = capture ? nil : saved.id
         file = url
         isExample = false
-        // 跨次运行的历史不含标注。快捷复制和批量交付只使用本次捕捉的编辑结果。
-        isCapture = false
+        // 跨次运行的历史不参与快捷复制和批量交付。
+        isCapture = capture
         scale = saved.scale
         edits = Edits(crop: CGRect(origin: .zero, size: saved.size))
     }
@@ -84,6 +86,7 @@ final class PhotoEntry {
                     self.storeThumbnail(thumbnail)
                 }
                 self?.loaded = nil
+                self?.archived = true
                 completion(true)
             } catch {
                 completion(false)
@@ -168,8 +171,12 @@ struct Recent: Identifiable {
         case image(PhotoEntry)
         case recording(Clip)
     }
-    let id = UUID()
+    let id: UUID
     let media: Media
+    init(id: UUID = UUID(), media: Media) {
+        self.id = id
+        self.media = media
+    }
     var historyPhoto: PhotoEntry? {
         if case .image(let photo) = media, photo.isCapture || photo.storedID != nil { return photo }
         return nil

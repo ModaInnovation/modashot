@@ -95,7 +95,13 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         case .copyImage: set(tr("复制"), "square.on.square", help: tr("复制图片　⌘C"))
         case .saveImage: set(tr("保存"), help: tr("保存图片　⌘S，点按箭头选择格式"))
         case .recordAgain: set(tr("重录"), "arrow.counterclockwise", help: tr("重新录制"))
-        case .exportClip: set(clip?.clip.mode == .gif ? tr("导出 GIF") : tr("导出 MP4"), help: tr("导出选定片段　⌘S"))
+        case .exportClip:
+            set(tr("导出 MP4"), help: tr("导出选定片段　⌘S"))
+            clip?.$format.sink { [weak item] mode in
+                let title = mode == .gif ? tr("导出 GIF") : tr("导出 MP4")
+                item?.title = title
+                item?.label = title
+            }.store(in: &toolbarUpdates)
         default: return nil
         }
         let captureKeys: [NSToolbarItem.Identifier: Shortcut] = [.shot: .screenshot, .gif: .gif, .movie: .movie]
@@ -145,6 +151,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             for scope in Scope.allCases {
                 menu.addItem(MenuAction(tr(scope.rawValue + "截图"), scope.symbol) { studio.begin(.shot, scope: scope) })
             }
+            menu.addItem(MenuAction(Shortcut.multiArea.title, "rectangle.stack.badge.plus") { studio.handle(.multiArea) })
             for axis in ScrollAxis.allCases {
                 menu.addItem(MenuAction(tr(axis.rawValue + "截图"), axis.symbol) { studio.begin(.shot, scroll: axis) })
             }
@@ -183,6 +190,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             if studio.history.contains(where: { $0.historyPhoto != nil }) {
                 menu.addItem(MenuAction(tr("搜索截图…"), "magnifyingglass", action: studio.showLibrary))
             }
+            studio.addDrafts(to: menu)
             if !studio.history.isEmpty {
                 menu.addItem(.separator())
                 menu.addItem(.sectionHeader(title: tr("最近捕捉")))

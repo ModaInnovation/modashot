@@ -2,7 +2,7 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 
-enum DrawingTool: String, CaseIterable {
+enum DrawingTool: String, CaseIterable, Codable {
     case select = "选择"
     case pen = "画笔"
     case marker = "荧光笔"
@@ -161,7 +161,7 @@ extension CGPoint {
     func distance(to other: CGPoint) -> CGFloat { hypot(x - other.x, y - other.y) }
 }
 
-struct Mark: Equatable {
+struct Mark: Equatable, Codable {
     var tool: DrawingTool
     var a: CGPoint
     var b: CGPoint
@@ -268,7 +268,7 @@ struct BorderStyle: Equatable, Codable {
     var padding: CGFloat { index == 0 ? 0 : margin }
 }
 
-struct Edits: Equatable {
+struct Edits: Equatable, Codable {
     var crop: CGRect
     var marks: [Mark] = []
     var border = BorderStyle()

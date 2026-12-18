@@ -19,6 +19,21 @@ struct OutputSettings: View {
                 resolution(tr("复制"), $settings.output.copyAtOne)
                 resolution(tr("保存与拖出"), $settings.output.saveAtOne)
             }
+            Section(tr("编辑草稿")) {
+                Picker(tr("跨次保留"), selection: $settings.drafts.days) {
+                    Text(tr("关闭")).tag(0)
+                    ForEach([1, 7, 30], id: \.self) { days in
+                        Text(days == 1 ? tr("1 天") : tr("%ld 天", days)).tag(days)
+                    }
+                }
+                if settings.drafts.days > 0 {
+                    Picker(tr("空间上限"), selection: $settings.drafts.megabytes) {
+                        ForEach([128, 256, 512, 1024], id: \.self) { Text("\($0) MB").tag($0) }
+                    }
+                }
+                Text(tr("开启后在本机保留已编辑截图的原图和标注。隐私截图除外。关闭会清除草稿。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section(tr("截图原图历史")) {
                 Picker(tr("保留时间"), selection: $settings.output.days) {
                     Text(tr("仅本次运行")).tag(0)

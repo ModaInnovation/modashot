@@ -134,7 +134,7 @@ struct Smoke {
         let toolKeys = DrawingTool.allCases.map(\.rawValue) + AnnotationFont.allCases.map(\.rawValue)
         let styleKeys = ArrowShape.allCases.map { $0.rawValue + "箭头" }
         let deliveryKeys = ["隐私截图", "核对遮挡", "搜索截图", "录制缓存", "复制文件路径", "上一张截图", "调整截图范围", "移除中间区域", "批量处理截图…", "复制二维码内容", "文件大小上限"]
-        let selectionKeys = ["框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色"]
+        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色"]
         for key in menuKeys + toolKeys + styleKeys + deliveryKeys + selectionKeys + SettingsPage.allCases.map(\.rawValue) {
             try check(locale.string(key) != key, "缺少英文文案：" + key)
         }
@@ -312,7 +312,30 @@ struct Smoke {
             try check(session.instantShot && completedShot?.command == command && !prefs.instantShot,
                 "专用快捷键未直接交付或改变了默认操作。")
         }
-        print("选区保留、移动、缩放、微调、编辑、回车、取消与模式切换通过")
+        prefs.freezeScreen = false
+        prefs.instantShot = true
+        let multiple = SelectionSession(mode: .shot, scope: .area, content: content, settings: prefs, multiArea: true) {
+            _, _, _, _, shot in completedShot = shot
+        }
+        try await multiple.present()
+        defer { multiple.abandon() }
+        guard let area = NSApp.windows.compactMap({ $0.contentView as? SelectionView }).first(where: {
+            $0.session === multiple && $0.display.displayID == display.displayID
+        }) else { throw ShotError("连续框选没有创建选区面板。") }
+        multiple.activate(area, onClick: true)
+        drag(area, start, end)
+        try check(multiple.collected.count == 1 && area.selection.isEmpty, "连续框选没有自动添加。")
+        key(area, kVK_ANSI_Z, flags: .command, character: "z")
+        try check(multiple.collected.isEmpty, "未能撤销上一个区域。")
+        drag(area, start, end, shift: true)
+        multiple.inlineEditor?.put(Mark(tool: .rect, a: start, b: end, ink: Ink(.rect)))
+        key(area, kVK_ANSI_B, character: "b")
+        drag(area, start.offset(20, 5), end, shift: true)
+        key(area, kVK_Return)
+        guard let group = completedShot?.regions, group.count == 2 else { throw ShotError("连续框选交付数量错误。") }
+        try check(group[0].frame.image === group[1].frame.image && group[0].edits?.marks.count == 1
+            && group[1].edits == nil && !prefs.freezeScreen, "连续截图没有复用画面、标注串图或改写了冻结偏好。")
+        print("选区保留、移动、缩放、微调、编辑、回车、取消、模式切换及同帧连续框选通过")
     }
 
     @MainActor static func checkGeneral(_ input: CGImage, defaults: UserDefaults) throws {
@@ -804,6 +827,66 @@ struct Smoke {
         print("音效预设、导入、重名、移除、损坏文件和重启恢复通过")
     }
 
+    @MainActor static func checkRecordingPreview(_ clip: Clip, screen: NSScreen, gif: URL) async throws {
+        let studio = Studio.shared
+        let manager = FileManager.default
+        let board = NSPasteboard.withUniqueName()
+        try manager.createDirectory(at: studio.sessionURL, withIntermediateDirectories: true)
+        defer {
+            studio.closePreviews()
+            board.releaseGlobally()
+            try? manager.removeItem(at: studio.sessionURL)
+        }
+        let entry = Recent(media: .recording(clip))
+        studio.presentRecording(entry, screen: screen)
+        guard let card = studio.clipPreview, let panel = card.panel else { throw ShotError("没有录制浮窗。") }
+        let model = card.model
+        for _ in 0..<80 where model.thumbnails.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        try check(model.thumbnails.count == 1 && model.player.currentItem == nil, "浮窗预先启动了播放器或加载了完整时间轴。")
+        try Artwork.write(try await ownSource(panel).screenshot(), to: url("recording-preview.png"))
+        model.play()
+        try await Task.sleep(for: .milliseconds(450))
+        model.pause()
+        try check(model.position > 0, "录制浮窗无法播放。")
+        model.start = 0.15
+        model.end = min(1.1, model.duration - 0.1)
+        model.format = .gif
+        model.export(copy: true, pasteboard: board)
+        for _ in 0..<200 where model.progress != nil { try await Task.sleep(for: .milliseconds(50)) }
+        guard let copied = (board.readObjects(forClasses: [NSURL.self]) as? [URL])?.first,
+            let gifSource = CGImageSourceCreateWithURL(copied as CFURL, nil) else { throw ShotError("录制浮窗没有复制文件。" + model.note) }
+        let expectedFrames = Int(((model.end - model.start) * Double(model.transfer.clip.fps)).rounded())
+        try check(copied.pathExtension == "gif" && CGImageSourceGetCount(gifSource) == expectedFrames,
+            "录制复制没有遵循格式或裁剪范围。")
+        model.format = .video
+        let provider = model.transfer.dragProvider()
+        let output = url("dragged.mp4")
+        try? manager.removeItem(at: output)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            provider.loadFileRepresentation(forTypeIdentifier: UTType.mpeg4Movie.identifier) { file, error in
+                do {
+                    guard let file else { throw error ?? ShotError("拖出 MP4 失败。") }
+                    try FileManager.default.copyItem(at: file, to: output)
+                    continuation.resume()
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+        let time = try await AVURLAsset(url: output).load(.duration).seconds
+        try check(abs(time - (model.end - model.start)) < 0.15, "拖出的 MP4 裁剪范围有误。")
+        card.close()
+        let imported = try await MovieImport.open(gif, in: studio.sessionURL)
+        let movie = imported.converted(to: .video)
+        let converted = url("converted.mp4")
+        let seconds = try await imported.asset().load(.duration).seconds
+        try await MediaExport.export(movie, from: 0, to: seconds, url: converted) { _ in }
+        let fromMovie = try await MovieImport.open(converted, in: studio.sessionURL)
+        let back = fromMovie.converted(to: .gif)
+        try await MediaExport.export(back, from: 0, to: seconds, url: url("converted.gif")) { _ in }
+        try check(seconds > 0 && movie.mode == .video && back.mode == .gif && back.gifMaxEdge != nil,
+            "现有 GIF 和 MP4 未正确互转。")
+        print("录制浮窗按需播放、剪贴板 GIF、拖出 MP4、裁剪范围与独立文件互转通过")
+    }
+
     @MainActor static func run() async throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try checkLanguage()
@@ -820,6 +903,7 @@ struct Smoke {
         try Artwork.write(template, to: url("template.png"))
         let input = try Artwork.load(URL(fileURLWithPath: "Resources/Lago.jpg"))
         try await checkDelivery(input)
+        try await checkDrafts(input)
         try await checkReliability()
         if CommandLine.arguments.contains("--ci") {
             let suite = "modaShot.ci." + UUID().uuidString
@@ -1007,6 +1091,7 @@ struct Smoke {
         try check(try ExportSize.bytes(video) <= 5_000_000 && abs(recordedDuration - (trimmed - 0.1)) < 0.15,
             "压缩视频超出限制或被截断。")
         print("录制时长", duration, "GIF 帧数", CGImageSourceGetCount(data))
+        try await checkRecordingPreview(clip, screen: display, gif: url("clip.gif"))
         let cm = ClipModel(clip)
         let clipView = NSHostingView(rootView: ClipView(model: cm))
         clipView.sizingOptions = []

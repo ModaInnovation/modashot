@@ -148,6 +148,62 @@ extension Smoke {
             && Data(contentsOf: file) != output, "持久历史丢失遮挡，或覆盖了会话原图。")
     }
 
+    @MainActor static func checkDrafts(_ source: CGImage) async throws {
+        let suite = "modaShot.drafts." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        let folder = url(UUID().uuidString)
+        let directory = folder.appendingPathComponent("Drafts")
+        let files = FileManager.default
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? files.removeItem(at: folder)
+        }
+        let settings = ScreenshotSettings(defaults: defaults)
+        let library = DraftLibrary(directory: directory)
+        library.start(settings)
+        let photo = PhotoEntry(name: "Draft", source: source, url: folder.appendingPathComponent("photo.png"), capture: true)
+        photo.scale = 2
+        let entry = Recent(media: .image(photo))
+        let archived = await withCheckedContinuation { continuation in
+            photo.archive { continuation.resume(returning: $0) }
+        }
+        photo.edits.marks = [Mark(tool: .text, a: CGPoint(x: 70, y: 55), b: .zero, ink: Ink(.text), text: "Test")]
+        library.save(entry)
+        await library.flush()
+        try check(archived && library.items.isEmpty && !files.fileExists(atPath: directory.path), "草稿默认开启或关闭后仍写盘。")
+        settings.drafts.days = 1
+        library.save(entry)
+        photo.edits.crop = CGRect(x: 2, y: 5, width: 120, height: 80)
+        photo.edits.border.index = 2
+        photo.edits.annotationUnit = 2
+        library.save(entry)
+        await library.flush()
+        let restored = DraftLibrary(directory: directory)
+        restored.start(ScreenshotSettings(defaults: defaults))
+        let reopened = try await restored.reopen(entry.id, in: folder)
+        guard let loaded = reopened.screenshot else { throw ShotError("草稿缺少原图。") }
+        try check(try loaded.edits == photo.edits && loaded.scale == 2 && Data(contentsOf: photo.file) == Data(contentsOf: loaded.file),
+            "跨次恢复丢失矢量标注、背景、裁剪、原图或倍率。")
+        let storage = DraftStorage(directory: directory)
+        let metadata = try await storage.update(settings.drafts)
+        try check(try metadata.count == 1 && metadata[0].bytes > ExportSize.bytes(photo.file), "空间上限没有包含标注。")
+        let expired = try await storage.update(settings.drafts, now: Date().addingTimeInterval(86401))
+        try check(try expired.isEmpty && files.contentsOfDirectory(atPath: directory.path).isEmpty && files.fileExists(atPath: loaded.file.path),
+            "过期清理未删除草稿，或误删了会话原图。")
+        let info = SavedShot(id: UUID(), name: "test", date: Date(), size: photo.originalSize, scale: 2, bytes: 0)
+        let draft = EditDraft(photo: info, edits: photo.edits)
+        _ = try await storage.update(settings.drafts, draft: draft, source: photo.file)
+        let pruned = try await storage.update(DraftLimits(days: 1, megabytes: 0))
+        try check(pruned.isEmpty, "降低空间上限未清理草稿。")
+        library.save(entry)
+        settings.drafts.days = 0
+        await library.flush()
+        try check(try library.items.isEmpty && files.contentsOfDirectory(atPath: directory.path).isEmpty,
+            "关闭草稿后未取消延迟保存。")
+        print("编辑草稿默认关闭、跨次恢复、配额、过期与关闭清理通过")
+    }
+
     @MainActor static func checkSharedPNG(_ source: CGImage) async throws {
         let board = NSPasteboard.withUniqueName()
         let folder = url(UUID().uuidString)
@@ -207,7 +263,11 @@ extension Smoke {
     @MainActor static func checkPrivacyWindows(on screen: NSScreen) async throws {
         let suite = "modaShot.private." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
-        let studio = Studio(defaults: defaults)
+        let draftDirectory = url(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: draftDirectory) }
+        let studio = Studio(defaults: defaults, drafts: DraftLibrary(directory: draftDirectory))
+        studio.settings.drafts.days = 7
+        studio.drafts.start(studio.settings)
         let board = NSPasteboard.withUniqueName()
         let manager = FileManager.default
         try manager.createDirectory(at: studio.sessionURL, withIntermediateDirectories: true)
@@ -272,6 +332,8 @@ extension Smoke {
         try check(reviewBytes == expected && studio.history.isEmpty && studio.preview == nil,
             "隐私核对遗漏选区标注或触发了自动输出。")
         studio.privacyWindow?.close()
+        await studio.drafts.flush()
+        try check(studio.drafts.items.isEmpty && !manager.fileExists(atPath: draftDirectory.path), "隐私截图写入了编辑草稿。")
         shot.command = nil
         try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
         guard let preview = studio.preview else { throw ShotError("未显示标注结果。") }
@@ -300,6 +362,8 @@ extension Smoke {
         guard let library = studio.libraryWindow else { throw ShotError("搜索窗口未显示。") }
         try Artwork.write(try await ownSource(library).screenshot(), to: url("history.png"))
         try check(studio.lastScreenshot?.historyPhoto?.sourceApp == "Browser", "历史遗漏来源信息。")
-        print("隐私截图绕过原图输出、历史、回溯与浮窗，核对和历史窗口通过")
+        await studio.drafts.flush()
+        try check(studio.drafts.items.count == 1, "普通截图的原位标注未进入已开启的编辑草稿。")
+        print("隐私截图绕过原图输出、历史、回溯、浮窗与编辑草稿，核对和历史窗口通过")
     }
 }

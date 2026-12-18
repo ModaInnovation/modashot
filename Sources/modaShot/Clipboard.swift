@@ -28,12 +28,18 @@ struct ClipboardRequest {
 
 extension ImageActions {
     nonisolated static func transferFile(_ art: Artwork, name: String, in directory: URL, scale: CGFloat) throws -> URL {
+        try transferFile(name: name, in: directory) { url in
+            try Artwork.write(try art.render(scale: scale), to: url)
+        }
+    }
+
+    nonisolated static func transferFile(name: String, in directory: URL, write: (URL) throws -> Void) throws -> URL {
         let folder = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let filename = CaptureName.sanitized(name, fallback: "modaShot")
         let url = folder.appendingPathComponent(filename).appendingPathExtension("png")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         do {
-            try Artwork.write(try art.render(scale: scale), to: url)
+            try write(url)
             return url
         } catch {
             try? FileManager.default.removeItem(at: folder)

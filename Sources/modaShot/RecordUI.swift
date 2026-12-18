@@ -290,6 +290,7 @@ struct RecordBar: View {
 final class ClipModel: ObservableObject {
     let clip: Clip
     let player = AVPlayer()
+    @Published var format: Mode
     @Published var duration: Double = 0
     @Published var start: Double = 0
     @Published var end: Double = 0
@@ -306,9 +307,10 @@ final class ClipModel: ObservableObject {
     private var generator: AVAssetImageGenerator?
     init(_ clip: Clip) {
         self.clip = clip
+        format = clip.mode
         player.actionAtItemEnd = .pause
     }
-    func prepare() {
+    func prepare(preview: Bool = false) {
         loading = Task {
             do {
                 let asset = try await clip.asset()
@@ -316,19 +318,23 @@ final class ClipModel: ObservableObject {
                 guard time.isNumeric, time.seconds > 0,
                     let track = try await asset.loadTracks(withMediaType: .video).first
                 else { throw ShotError(tr("无法读取这段录制。")) }
-                let size = try await track.load(.naturalSize)
+                let natural = try await track.load(.naturalSize)
+                let transform = try await track.load(.preferredTransform)
+                let size = CGRect(origin: .zero, size: natural).applying(transform).size
                 try Task.checkCancellation()
                 if size.height > 0 { ratio = size.width / size.height }
                 resolution = "\(Int(size.width)) × \(Int(size.height))"
                 duration = time.seconds
                 end = duration
-                player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+                if preview { previewAsset = asset }
+                else { player.replaceCurrentItem(with: AVPlayerItem(asset: asset)) }
                 let thumb = AVAssetImageGenerator(asset: asset)
                 generator = thumb
-                thumb.maximumSize = CGSize(width: 240, height: 130)
+                thumb.appliesPreferredTrackTransform = true
+                thumb.maximumSize = preview ? CGSize(width: 544, height: 296) : CGSize(width: 240, height: 130)
                 thumb.requestedTimeToleranceBefore = CMTime(seconds: 0.2, preferredTimescale: 600)
                 thumb.requestedTimeToleranceAfter = CMTime(seconds: 0.2, preferredTimescale: 600)
-                for i in 0..<12 {
+                for i in 0..<(preview ? 1 : 12) {
                     try Task.checkCancellation()
                     let t = CMTime(seconds: duration * Double(i) / 12, preferredTimescale: 600)
                     if let image = try? await thumb.image(at: t).image { thumbnails.append(image) }
@@ -350,7 +356,13 @@ final class ClipModel: ObservableObject {
             self.observer = nil
         }
     }
+    private var previewAsset: AVAsset?
     func play() {
+        guard duration > 0 else { return }
+        if let previewAsset {
+            player.replaceCurrentItem(with: AVPlayerItem(asset: previewAsset))
+            self.previewAsset = nil
+        }
         if playing {
             pause()
             return
@@ -364,7 +376,7 @@ final class ClipModel: ObservableObject {
                 guard let self, self.playing else { return }
                 self.position = min(self.end, max(self.start, t.seconds))
                 if self.position >= self.end - 0.015 {
-                    if self.clip.mode == .gif {
+                    if self.format == .gif {
                         self.seek(self.start)
                         self.player.play()
                     } else {
@@ -375,30 +387,47 @@ final class ClipModel: ObservableObject {
         }
         player.play()
     }
-    func export() {
+    var transfer: ClipTransfer {
+        ClipTransfer(clip: clip.converted(to: format), start: start, end: end, directory: Studio.shared.sessionURL)
+    }
+    func export(copy: Bool = false, pasteboard: NSPasteboard = .general) {
         guard duration > 0, progress == nil else { return }
         pause()
-        let type: UTType = clip.mode == .gif ? .gif : .mpeg4Movie
-        guard let destination = ExportDestination.choose(name: clip.name, type: type) else { return }
-        let url = destination.url
+        let transfer = transfer
         progress = 0
+        let request = copy ? ClipboardRequest(pasteboard) : nil
+        let destination = copy ? nil : ExportDestination.choose(name: clip.name, type: transfer.clip.type)
+        guard request != nil || destination != nil else {
+            progress = nil
+            return
+        }
         note = ""
-        let rangeStart = start
-        let rangeEnd = end
-        exporting = Task {
+        exporting = Task { [self] in
             defer {
                 progress = nil
                 exporting = nil
             }
+            let report: @Sendable (Double) -> Void = { [weak self] n in
+                Task { @MainActor [weak self] in if self?.progress != nil { self?.progress = n } }
+            }
             do {
-                try await MediaExport.export(clip, from: rangeStart, to: rangeEnd, url: url,
-                    byteLimit: destination.byteLimit) {
-                    [weak owner = self] n in
-                    Task { @MainActor [weak owner] in if owner?.progress != nil { owner?.progress = n } }
+                if let request {
+                    let url = try await transfer.file(progress: report)
+                    do { try request.write([url as NSURL]) }
+                    catch {
+                        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                        throw error
+                    }
+                    note = tr("已复制，临时文件保留至退出")
+                } else if let destination {
+                    try await MediaExport.export(transfer.clip, from: transfer.start, to: transfer.end,
+                        url: destination.url, byteLimit: destination.byteLimit, progress: report)
+                    note = tr("已导出 %@", destination.url.lastPathComponent)
+                    Studio.shared.markExported(clip)
                 }
-                note = tr("已导出 %@", url.lastPathComponent)
-                Studio.shared.markExported(clip)
-            } catch { if !Task.isCancelled { Studio.shared.error(error) } }
+            } catch is CancellationError {
+                if !Task.isCancelled { note = tr("剪贴板已更改，请重新复制。") }
+            } catch { if !Task.isCancelled { note = error.localizedDescription } }
         }
     }
     func cancelExport() { exporting?.cancel() }
@@ -409,6 +438,7 @@ final class ClipModel: ObservableObject {
         generator?.cancelAllCGImageGeneration()
         generator = nil
         cancelExport()
+        previewAsset = nil
         player.replaceCurrentItem(with: nil)
     }
 }
@@ -516,6 +546,7 @@ struct ClipView: View {
                     (model.start == 0 && model.end == model.duration) || model.progress != nil
                 )
                 .help(tr("还原裁剪")).accessibilityLabel(tr("还原裁剪"))
+                ClipActions(model: model)
             }.padding(.horizontal, 19).padding(.vertical, 13).floatingSurface(RoundedRectangle(cornerRadius: 26))
                 .padding(.horizontal, 20).padding(.bottom, 18)
         }.overlay(alignment: .bottom) {

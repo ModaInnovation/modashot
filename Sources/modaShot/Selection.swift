@@ -22,6 +22,7 @@ struct ShotOptions {
     var windowClear = true
     var annotations: Edits?
     var command: SelectionCommand?
+    var regions: [FrozenRegion] = []
 }
 
 final class SelectionPanel: NSPanel {
@@ -104,6 +105,10 @@ final class SelectionSession: ObservableObject {
     let choices: [ScreenshotAction]
     let instantShot: Bool
     let quickCommand: SelectionCommand?
+    @Published private(set) var multiArea: Bool
+    @Published private(set) var collected: [FrozenRegion] = []
+    var canCollect: Bool { canInspect && quickCommand == nil && collected.count < FrozenRegion.limit }
+    var batchCount: Int { collected.count + (hasArea ? 1 : 0) }
     private let settings: ScreenshotSettings
     @Published private(set) var inlineEditor: EditorModel?
     @Published private(set) var hasArea = false
@@ -169,14 +174,15 @@ final class SelectionSession: ObservableObject {
 
     init(
         mode: Mode, scope: Scope, content: SCShareableContent, settings: ScreenshotSettings,
-        quickCommand: SelectionCommand? = nil,
+        quickCommand: SelectionCommand? = nil, multiArea: Bool = false,
         completion: @escaping (CaptureSource?, Mode, NSScreen?, Int, ShotOptions) -> Void
     ) {
         self.mode = mode
         self.settings = settings
         self.quickCommand = quickCommand
         instantShot = settings.instantShot || quickCommand != nil
-        freezeScreen = settings.freezeScreen
+        self.multiArea = multiArea
+        freezeScreen = settings.freezeScreen || multiArea
         choices = settings.choices
         shot = ShotOptions(
             action: settings.action, includeCursor: settings.includeCursor,
@@ -354,7 +360,7 @@ final class SelectionSession: ObservableObject {
         view.reset()
     }
     func select(_ newScope: Scope) {
-        guard newScope != scope else { return }
+        guard !multiArea, newScope != scope else { return }
         inspecting = false
         detachEditor()
         active?.suspendArea()
@@ -402,6 +408,40 @@ final class SelectionSession: ObservableObject {
         filter.includeMenuBar = true
         return filter
     }
+    // 框选期间只记录位置和矢量标注。确认整组之后再按顺序裁图，取消时不写文件。
+    func collect() {
+        guard canCollect, !closed, refresh == nil, let view = active, let frame = frame(for: view.display) else { return }
+        if !multiArea {
+            multiArea = true
+            view.needsDisplay = true
+        }
+        let box = view.selection.integral.intersection(view.bounds)
+        guard box.width >= 4, box.height >= 4 else { return }
+        let point = box.center.offset(view.display.frame.minX, view.display.frame.minY)
+        inlineEditor?.canvas?.finishEditing()
+        let region = FrozenRegion(frame: frame, display: view.display.displayID, box: box,
+            scale: view.screen.backingScaleFactor, edits: inlineEditor?.annotations(in: box),
+            application: window(at: point)?.owningApplication?.applicationName ?? shot.sourceApp)
+        collected.append(region)
+        detachEditor()
+        inspecting = false
+        view.clearArea()
+        if collected.count == FrozenRegion.limit { finishBatch() }
+    }
+
+    private func finishBatch() {
+        guard !closed, !collected.isEmpty else { return }
+        shot.regions = collected
+        close(source: nil)
+    }
+
+    func removeLastRegion() {
+        guard !collected.isEmpty else { return }
+        collected.removeLast()
+        redraw()
+        active?.needsDisplay = true
+    }
+
     func confirm(action: ScreenshotAction? = nil, command: SelectionCommand? = nil) {
         guard let view = active, !closed,
             (action == nil && command == nil) || (reviewing && !shot.isPrivate) else { return }
@@ -410,6 +450,12 @@ final class SelectionSession: ObservableObject {
                 await refresh.value
                 if !refresh.isCancelled { self?.confirm(action: action, command: command) }
             }
+            return
+        }
+        if multiArea {
+            guard command == nil, action == nil, canInspect else { return }
+            if hasArea { collect() }
+            finishBatch()
             return
         }
         if scope == .window {
@@ -559,6 +605,11 @@ final class SelectionView: NSView {
         }
         if bar.frame.origin != origin { bar.setFrameOrigin(origin) }
     }
+    func clearArea() {
+        savedArea = .zero
+        draftEditor = nil
+        reset()
+    }
     func suspendArea() {
         loupe?.isHidden = true
         if session?.scope == .area { savedArea = drag?.initial ?? selection }
@@ -683,7 +734,10 @@ final class SelectionView: NSView {
         if case .fresh = drag.kind, session.mode == .shot, session.instantShot,
             !event.modifierFlags.contains(.shift), valid,
             session.inlineEditor == nil {
-            session.confirm()
+            if session.multiArea {
+                bar?.isHidden = false
+                session.collect()
+            } else { session.confirm() }
             return
         }
         session.updateArea(selection)
@@ -708,7 +762,13 @@ final class SelectionView: NSView {
         loupe?.show(frame, at: cursorPoint, in: bounds)
     }
     func handleCommand(_ event: NSEvent) -> Bool {
-        guard let session, let model = session.inlineEditor, model.canvas?.isEditingText != true else { return false }
+        guard let session, session.inlineEditor?.canvas?.isEditingText != true else { return false }
+        if session.multiArea && !session.hasArea && event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command,
+            event.charactersIgnoringModifiers == "z" {
+            session.removeLastRegion()
+            return true
+        }
+        guard let model = session.inlineEditor else { return false }
         let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
         switch (flags, event.charactersIgnoringModifiers?.lowercased()) {
         case (.command, "c"): session.confirm(action: .clipboard)
@@ -734,11 +794,15 @@ final class SelectionView: NSView {
                 let value = flags == .shift ? sample.rgb : sample.hex
                 try ClipboardRequest().write([value as NSString])
                 session.inspecting = false
-                if !session.hasArea && drag == nil { session.cancel() }
+                if !session.multiArea && !session.hasArea && drag == nil { session.cancel() }
             } catch { NSSound.beep() }
             return
         }
-        if session.inlineEditor != nil, drag == nil, !event.isARepeat,
+        if key == "b", session.canCollect, drag == nil, flags.isEmpty, !event.isARepeat {
+            session.collect()
+            return
+        }
+        if !session.multiArea, session.inlineEditor != nil, drag == nil, !event.isARepeat,
             flags.isEmpty, let command = SelectionCommand.allCases.first(where: { $0.key == key }) {
             session.confirm(command: command)
             return
@@ -810,11 +874,25 @@ final class SelectionView: NSView {
             NSColor.white.withAlphaComponent(0.008).setFill()
             bounds.fill(using: .copy)
         }
+        for (index, item) in session.collected.enumerated() where item.display == display.displayID {
+            let outline = NSBezierPath(rect: item.box.insetBy(dx: -1, dy: -1))
+            Theme.tint.setStroke()
+            outline.lineWidth = 2
+            outline.stroke()
+            let tag = CGRect(x: item.box.minX, y: item.box.minY, width: 22, height: 22)
+            Theme.tint.setFill()
+            NSBezierPath(ovalIn: tag).fill()
+            let label = NSAttributedString(string: String(index + 1), attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white])
+            label.draw(at: tag.center.offset(-label.size().width / 2, -label.size().height / 2))
+        }
         drawSelection(selection, within: bounds, knob: session.scope == .area ? 9 : 0)
         var label: String
         if session.scope == .area && selection.isEmpty {
             if session.inspecting {
                 label = tr("C 复制 HEX　⇧C 复制 RGB　Esc 退出取色")
+            } else if session.multiArea {
+                label = session.instantShot ? tr("拖动添加　⇧ 标注　回车完成　Esc 取消全部") : tr("框选后按 B 添加　回车完成　Esc 取消全部")
             } else if session.mode == .shot {
                 label = session.instantShot ? tr("拖动截图　⇧ 保留选区　空格切换窗口　Esc 取消") : tr("拖动选区　回车截图　空格切换窗口　Esc 取消")
                 if session.canInspect && bounds.width >= 720 { label += "　" + tr("Z 取色") }
@@ -865,7 +943,15 @@ struct CaptureBar: View {
                 SelectionTools(model: model, compact: availableWidth < 980)
                 Separator()
             }
-            if let quick = session.quickCommand, !session.reviewing {
+            if session.multiArea {
+                if session.reviewing {
+                    ToolButton(symbol: "rectangle.stack.badge.plus", title: tr("添加并继续框选　B")) { session.collect() }
+                } else {
+                    Label(Shortcut.multiArea.title, systemImage: "rectangle.stack.badge.plus")
+                    ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销上个选区　⌘Z")) { session.removeLastRegion() }
+                        .disabled(session.collected.isEmpty)
+                }
+            } else if let quick = session.quickCommand, !session.reviewing {
                 Image(systemName: quick.symbol)
             } else if session.shot.isPrivate {
                 Label(tr("隐私截图"), systemImage: "lock.shield")
@@ -889,8 +975,13 @@ struct CaptureBar: View {
                     active: systemAudio
                 ) { systemAudio.toggle() }
             }
-            if !session.shot.isPrivate && (session.quickCommand == nil || session.reviewing) {
+            if !session.multiArea && !session.shot.isPrivate && (session.quickCommand == nil || session.reviewing) {
                 Menu {
+                    if session.canCollect {
+                        Button { session.collect() } label: {
+                            Label(session.reviewing ? tr("添加并继续框选　B") : tr("连续框选　B"), systemImage: "rectangle.stack.badge.plus")
+                        }
+                    }
                     if session.inlineEditor != nil {
                         ForEach(SelectionCommand.allCases, id: \.self) { command in
                             Button { session.confirm(command: command) } label: {
@@ -929,7 +1020,7 @@ struct CaptureBar: View {
             Button { session.confirm() } label: {
                 Text(confirmTitle).lineLimit(1).frame(minWidth: 52, maxWidth: max(64, min(200, availableWidth - 420)))
             }.primaryAction(session.mode.isMovie ? .red : Theme.accent)
-                .disabled(session.scope == .area && !session.hasArea)
+                .disabled(session.scope == .area && !session.hasArea && session.collected.isEmpty)
         }.padding(9).floatingSurface(Capsule()).environment(\.appearsActive, true).preferredColorScheme(.light)
     }
     private var optionsTitle: String { session.reviewing ? tr("更多操作") : tr("捕捉选项与倒计时") }
@@ -995,6 +1086,7 @@ struct CaptureBar: View {
     }
 
     private var confirmTitle: String {
+        if session.multiArea { return tr("完成（%ld）", session.batchCount) }
         if let quick = session.quickCommand { return quick.title }
         if session.shot.isPrivate { return tr("核对遮挡") }
         if session.mode.isMovie { return tr("开始录制") }

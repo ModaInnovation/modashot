@@ -64,6 +64,9 @@ final class ScreenshotSettings: ObservableObject {
     @Published var generalPageID = UUID()
     static let durations = [3, 5, 10, 15, 30, 0]
     let defaults: UserDefaults
+    @Published var drafts: DraftLimits {
+        didSet { defaults.set(try? JSONEncoder().encode(drafts), forKey: "draftLimits") }
+    }
     @Published var output: OutputPreferences {
         didSet { defaults.set(try? JSONEncoder().encode(output), forKey: "outputPreferences") }
     }
@@ -211,6 +214,9 @@ final class ScreenshotSettings: ObservableObject {
             defaults.data(forKey: "workflows").flatMap {
                 try? JSONDecoder().decode([String: ScreenshotAction].self, from: $0)
             } ?? [:]
+        drafts = defaults.data(forKey: "draftLimits").flatMap {
+            try? JSONDecoder().decode(DraftLimits.self, from: $0)
+        } ?? DraftLimits()
         output =
             defaults.data(forKey: "outputPreferences").flatMap {
                 try? JSONDecoder().decode(OutputPreferences.self, from: $0)
@@ -564,6 +570,7 @@ struct ScreenshotSettingsView: View {
 }
 
 struct RecordingPreferences: View {
+    @AppStorage("recordingPreview") private var recordingPreview = true
     @AppStorage("mic") private var mic = false
     @AppStorage("systemAudio") private var systemAudio = false
     @AppStorage("hideCursor") private var hideCursor = false
@@ -575,6 +582,12 @@ struct RecordingPreferences: View {
 
     var body: some View {
         Form {
+            Section {
+                Picker(tr("录制结束后"), selection: $recordingPreview) {
+                    Text(tr("预览浮窗")).tag(true)
+                    Text(tr("打开编辑器")).tag(false)
+                }.pickerStyle(.segmented)
+            }
             Section(tr("视频")) {
                 RecordingQuality(gif: false, fps: $videoFPS, size: $videoSize)
                 Toggle(tr("录制麦克风"), isOn: $mic)
