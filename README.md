@@ -1,118 +1,118 @@
-# modaShot
+<h1 align="center">
+  <img src="https://modainnovation.com/modashot/icon.png" width="80" alt=""><br>
+  modaShot
+</h1>
 
-modaShot 是一款为 Apple 芯片 Mac 设计的原生菜单栏截图和录屏工具，使用 Swift、AppKit、SwiftUI、ScreenCaptureKit 和 Vision 构建。
+<p align="center">
+  <strong>Native screenshots and screen recording for Mac</strong><br>
+  Apple silicon · macOS 15 or later · Free and open source
+</p>
 
-[![观看 modaShot 宣传片《Hold That.》，36 秒，720p](https://modainnovation.com/modashot/poster.jpg)](https://modainnovation.com/modashot#film)
+<p align="center">
+  <a href="https://modainnovation.com/modashot/download"><strong>Download for Mac</strong></a> ·
+  <a href="https://modainnovation.com/modashot">Try the interactive demo</a> ·
+  <a href="https://modainnovation.com/modashot#film">Watch the film (36s)</a> ·
+  <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
+</p>
 
-[产品路线图](ROADMAP.md) · [产品官网](https://modainnovation.com/modashot) · [播放宣传片（36 秒，720p）](https://modainnovation.com/modashot/hold-that.mp4) · [下载最新版](https://modainnovation.com/modashot/download)
+[![A frozen selection in modaShot with resize handles, an arrow and the inline annotation toolbar. Watch Hold That.](https://modainnovation.com/modashot/selection.webp)](https://modainnovation.com/modashot#film)
 
-## 功能
+To capture a menu that disappears when you click away, open it and press <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>A</kbd> to freeze the screen. Drag around the menu and hold <kbd>Shift</kbd> as you release the mouse. Resize the selection, draw an arrow and press <kbd>⌘</kbd> <kbd>C</kbd> to copy the annotated screenshot.
 
-- 截取区域、窗口或全屏，重复上次选区，也可以隐藏桌面图标。
-- 普通截图默认冻结画面，可保留临时弹窗。滚动截图、倒计时和录制使用实时画面。
-- 在「设置 → 截图」选择「保留选区」，或按住 ⇧ 松手，可直接标注、撤销、调整边界和交付。在同一次捕捉中切回区域可继续编辑。
-- 在「设置 → 截图」中选择快门、轻触、双音或系统提示音，也可以导入本地音频、调节音量和试听。导入的副本保存在本机，移除音效只删除副本。
-- 上、下、左、右四方向滚动截图，支持预览、暂停、撤销和微调接缝。框选后缓慢滚动，保留相邻画面的重叠区域。
-- 使用画笔、箭头、文字、序号和马赛克标注，保存背景预设，或将图片置顶参考。
-- 从浮窗复制文字、二维码内容或文件路径，批量处理最近截图。可在「最近捕捉」中搜索文字、来源应用和日期。
-- 从「隐私截图」进入本地遮挡核对。支持邮箱、长数字、IP 地址、常见凭据格式和自定义关键词。分享前请核对并补充遮挡。
-- 录制 GIF 和 MP4，支持暂停、续录与裁剪。视频支持麦克风与系统声音、电平指示和输入切换。异常退出后，可从「最近捕捉」找回有效片段。
-- 自定义全局快捷键、截图后的操作、浮窗位置、输出倍率、文件名和原图保留时间。
+[Install](#installation) · [Keyboard shortcuts](#keyboard-shortcuts) · [Build from source](#build-from-source) · [Roadmap (中文)](ROADMAP.md)
 
-## 选区操作
+## What you can do
 
-按 ⌃⌥A 开始区域截图。保留选区后，按 ⌘C 复制成图、⌘S 保存、回车执行默认操作。更多操作在选区工具栏的「…」菜单中。
+- **Capture up to six areas.** Choose **Capture Multiple Areas** to take several shots of the same frozen screen. Annotate each one, rearrange them and save separate files or stitch them into a row, column or numbered grid.
+- **Capture beyond the screen.** Scroll up or down through a conversation, or left or right across a spreadsheet. Preview each join, undo a step or adjust the alignment one pixel at a time.
+- **Review a design.** Measure gaps in source pixels, magnify a detail up to 4× or sample a color. Choose **Compare Images…** to drag a divider between two versions or overlay them and adjust the opacity.
+- **Copy text or pin a reference.** Read text and QR codes on your Mac. Keep a screenshot above other windows while you work, then adjust its zoom or opacity.
+- **Redact before sharing.** Private Capture suggests masks for email addresses, long numbers, IP addresses and your own keywords. Check the suggestions and drag to cover anything it missed before you copy or save.
+- **Record a walkthrough.** Capture an area, a window or the full screen as a GIF or MP4. Include microphone and system audio in MP4, pause between steps, trim the result and drag the clip into a conversation. You can also convert existing GIFs and MP4s.
+- **File a bug report.** In the editor, open the menu next to **Save** and choose **Create Markdown Issue Report…**. Add steps, expected behavior and the actual result. Copy the Markdown or export `report.md` alongside the annotated `screenshot.png`.
 
-| 按键 | 操作 |
+## Installation
+
+1. [Download the latest DMG](https://modainnovation.com/modashot/download), open it and drag **modaShot** to **Applications**. You can also get the DMG from [GitHub Releases](https://github.com/ModaInnovation/modashot/releases/latest).
+2. Open modaShot from **Applications**. The current release is self-signed and has not been notarized by Apple. If macOS blocks the first launch, open **System Settings → Privacy & Security** and choose **Open Anyway** for modaShot.
+3. On first capture, enable **modaShot** under **System Settings → Privacy & Security → Screen & System Audio Recording**. Reopen the app when prompted. Allow **Microphone** to record narration.
+
+modaShot runs in the menu bar. Choose **Open modaShot** to return to the quick actions window. All features are available without an account or subscription.
+
+The app checks for updates daily by default. Choose **Check for Updates** in the menu bar or **Settings → General** at any time. Follow the download in **Software Update**, then choose **Install and Relaunch**. Sparkle verifies the update signature before installation.
+
+## Keyboard shortcuts
+
+The default global shortcuts use <kbd>Control</kbd> + <kbd>Option</kbd>. Change them or assign shortcuts for actions such as **Capture Text** and **Capture and Pin** in **Settings → Shortcuts**.
+
+| Shortcut | Action |
 | --- | --- |
-| E、Q | 分别复制选区文字、二维码内容，识别在本机执行 |
-| I | 置顶成图，滚轮缩放、双击恢复初始大小 |
-| B | 将当前冻结选区加入连续框选，继续截下一张 |
-| U | 测量像素间距或宽高。按住 ⇧ 拖动可锁定水平或垂直方向 |
-| G | 框选局部放大，在标注样式中选择 2×、3× 或 4× |
-| D | 保留已有标注，进入隐私核对。确认后才输出遮挡图 |
-| Z | 在普通冻结区域截图中切换放大镜。指向目标像素，按 C 复制 HEX，按 ⇧C 复制 RGB |
-| 方向键、⇧ 方向键 | 移动选区或选中的标注，按住 ⇧ 加大移动步长 |
-| ⌥ 方向键、⇧⌥ 方向键 | 向外扩展或向内收缩对应的一条边 |
+| ⌃⌥A | Select an area. Press Space to switch to window capture. |
+| ⌃⌥G | Record a GIF. |
+| ⌃⌥V | Record an MP4 video. |
+| ⌃⌥P | Pause or resume recording. |
+| ⌃⌥S | Stop recording. |
 
-在「设置 → 快捷键」可为「框选复制文字」「框选并置顶」单独绑定全局快捷键。两种操作默认松手完成，按住 ⇧ 松手可先调整选区。选区内的文字提取、二维码、置顶和隐私核对均绕过普通截图的自动保存、复制原图和历史记录。截图完成后从浮窗置顶会沿用已有成图。
+### While selecting an area
 
-## 专业工具
+Hold <kbd>Shift</kbd> as you release the mouse to keep the selection open, or make **Keep Selection** the default in **Settings → Screenshot**.
 
-- 测量和局部放大可在保留选区和编辑器中直接使用。测量值采用原图像素。实时选区先显示放大框，截图完成后生成放大内容。放大范围内的马赛克同步遮挡。
-- 从菜单栏「双图对比…」选择两个文件，或在批量窗口勾选两张图后点「双图对比」。两图按像素比例左上对齐。拖动分界线查看差异，切到叠加模式调整透明度。每张预览的最长边限制为 3072 像素。
-- 在「设置 → 快捷键 → 捕捉方案」展开任一方案，设置名称、捕捉范围、截图后的操作和保存位置。冻结、松手截图、指针和桌面图标可单独覆盖全局偏好。旧版的三个区域截图工作流沿用原来的快捷键、交付方式和文件夹。
-- 在 macOS「快捷指令」中搜索「开始 modaShot 捕捉」，选择捕捉方式或方案编号。该动作启动交互式捕捉，选区确认后由 modaShot 执行交付。
-- 在编辑器点「保存」旁的下拉箭头，选择「生成 Markdown 问题报告…」。可复制正文，或将 report.md 和带标注的 screenshot.png 一起导出到新文件夹。报告只包含填写的内容和相对图片链接。
+| Key | Action |
+| --- | --- |
+| ⌘C / ⌘S / Return | Copy the annotated image, save it or run your default action. |
+| B | Add the current frozen selection to a batch and select another area. Return finishes the batch. |
+| E / Q | Copy recognized text or the contents of a QR code. |
+| I | Pin the image above other windows. |
+| U | Measure a distance or rectangle. Hold Shift to constrain the line horizontally or vertically. |
+| G | Magnify a region at 2×, 3× or 4×. |
+| D | Review the annotated image for sensitive information. |
+| Z | Toggle the pixel loupe on a frozen area capture. Use C to copy HEX or ⇧C to copy RGB. |
+| Arrow keys | Move the selection or selected annotation. Hold Shift for larger steps. |
+| ⌥ + arrow / ⇧⌥ + arrow | Expand or shrink the corresponding edge. |
 
-## 连续框选与批量交付
+## Set up your workflow
 
-从菜单栏或启动窗口选择「连续框选」，也可在「设置 → 快捷键」绑定快捷键。每块屏幕只冻结一次，沿用桌面图标和指针设置。默认拖动松手就添加一张。按住 ⇧ 松手或启用「保留选区」后，可以先调整范围、添加标注，再按 B 添加。没有正在编辑的选区时，⌘Z 撤回上一张。
+**Screenshot.** Send a capture to the clipboard, a folder, the editor or a floating preview. Choose the preview corner, enable **Hide desktop icons during capture**, include the pointer or import your own shutter sound. Screen freezing is on by default. You can reframe a frozen area for 30 seconds after capture.
 
-按回车完成整组，选满 6 张自动打开批量窗口。取消整组会丢弃本次选区。确认后可排序、勾选、复制文件、拖出，或保存到新建的 modaShot 文件夹。拼接支持横向、纵向、网格，可调整间距和自动编号。编号位于截图上方。连续框选单独交付，跳过普通截图的自动复制、自动保存和跨次原图历史。
+**General.** Choose English, Simplified Chinese or the system language. Turn on **Remember styles for each tool** to keep colors, stroke widths and fonts. **Reset All Tool Styles…** restores the defaults for future annotations.
 
-## 录制与转换
+**Shortcuts → Capture Plans.** Give each of three plans a name, shortcut, capture mode and destination. A plan can override the default freeze, mouse release, pointer and desktop icon settings. In Apple Shortcuts, search for **Start modaShot Capture** to launch a capture mode or a plan.
 
-录制结束后默认显示浮窗。点画面播放或暂停，选择 GIF 或 MP4 后可复制、拖出或保存。点裁剪图标打开时间轴，⌘C 复制选定片段，⌘S 导出。复制和拖出生成的临时文件保留到退出。可在「设置 → 录制」改为直接打开编辑器。
+## Privacy and storage
 
-从菜单栏选择「转换 GIF 或 MP4…」可以处理已有文件。视频转 GIF 使用录制设置中的 GIF 帧率和最长边上限，输出无声。GIF 转 MP4 保留帧间隔，以白色填充透明区域，最长边上限为 3840 像素。
+- **Private Capture** processes the original in memory and skips history, drafts and automatic saves. Only the result you confirm is copied or saved. Text recognition and QR decoding run on your Mac.
+- **Recent Captures** lets you search screenshots by text, source app or date. By default, original screenshots stay in history for the current session. Change retention in **Settings → Output**.
+- **Editing Drafts** is opt-in. Keep originals and editable annotations, including reversible masks, locally for 1, 7 or 30 days. Set a storage limit in **Settings → Output**. Turning drafts off clears saved drafts.
+- **Recordings** are stored locally. After an interruption, check **Recent Captures** for recoverable clips. Manage exported recordings in **Settings → Recording**.
 
-## 编辑草稿
+## Build from source
 
-在「设置 → 输出 → 编辑草稿」选择保留 1、7 或 30 天和空间上限。默认关闭。开启后，已编辑截图的原图、可撤销的遮挡、标注、裁剪和背景保存在本机，可从菜单栏「编辑草稿」继续编辑。关闭会清除持久草稿。隐私截图及选区的隐私核对均绕过草稿。
-
-## 安装与更新
-
-从 [官网](https://modainnovation.com/modashot) 下载适用于 Apple 芯片的 DMG，将应用拖入「应用程序」后启动。当前提供本机自签名构建，尚未通过 Apple 公证。
-
-手动启动会打开快速操作窗口，可直接截图、录制或打开图片标注。关闭窗口后，点菜单栏的「打开 modaShot」可再次打开。
-
-应用默认每天检测一次新版本。菜单栏和「设置 → 通用」中的「检测更新」可随时手动触发。关闭自动检测后仍可手动检查。检测结果和下载进度显示在「通用 → 软件更新」。选择「安装并重启」后，Sparkle 会验证签名、安装并重新启动应用。
-
-## 本机构建
-
-运行需要 Apple 芯片和 macOS 15 或更新版本。构建需要带 macOS 26 或更新 SDK 的 Xcode 或 Command Line Tools。注册系统快捷指令需要完整 Xcode。构建和测试脚本首次运行时会下载 Sparkle 2.11.0，并核对 SHA-256。
-
-在[项目仓库](https://modainnovation.com/modashot/github)的「Code」菜单复制克隆地址。克隆完成后，在仓库根目录运行以下命令。
+modaShot uses Swift, AppKit, SwiftUI, ScreenCaptureKit, Vision and AVFoundation. Install Xcode or Command Line Tools with the macOS 26 SDK or later. Registering the Apple Shortcuts action requires full Xcode.
 
 ```bash
+git clone https://github.com/ModaInnovation/modashot.git
+cd modashot
 ./setup-signing.sh
 ./build.sh
 ```
 
-首次运行 `setup-signing.sh` 会创建本机专用的自签名证书和钥匙串。后续构建直接运行 `./build.sh` 即可。安装包和应用位于 `.build/release/`。打开 DMG，将 modaShot 拖入「应用程序」，启动后可从菜单栏进入设置。
+Run `./setup-signing.sh` once to create a local signing identity. Subsequent builds need only `./build.sh`. The app and DMG go to `.build/release/` by default. Build and test scripts download Sparkle 2.11.0 on first use and verify its SHA-256 checksum.
 
-签名目录默认为 `~/Library/Application Support/modaShot/Signing`，包含私钥所在的钥匙串及解锁材料，请仅保留在本机。也可以通过 `MODASHOT_SIGNING_DIR` 指定目录，两条脚本应使用同一路径。设置 `MODASHOT_SIGN_IDENTITY` 后，构建脚本会改用指定的签名身份并启用强化运行时和时间戳。
+Run `./Tests/run.sh` in a graphical Mac session for the desktop tests, or `./Tests/run.sh --ci` for the CI suite. Test output defaults to `.build/tests/`.
 
-## 发布更新
+<details>
+<summary>Signing and release workflow for maintainers</summary>
 
-每次推送分支或提交 PR 时，GitHub Actions 在 Apple 芯片 Mac 上并行运行 `Tests/run.sh --ci` 和编译应用，再用临时证书验证打包。主分支检查通过后，工作流保留签名前的可执行文件 7 天。从已推送到 `main` 的提交创建正式版本标签，例如：
+Keep the signing keychain and its unlock material local. The default directory is `~/Library/Application Support/modaShot/Signing`. To change it, set `MODASHOT_SIGNING_DIR` for both scripts. Set `MODASHOT_SIGN_IDENTITY` to use an existing identity with the hardened runtime and timestamping.
 
-```bash
-git tag v0.8.2
-git push origin v0.8.2
-```
+The [macOS workflow](.github/workflows/macos.yml) tests and compiles in parallel on Apple silicon, then verifies packaging with a temporary certificate. Successful pushes to `main` retain the unsigned executable for seven days.
 
-标签使用递增的 `v主版本.次版本.修订号`。发版时只复用同一仓库、同一提交已通过主分支检查的程序，并核对归档的 SHA-256。产物缺失、过期或校验失败时，在当前跑机重新测试和编译。在 Actions 的 macOS 工作流中手动选择主分支运行，可以用临时证书演练这个流程。
+To publish from the upstream repository, push a new `vMAJOR.MINOR.PATCH` tag on a commit that has passed CI on `main`. The release job verifies the matching build artifact or reruns tests and compilation. It increments the build number from the latest appcast and verifies the DMG and `appcast.xml` checksums before publishing the draft release.
 
-工作流在构建目录写入标签版本号，读取最新 Release 的 `appcast.xml` 并递增构建号。签名和校验通过后，工作流将 DMG 与更新清单上传到草稿，核对两个文件的 SHA-256 后发布为最新版。上传中断时可重新运行失败任务。
+The `macos-release` environment is restricted to release tags. It uses `MODASHOT_KEYCHAIN_BASE64`, `MODASHOT_KEYCHAIN_PASSWORD` and `SPARKLE_PRIVATE_KEY`. Independent distributions need their own update feed (`SUFeedURL`) and public key (`SUPublicEDKey`) before the first build.
 
-仓库的 `macos-release` 环境仅允许版本标签部署。需要配置三个环境密钥：
+</details>
 
-- `MODASHOT_KEYCHAIN_BASE64` 为专用签名钥匙串的 Base64 编码。
-- `MODASHOT_KEYCHAIN_PASSWORD` 为该钥匙串的解锁密码。
-- `SPARKLE_PRIVATE_KEY` 为与应用内置公钥配对的 Base64 编码 Ed25519 种子。
-
-本地手动发版时递增两个版本字段，构建后运行 `bash Scripts/appcast.sh`。独立发行的分支需在首次构建前配置自己的 `SUFeedURL` 与 `SUPublicEDKey`。
-
-## 权限与数据
-
-首次截图或录屏时，在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中启用 modaShot。录制旁白还需要麦克风权限。OCR 在本机运行。普通截图的原图历史默认仅保留本次运行的内容，可在「设置 → 输出」中调整。冻结区域截图可在 30 秒内重新调整范围，此功能可在「设置 → 截图」关闭。隐私截图的原图仅在内存处理，确认后才输出。录制片段存放在本机应用支持目录，可在「设置 → 录制」查看和清理已导出片段。
-
-## 测试
-
-在有图形桌面的 Mac 上运行 `./Tests/run.sh`。测试使用专用窗口验证截图、四向拼接、隐私遮挡、OCR、标注、快捷键、片段恢复、GIF 和视频导出。测试产物默认写入 `.build/tests/`。
-
-## 许可证
+## License
 
 [Apache License 2.0](LICENSE)
