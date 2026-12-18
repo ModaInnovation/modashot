@@ -349,7 +349,19 @@ struct Artwork {
         }
         context.translateBy(x: edits.displacement.x, y: edits.displacement.y)
         context.drawUpright(source, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))
-        for mark in edits.marks { draw(mark, in: context, mosaicCache: mosaicCache) }
+        drawMarks(in: context, mosaicCache: mosaicCache)
+    }
+
+    func drawMarks(in context: CGContext, mosaicCache: NSCache<NSString, CGImage>?, livePreview: Bool = false) {
+        for mark in edits.marks {
+            if livePreview && mark.tool == .mosaic {
+                // 实时和倒计时模式在快门触发后才有像素可采样。
+                context.setFillColor(NSColor(hex: 0x252830).cgColor)
+                context.fill(CGRect(mark.a, mark.b))
+            } else {
+                draw(mark, in: context, mosaicCache: mosaicCache)
+            }
+        }
     }
 
     private func draw(_ mark: Mark, in g: CGContext, mosaicCache: NSCache<NSString, CGImage>?) {

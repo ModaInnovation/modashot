@@ -152,7 +152,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         NotificationCenter.default.addObserver(
             self, selector: #selector(systemLocaleChanged), name: NSLocale.currentLocaleDidChangeNotification,
             object: nil)
-        buildEditMenu()
+        buildMainMenu()
         keys.start()
         Task {
             let clips = await recordings.recover()
@@ -174,7 +174,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     @objc private func systemLocaleChanged() { AppLocale.shared.refresh() }
 
     @objc private func refreshLanguage() {
-        buildEditMenu()
+        buildMainMenu()
         updateStatus()
         settingsWindow?.title = tr("modaShot 设置")
         libraryWindow?.title = tr("搜索截图")
@@ -182,8 +182,17 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         for window in windows { window.configureToolbar() }
     }
 
-    private func buildEditMenu() {
+    private func buildMainMenu() {
         let menuBar = NSMenu()
+        let appMenu = NSMenu(title: "modaShot")
+        menuBar.addItem(withTitle: appMenu.title, action: nil, keyEquivalent: "").submenu = appMenu
+        let preferences = MenuAction(tr("设置…")) { [weak self] in self?.showSettings() }
+        preferences.keyEquivalent = ","
+        appMenu.addItem(preferences)
+        appMenu.addItem(MenuAction(tr("检测更新")) { [weak self] in self?.showUpdates() })
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: tr("隐藏 modaShot"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: tr("退出 modaShot"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let editItem = NSMenuItem(title: tr("编辑"), action: nil, keyEquivalent: "")
         let edit = NSMenu(title: tr("编辑"))
         for (name, action, key) in [
@@ -309,14 +318,21 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         menu.addItem(.separator())
         item(tr("退出 modaShot"), "power") { NSApp.terminate(nil) }
     }
+    func presentWindow(_ window: NSWindow) {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+            buildMainMenu()
+        }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
     func showStart() {
         guard recorder == nil, selection == nil, loading == nil else { return }
         let window = startWindow ?? StartWindow(studio: self)
         startWindow = window
         window.delegate = self
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        presentWindow(window)
     }
     func showUpdates() {
         showSettings()
@@ -329,18 +345,14 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         let window = settingsWindow ?? SettingsWindow(settings: settings, keys: keys)
         window.delegate = self
         settingsWindow = window
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        presentWindow(window)
     }
     func showShortcuts() {
         showSettings()
         settingsWindow?.select(.shortcuts)
     }
     private func showPrivacyWindow() {
-        NSApp.activate(ignoringOtherApps: true)
-        privacyWindow?.deminiaturize(nil)
-        privacyWindow?.makeKeyAndOrderFront(nil)
+        if let privacyWindow { presentWindow(privacyWindow) }
     }
     func handle(_ key: Shortcut, pasteboard: NSPasteboard = .general) {
         if privacyWindow != nil { showPrivacyWindow(); return }
@@ -379,7 +391,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     func shortcuts() {
         let alert = NSAlert()
         alert.messageText = tr("modaShot　快捷键")
-        let selectionHelp = settings.instantShot ? tr("截图时松手即可完成，按住 ⇧ 松手可微调。") : tr("拖动选区后可微调，按回车截图。")
+        let selectionHelp = settings.instantShot ? tr("截图时松手即可完成，按住 ⇧ 松手可微调。") : tr("可直接在选区内标注，按回车完成。")
         let keySummary = Shortcut.allCases.map { key in
             key.title + "　" + (keys.bindings[key] == nil ? tr("未设置") : keys.hint(key))
         }.joined(separator: "\n")
@@ -409,8 +421,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private func bringBack() {
         if recorder != nil || loading != nil || selection != nil { return }
         if let window = windows.last {
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
+            presentWindow(window)
         } else if settingsWindow != nil {
             showSettings()
         } else {
@@ -443,8 +454,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         win.delegate = self
         startWindow?.close()
         windows.append(win)
-        NSApp.activate(ignoringOtherApps: true)
-        win.makeKeyAndOrderFront(nil)
+        presentWindow(win)
         if let canvas = editor?.canvas { win.makeFirstResponder(canvas) }
         didOpen = true
     }
@@ -458,6 +468,12 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         return true
     }
     func windowWillClose(_ notification: Notification) {
+        // 快速操作窗口可能在同一轮事件里交接给设置或编辑器。
+        DispatchQueue.main.async { [weak self] in
+            guard let self, startWindow == nil, settingsWindow == nil, windows.isEmpty,
+                libraryWindow == nil, batchWindow == nil, privacyWindow == nil else { return }
+            NSApp.setActivationPolicy(.accessory)
+        }
         if let window = notification.object as? NSWindow, window === privacyWindow {
             window.contentViewController = nil
             privacyWindow = nil
@@ -494,14 +510,15 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         win.clip = nil
     }
     private func updateHistory(_ limits: OutputPreferences, adding item: SavedShot? = nil, source: URL? = nil,
-        preview: CGImage? = nil) {
+        preview: CGImage? = nil, annotatedPNG: Task<Data, Error>? = nil) {
         let preceding = historyWrite
         savingScreenshots += 1
         historyWrite = Task {
             defer { savingScreenshots -= 1 }
             await preceding?.value
             do {
-                let kept = try await store.update(limits, adding: item, source: source, preview: preview)
+                let rendered = try await annotatedPNG?.value
+                let kept = try await store.update(limits, adding: item, source: source, preview: preview, rendered: rendered)
                 removePrunedHistory(kept)
             } catch { self.error(error) }
         }
@@ -548,9 +565,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                 win.editor?.canvas?.finishEditing()
                 win.editor?.rangeAction = .reframe
             }
-            if win.isMiniaturized { win.deminiaturize(nil) }
-            NSApp.activate(ignoringOtherApps: true)
-            win.makeKeyAndOrderFront(nil)
+            presentWindow(win)
             return
         }
         guard openRequests.insert(entry.id).inserted else { return }
@@ -610,7 +625,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
 
     private func addImage(
         _ image: CGImage, name: String, exampleURL: URL? = nil, capture: (NSScreen, ShotOptions)? = nil,
-        scale: CGFloat = 1, edits: Edits? = nil, source: CaptureSource? = nil
+        scale: CGFloat = 1, edits: Edits? = nil, source: CaptureSource? = nil, rendered: CGImage? = nil
     ) {
         let file = exampleURL ?? sessionURL.appendingPathComponent(UUID().uuidString + ".png")
         let photo = PhotoEntry(name: name, source: image, example: exampleURL != nil, url: file,
@@ -626,20 +641,23 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             }
         }
         var png: Task<Data, Error>?
+        let keep = capture != nil && settings.output.days > 0
         if let (screen, shot) = capture {
+            let output = rendered ?? image
             // 原始分辨率的 PNG 在剪贴板、自动保存和历史之间只编码一次。
             let nativeCopy = shot.action.copies && (!settings.output.copyAtOne || scale == 1)
             let nativeSave = shot.action.saves && settings.format.type == .png && (!settings.output.saveAtOne || scale == 1)
-            if nativeCopy || nativeSave { png = ImageActions.encodePNG(Artwork(image)) }
-            presentScreenshot(entry, image: image, screen: screen, action: shot.action, folder: shot.folder, png: png)
+            if nativeCopy || nativeSave || (rendered != nil && keep) { png = ImageActions.encodePNG(Artwork(output)) }
+            presentScreenshot(entry, image: output, screen: screen, action: shot.action, folder: shot.folder, png: png)
         } else {
             reopen(entry)
         }
         let date = photo.date
-        let keep = capture != nil && settings.output.days > 0
         if keep { savingScreenshots += 1 }
         let size = CGSize(width: image.width, height: image.height)
-        photo.archive(png: png) { [self] success in
+        // 本次会话保留可重编的矢量标注。跨次历史、预览和交付使用同一张成图。
+        let annotatedPNG = rendered == nil ? nil : png
+        photo.archive(png: rendered == nil ? png : nil) { [self] success in
             guard keep else { return }
             defer { savingScreenshots -= 1 }
             guard success, settings.output.days > 0 else { return }
@@ -647,7 +665,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                 let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
                 let saved = SavedShot(id: entry.id, name: name, date: date, size: size, scale: scale, bytes: bytes,
                     sourceApp: photo.sourceApp)
-                updateHistory(settings.output, adding: saved, source: file, preview: photo.archivePreview)
+                updateHistory(settings.output, adding: saved, source: file, preview: photo.archivePreview,
+                    annotatedPNG: annotatedPNG)
             } catch { self.error(error) }
         }
     }
@@ -829,19 +848,21 @@ extension Studio {
             permission(mic: false)
             return
         }
-        startWindow?.close()
-        libraryWindow?.close()
-        batchWindow?.close()
         if shortcut == .privateShot { recall.clear() }
-        for card in previews { card.panel?.orderOut(nil) }
         keys.cancel()
         previousApp = NSWorkspace.shared.frontmostApplication
-        restoreSettings = settingsWindow?.isVisible == true && settingsWindow?.isMiniaturized == false
-        if restoreSettings { settingsWindow?.orderOut(nil) }
-        hiddenWindows = windows.filter { $0.isVisible && !$0.isMiniaturized }
-        for window in hiddenWindows {
-            window.clip?.pause()
-            window.orderOut(nil)
+        if mode.isMovie || scroll != nil {
+            startWindow?.close()
+            libraryWindow?.close()
+            batchWindow?.close()
+            for card in previews { card.panel?.orderOut(nil) }
+            restoreSettings = settingsWindow?.isVisible == true && settingsWindow?.isMiniaturized == false
+            if restoreSettings { settingsWindow?.orderOut(nil) }
+            hiddenWindows = windows.filter { $0.isVisible && !$0.isMiniaturized }
+            for window in hiddenWindows {
+                window.clip?.pause()
+                window.orderOut(nil)
+            }
         }
         loading = Task {
             do {
@@ -947,13 +968,23 @@ extension Studio {
         }
     }
     func completeScreenshot(_ image: CGImage, shot: ShotOptions, screen: NSScreen, scale: CGFloat,
-        source: CaptureSource? = nil) {
+        source: CaptureSource? = nil) async throws {
         if shot.isPrivate {
             showPrivacy(image, scale: scale)
             return
         }
+        var rendered: CGImage?
+        if let annotations = shot.annotations {
+            rendered = try await Task.detached(priority: .userInitiated) {
+                var artwork = Artwork(image)
+                artwork.edits = annotations
+                return try artwork.render()
+            }.value
+            try Task.checkCancellation()
+        }
         if let region = source?.region, let id = screen.displayID { lastRegion = (id, region) }
-        addImage(image, name: settings.fileName(tr("截屏")), capture: (screen, shot), scale: scale, source: source)
+        addImage(image, name: settings.fileName(tr("截屏")), capture: (screen, shot), scale: scale,
+            edits: shot.annotations, source: source, rendered: rendered)
     }
 
     private func capture(_ mode: Mode, source: CaptureSource, screen: NSScreen, delay: Int, shot: ShotOptions) {
@@ -988,10 +1019,10 @@ extension Studio {
                     }
                     try Task.checkCancellation()
                     settings.playCaptureSound()
+                    try await completeScreenshot(image, shot: shot, screen: screen, scale: CGFloat(source.filter.pointPixelScale),
+                        source: source)
                     loading = nil
                     restoreWindows()
-                    completeScreenshot(image, shot: shot, screen: screen, scale: CGFloat(source.filter.pointPixelScale),
-                        source: source)
                 } else {
                     let name = settings.fileName(mode == .gif ? tr("动图") : tr("录屏"))
                     let folder = try recordings.create(name: name, mode: mode, fps: options.fps)

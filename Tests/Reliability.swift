@@ -130,6 +130,14 @@ extension Smoke {
         try files.removeItem(at: store.path(shot.id))
         try store.load()
         try check(store.shots.isEmpty && !files.fileExists(atPath: preview.path), "缺失原图仍保留了缩略图。")
+        var artwork = Artwork(source)
+        var ink = Ink(.mosaic)
+        ink.fill = true
+        artwork.edits.marks = [Mark(tool: .mosaic, a: .zero, b: CGPoint(x: 36, y: 36), ink: ink)]
+        let output = try await ImageActions.encodePNG(artwork).value
+        try store.retain(shot, source: file, limits: limits, rendered: output)
+        try check(try Data(contentsOf: store.path(shot.id)) == output && store.shots.first?.bytes == output.count
+            && Data(contentsOf: file) != output, "持久历史丢失遮挡，或覆盖了会话原图。")
     }
 
     @MainActor static func checkSharedPNG(_ source: CGImage) async throws {
@@ -212,7 +220,7 @@ extension Smoke {
         studio.recall.keep(origin, region: CGRect(x: 0, y: 0, width: 200, height: 200), for: UUID())
         var shot = ShotOptions(action: studio.settings.action, includeCursor: false, hideDesktopIcons: true)
         shot.isPrivate = true
-        studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
+        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
         guard let review = studio.privacy, let panel = studio.privacyWindow else { throw ShotError("未打开隐私核对。") }
         for _ in 0..<160 where review.scanning { try await Task.sleep(for: .milliseconds(50)) }
         try check(!review.scanning && !review.masks.isEmpty, "没有自动检测到遮挡内容。")
@@ -229,7 +237,15 @@ extension Smoke {
         shot.isPrivate = false
         shot.sourceApp = "Browser"
         shot.action = .preview
-        studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
+        var annotated = Artwork(sample)
+        annotated.edits.marks = [Mark(tool: .rect, a: CGPoint(x: 12, y: 30), b: CGPoint(x: 230, y: 165), ink: Ink(.rect))]
+        shot.annotations = annotated.edits
+        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
+        guard let preview = studio.preview else { throw ShotError("未显示标注结果。") }
+        let expected = try await ImageActions.encodePNG(annotated).value
+        let actual = try await ImageActions.encodePNG(Artwork(preview.image)).value
+        try check(expected == actual && studio.lastScreenshot?.screenshot?.edits == annotated.edits,
+            "浮窗未显示标注，或重新编辑时丢失矢量图层。")
         studio.showLibrary()
         try await Task.sleep(for: .milliseconds(620))
         guard let library = studio.libraryWindow else { throw ShotError("搜索窗口未显示。") }

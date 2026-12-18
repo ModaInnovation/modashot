@@ -109,19 +109,26 @@ final class ShotStore {
             throw error
         }
     }
-    func retain(_ item: SavedShot, source: URL, limits: OutputPreferences, preview: CGImage? = nil) throws {
-        guard limits.days > 0, item.bytes <= limits.megabytes * 1_048_576 else { return }
+    func retain(_ item: SavedShot, source: URL, limits: OutputPreferences, preview: CGImage? = nil,
+        rendered: Data? = nil) throws {
+        let bytes = rendered?.count ?? item.bytes
+        guard limits.days > 0, bytes <= limits.megabytes * 1_048_576 else { return }
         try files.createDirectory(
             at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let target = path(item.id)
-        try files.linkItem(at: source, to: target)
-        var saved = item
+        if let rendered {
+            try rendered.write(to: target, options: .atomic)
+        } else {
+            try files.linkItem(at: source, to: target)
+        }
+        var saved = SavedShot(id: item.id, name: item.name, date: item.date, size: item.size,
+            scale: item.scale, bytes: bytes, sourceApp: item.sourceApp)
         let thumbnail = previewPath(item.id)
         if let preview {
             do {
                 try Artwork.write(preview, to: thumbnail)
                 let count = try ExportSize.bytes(thumbnail)
-                if count <= limits.megabytes * 1_048_576 - item.bytes {
+                if count <= limits.megabytes * 1_048_576 - bytes {
                     saved.previewBytes = count
                 } else { try? files.removeItem(at: thumbnail) }
             } catch { try? files.removeItem(at: thumbnail) }
@@ -186,10 +193,10 @@ actor HistoryStorage {
         try? store.addPreview(image, id: id, limits: limits)
     }
     func update(_ limits: OutputPreferences, adding item: SavedShot? = nil, source: URL? = nil,
-        preview: CGImage? = nil) throws -> Set<UUID> {
+        preview: CGImage? = nil, rendered: Data? = nil) throws -> Set<UUID> {
         try load()
         if let item, let source {
-            try store.retain(item, source: source, limits: limits, preview: preview)
+            try store.retain(item, source: source, limits: limits, preview: preview, rendered: rendered)
         } else { try store.prune(limits) }
         return Set(store.shots.map(\.id))
     }

@@ -215,6 +215,7 @@ struct EditorView: View {
 
 struct Inspector: View {
     @ObservedObject var model: EditorModel
+    var inline = false
     var tool: DrawingTool { model.activeTool }
     func change<T>(_ key: WritableKeyPath<Ink, T>, _ value: T, slider: Bool = false) {
         var ink = model.ink
@@ -279,11 +280,13 @@ struct Inspector: View {
             HStack {
                 Text(tr("颜色"))
                 Spacer()
-                Button {
-                    NSColorSampler().show { color in if let color { change(\.color, color) } }
-                } label: {
-                    Image(systemName: "eyedropper").font(.system(size: 14))
-                }.buttonStyle(.plain).help(tr("从屏幕取色"))
+                if !inline {
+                    Button {
+                        NSColorSampler().show { color in if let color { change(\.color, color) } }
+                    } label: {
+                        Image(systemName: "eyedropper").font(.system(size: 14))
+                    }.buttonStyle(.plain).help(tr("从屏幕取色"))
+                }
             }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: 6), spacing: 13) {
                 ForEach(Ink.palette.indices, id: \.self) { i in
@@ -301,15 +304,17 @@ struct Inspector: View {
                     }.buttonStyle(.plain).accessibilityLabel(
                         [tr("红色"), tr("橙色"), tr("黄色"), tr("绿色"), tr("青色"), tr("蓝色"), tr("紫色"), tr("粉色"), tr("黑色"), tr("灰色"), tr("白色")][i])
                 }
-                ColorPicker(
-                    tr("自定义颜色"),
-                    selection: Binding(
-                        get: { Color(nsColor: model.ink.color) }, set: { change(\.color, NSColor($0)) }),
-                    supportsOpacity: false
-                ).labelsHidden().controlSize(.large).frame(width: 23, height: 23)
-                    .clipShape(Circle()).contentShape(Circle())
-                    .overlay(Circle().strokeBorder(Theme.spectrum, lineWidth: 4).allowsHitTesting(false))
-                    .help(tr("自定义颜色"))
+                if !inline {
+                    ColorPicker(
+                        tr("自定义颜色"),
+                        selection: Binding(
+                            get: { Color(nsColor: model.ink.color) }, set: { change(\.color, NSColor($0)) }),
+                        supportsOpacity: false
+                    ).labelsHidden().controlSize(.large).frame(width: 23, height: 23)
+                        .clipShape(Circle()).contentShape(Circle())
+                        .overlay(Circle().strokeBorder(Theme.spectrum, lineWidth: 4).allowsHitTesting(false))
+                        .help(tr("自定义颜色"))
+                }
             }.padding(.bottom, 4)
             Divider()
             if [.text, .number].contains(tool) {

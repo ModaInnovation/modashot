@@ -255,15 +255,17 @@ final class DrawingView: NSView, NSTextFieldDelegate {
     private var editing: (field: NSTextField, point: CGPoint, index: Int?)?
     private var cachedTool: DrawingTool?
     private let mosaicCache = NSCache<NSString, CGImage>()
+    private weak var capture: SelectionView?
 
-    init(model: EditorModel) {
+    init(model: EditorModel, capture: SelectionView? = nil) {
         self.model = model
+        self.capture = capture
         super.init(frame: .zero)
         mosaicCache.totalCostLimit = 4 * 1024 * 1024
         mosaicCache.countLimit = 64
         model.canvas = self
         wantsLayer = true
-        registerForDraggedTypes([.fileURL, .png, .tiff])
+        if capture == nil { registerForDraggedTypes([.fileURL, .png, .tiff]) }
     }
     required init?(coder: NSCoder) { nil }
     override func viewDidMoveToWindow() {
@@ -273,6 +275,11 @@ final class DrawingView: NSView, NSTextFieldDelegate {
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         refresh()
+    }
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        let moved = frame.origin != newOrigin
+        super.setFrameOrigin(newOrigin)
+        if moved && capture != nil { needsDisplay = true }
     }
     override func resetCursorRects() {
         let cursor: NSCursor =
@@ -284,13 +291,22 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         let inset = min(24, max(12, bounds.width * 0.018))
         return max(0.01, min((bounds.width - 2 * inset) / size.width, (bounds.height - 2 * inset) / size.height, 2))
     }
-    private var scale: CGFloat { model.zoom == 0 ? fit : model.zoom }
+    private var scale: CGFloat {
+        if capture != nil { return 1 / model.sourceScale }
+        return model.zoom == 0 ? fit : model.zoom
+    }
+    // 选区只改变可见范围。标注和撤销记录始终使用显示器左上角为原点的像素坐标。
+    private var drawingBounds: CGRect {
+        if capture != nil { return frame.applying(CGAffineTransform(scaleX: model.sourceScale, y: model.sourceScale)) }
+        return model.edits.crop
+    }
     private var artworkRect: CGRect {
         let w = model.edits.output.width * scale
         let h = model.edits.output.height * scale
         return CGRect(x: (bounds.width - w) / 2 + pan.x, y: (bounds.height - h) / 2 + pan.y, width: w, height: h)
     }
     private var imageOffset: CGPoint {
+        if capture != nil { return CGPoint(x: -frame.minX, y: -frame.minY) }
         let d = model.edits.displacement
         return artworkRect.origin.offset(d.x * scale, d.y * scale)
     }
@@ -308,6 +324,8 @@ final class DrawingView: NSView, NSTextFieldDelegate {
             cachedTool = model.tool
             window?.invalidateCursorRects(for: self)
         }
+        needsDisplay = true
+        guard capture == nil else { return }
         if model.zoom == 0 { pan = .zero }
         let maxX = max(0, (artworkRect.width - bounds.width) / 2 + 12)
         let maxY = max(0, (artworkRect.height - bounds.height) / 2 + 12)
@@ -317,10 +335,12 @@ final class DrawingView: NSView, NSTextFieldDelegate {
                 if let self, self.model.fitted != self.fit { self.model.fitted = self.fit }
             }
         }
+    }
+    func refreshCapture() {
+        mosaicCache.removeAllObjects()
         needsDisplay = true
     }
-    override func draw(_ dirtyRect: NSRect) {
-        guard let g = NSGraphicsContext.current?.cgContext else { return }
+    private func drawWorkspace(_ dirtyRect: NSRect, in g: CGContext) {
         Theme.workspace.setFill()
         dirtyRect.fill()
         let r = artworkRect
@@ -334,10 +354,19 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         g.addPath(shape)
         g.fillPath()
         g.restoreGState()
-        g.saveGState()
         g.addPath(shape)
         g.clip()
         g.translateBy(x: r.minX, y: r.minY)
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let g = NSGraphicsContext.current?.cgContext else { return }
+        g.saveGState()
+        if capture != nil {
+            g.clear(dirtyRect)
+            g.translateBy(x: imageOffset.x, y: imageOffset.y)
+        } else {
+            drawWorkspace(dirtyRect, in: g)
+        }
         g.scaleBy(x: scale, y: scale)
         g.interpolationQuality = draft == nil ? .high : .medium
         var artwork = model.artwork
@@ -348,12 +377,34 @@ final class DrawingView: NSView, NSTextFieldDelegate {
                 artwork.edits.marks.append(draft)
             }
         }
-        artwork.draw(in: g, mosaicCache: mosaicCache)
+        if let capture {
+            if let frame = capture.session?.frame(for: capture.display) {
+                var frozen = Artwork(frame.image)
+                frozen.edits = artwork.edits
+                frozen.drawMarks(in: g, mosaicCache: mosaicCache)
+            } else {
+                artwork.drawMarks(in: g, mosaicCache: nil, livePreview: true)
+            }
+        } else {
+            artwork.draw(in: g, mosaicCache: mosaicCache)
+        }
         g.restoreGState()
         if let box = model.cropping { drawSelection(toScreen(box), within: toScreen(model.edits.crop)) }
         if model.tool == .select, let mark = draft ?? model.selected {
             drawSelection(toScreen(mark.bounds(artwork.unit)).insetBy(dx: -5, dy: -5), selected: true)
         }
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let target = super.hitTest(point) else { return nil }
+        guard target === self, let capture else { return target }
+        if capture.selection.handles.contains(where: { $0.distance(to: point) < 9 }) { return nil }
+        guard model.tool == .select else { return self }
+        let pixel = point.applying(CGAffineTransform(scaleX: model.sourceScale, y: model.sourceScale))
+        let unit = model.artwork.unit
+        if let mark = model.selected, mark.bounds(unit).handles.contains(where: { $0.distance(to: pixel) < 13 / scale }) {
+            return self
+        }
+        return model.edits.marks.contains { $0.hit(pixel, unit: unit, radius: 5 / scale) } ? self : nil
     }
     override func mouseDown(with event: NSEvent) {
         finishEditing()
@@ -382,7 +433,7 @@ final class DrawingView: NSView, NSTextFieldDelegate {
                 return
             }
         }
-        guard model.edits.crop.contains(q) else {
+        guard drawingBounds.contains(q) else {
             model.selection = nil
             return
         }
@@ -417,9 +468,9 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         case .pen, .marker: previous = nil
         default: previous = draft ?? original
         }
-        var q = sourcePoint(event).bounded(model.edits.crop)
+        var q = sourcePoint(event).bounded(drawingBounds)
         if let boxDrag {
-            let r = boxDrag.updated(q, in: model.edits.crop)
+            let r = boxDrag.updated(q, in: drawingBounds)
             if model.tool == .crop {
                 model.cropping = r
             } else if var mark = original, let old = originalBox {
@@ -445,7 +496,7 @@ final class DrawingView: NSView, NSTextFieldDelegate {
                 if [.arrow, .line].contains(model.tool) {
                     let angle = (atan2(dy, dx) * 4 / .pi).rounded() * .pi / 4
                     let d = hypot(dx, dy)
-                    q = start.offset(d * cos(angle), d * sin(angle)).bounded(model.edits.crop)
+                    q = start.offset(d * cos(angle), d * sin(angle)).bounded(drawingBounds)
                 }
             }
             if [.pen, .marker].contains(model.tool) { draft?.trail.append(q) }
@@ -486,7 +537,7 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         let center = imageOffset.offset(point.x * scale, point.y * scale)
         input.frame = CGRect(
             x: max(4, min(bounds.width - 256, center.x - 125)), y: max(4, min(bounds.height - 36, center.y - 17)),
-            width: 250, height: 32)
+            width: max(1, min(250, bounds.width - 8)), height: 32)
         editing = (input, point, index)
         addSubview(input)
         window?.makeFirstResponder(input)
@@ -506,7 +557,7 @@ final class DrawingView: NSView, NSTextFieldDelegate {
                 ?? Mark(tool: .text, a: edit.point, b: edit.point, ink: model.newInk)
             mark.text = text
             let box = mark.bounds(model.artwork.unit)
-            let crop = model.edits.crop
+            let crop = drawingBounds
             let dx = max(crop.minX - box.minX, min(0, crop.maxX - box.maxX))
             let dy = max(crop.minY - box.minY, min(0, crop.maxY - box.maxY))
             model.put(mark.moved(dx, dy), at: edit.index)
@@ -521,8 +572,11 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         }
         return false
     }
-    override func magnify(with event: NSEvent) { model.setZoom(scale * (1 + event.magnification)) }
+    override func magnify(with event: NSEvent) {
+        if capture == nil { model.setZoom(scale * (1 + event.magnification)) }
+    }
     override func scrollWheel(with event: NSEvent) {
+        guard capture == nil else { return }
         if event.modifierFlags.contains(.command) {
             model.setZoom(scale * exp(-event.scrollingDeltaY * 0.012))
         } else {
@@ -531,6 +585,13 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         }
     }
     override func keyDown(with event: NSEvent) {
+        if let capture {
+            switch event.keyCode {
+            case 51, 117: break
+            case 123...126 where model.selected != nil: break
+            default: capture.keyDown(with: event); return
+            }
+        }
         if event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
             switch event.keyCode {
             case 49:

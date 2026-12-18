@@ -180,7 +180,6 @@ extension Studio {
         review.window = window
         privacy = review
         privacyWindow = window
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        presentWindow(window)
     }
 }

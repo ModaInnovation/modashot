@@ -182,7 +182,6 @@ extension Studio {
             window.center()
             libraryWindow = window
         }
-        NSApp.activate(ignoringOtherApps: true)
-        libraryWindow?.makeKeyAndOrderFront(nil)
+        if let libraryWindow { presentWindow(libraryWindow) }
     }
 }

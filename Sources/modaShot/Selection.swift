@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ScreenCaptureKit
 import SwiftUI
 
@@ -19,10 +20,16 @@ struct ShotOptions {
     var sourceApp: String?
     var windowShadow = false
     var windowClear = true
+    var annotations: Edits?
 }
 
 final class SelectionPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if !(firstResponder is NSTextView), let view = contentView as? SelectionView,
+            view.handleCommand(event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 // 连续区域截图复用短期窗口元数据，每次仍从屏幕取新帧。
@@ -47,9 +54,8 @@ final class DisplayCaptureCache {
         windows.removeAll()
     }
     private func snapshot() -> [Window] {
-        let own = ProcessInfo.processInfo.processIdentifier
         return SelectionSession.visibleWindows().compactMap { info in
-            guard let owner = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, owner != own,
+            guard let owner = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                 let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                 let bounds = info[kCGWindowBounds as String] as? NSDictionary,
                 let rect = CGRect(dictionaryRepresentation: bounds),
@@ -96,12 +102,39 @@ final class SelectionSession: ObservableObject {
     }
     let choices: [ScreenshotAction]
     let instantShot: Bool
+    private let settings: ScreenshotSettings
+    @Published private(set) var inlineEditor: EditorModel?
     @Published private(set) var hasArea = false
     var reviewing: Bool { hasArea && scope == .area && mode == .shot && shot.scroll == nil }
 
     func updateArea(_ rect: CGRect) {
         let valid = rect.width >= 4 && rect.height >= 4
         if valid != hasArea { hasArea = valid }
+        updateEditor()
+    }
+    private func updateEditor() {
+        guard let active else { return }
+        if !reviewing || shot.isPrivate {
+            if inlineEditor != nil {
+                active.installEditor(nil)
+                inlineEditor = nil
+            }
+            return
+        }
+        if let inlineEditor {
+            inlineEditor.canvas?.frame = active.selection
+            return
+        }
+        let scale = active.screen.backingScaleFactor
+        // 编辑器只持有透明底图，马赛克绘制时从当前冻结帧采样。
+        guard let image = Artwork.bitmap(1, 1)?.makeImage() else { return }
+        var art = Artwork(image)
+        art.edits.annotationUnit = scale
+        let model = EditorModel(art, name: "", settings: settings) { _ in }
+        model.tool = .select
+        model.sourceScale = scale
+        inlineEditor = model
+        active.installEditor(model)
     }
     private let freezeScreen: Bool
     private var frames: [CGDirectDisplayID: FrozenFrame] = [:]
@@ -120,6 +153,7 @@ final class SelectionSession: ObservableObject {
         completion: @escaping (CaptureSource?, Mode, NSScreen?, Int, ShotOptions) -> Void
     ) {
         self.mode = mode
+        self.settings = settings
         instantShot = settings.instantShot
         freezeScreen = settings.freezeScreen
         choices = settings.choices
@@ -130,11 +164,11 @@ final class SelectionSession: ObservableObject {
         self.scope = scope
         self.content = content
         self.completion = completion
-        windows = Self.orderedWindows(content, excluding: ProcessInfo.processInfo.processIdentifier)
+        windows = Self.orderedWindows(content)
     }
-    static func orderedWindows(_ content: SCShareableContent, excluding own: pid_t) -> [SCWindow] {
+    static func orderedWindows(_ content: SCShareableContent) -> [SCWindow] {
         let available = content.windows.filter {
-            $0.owningApplication?.processID != own && $0.windowLayer >= 0 && $0.isOnScreen && $0.frame.width > 12
+            $0.windowLayer >= 0 && $0.isOnScreen && $0.frame.width > 12
                 && $0.frame.height > 12 && $0.windowLayer < CGWindowLevelForKey(.screenSaverWindow)
         }
         let byID = Dictionary(uniqueKeysWithValues: available.map { ($0.windowID, $0) })
@@ -212,6 +246,7 @@ final class SelectionSession: ObservableObject {
         }
     }
     private func refreshFrames() {
+        updateEditor()
         guard !panels.isEmpty, !closed else { return }
         refresh?.cancel()
         refresh = nil
@@ -233,6 +268,7 @@ final class SelectionSession: ObservableObject {
     }
     private func redraw() {
         for panel in panels { panel.contentView?.needsDisplay = true }
+        inlineEditor?.canvas?.refreshCapture()
     }
     func frame(for display: SCDisplay) -> FrozenFrame? {
         frames[display.displayID]
@@ -299,11 +335,17 @@ final class SelectionSession: ObservableObject {
         active?.reset()
     }
     func window(at point: CGPoint) -> SCWindow? {
-        windows.first { (mode == .shot || $0.windowLayer == 0) && $0.frame.contains(point) }
+        windows.first { window in
+            let selectable = mode == .shot || (window.windowLayer == 0
+                && window.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier)
+            return selectable && window.frame.contains(point)
+        }
     }
     func cancel() { close(source: nil) }
     func abandon() {
         closed = true
+        active?.installEditor(nil)
+        inlineEditor = nil
         clearWindows()
         refresh?.cancel()
         refresh = nil
@@ -311,24 +353,27 @@ final class SelectionSession: ObservableObject {
         discardPanels()
     }
     func displayFilter(_ display: SCDisplay) -> SCContentFilter {
-        let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-        // 对未排除的应用，例外窗口会被过滤。仅排除访达的桌面图层。
-        let icons =
-            mode == .shot && shot.hideDesktopIcons
-            ? content.windows.filter {
-                $0.windowLayer == CGWindowLevelForKey(.desktopIconWindow)
-                    && $0.owningApplication?.bundleIdentifier == "com.apple.finder"
-            } : []
-        let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: icons)
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let own = content.applications.filter { $0.processID == pid }
+        // 例外列表对本进程表示包含，对访达表示排除。窗口快照早于选区和倒计时面板。
+        let exceptions = content.windows.filter { window in
+            guard mode == .shot else { return false }
+            if window.owningApplication?.processID == pid {
+                return shot.scroll == nil && window.isOnScreen
+            }
+            return shot.hideDesktopIcons && window.windowLayer == CGWindowLevelForKey(.desktopIconWindow)
+                && window.owningApplication?.bundleIdentifier == "com.apple.finder"
+        }
+        let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: exceptions)
         filter.includeMenuBar = true
         return filter
     }
-    func confirm(edit: Bool = false) {
-        guard let view = active, !closed, !edit || reviewing else { return }
+    func confirm(action: ScreenshotAction? = nil) {
+        guard let view = active, !closed, action == nil || (reviewing && !shot.isPrivate) else { return }
         if let refresh {
             Task { [weak self] in
                 await refresh.value
-                if !refresh.isCancelled { self?.confirm(edit: edit) }
+                if !refresh.isCancelled { self?.confirm(action: action) }
             }
             return
         }
@@ -355,17 +400,20 @@ final class SelectionSession: ObservableObject {
             if let box {
                 let point = box.center.offset(view.display.frame.minX, view.display.frame.minY)
                 shot.sourceApp = window(at: point)?.owningApplication?.applicationName ?? shot.sourceApp
+                if let inlineEditor {
+                    inlineEditor.canvas?.finishEditing()
+                    shot.annotations = inlineEditor.annotations(in: box)
+                }
             }
-            close(source: CaptureSource(filter: filter, region: box, frozen: frame(for: view.display)), edit: edit)
+            if let action { shot.action = action }
+            close(source: CaptureSource(filter: filter, region: box, frozen: frame(for: view.display)))
         }
     }
-    private func close(source: CaptureSource?, edit: Bool = false) {
+    private func close(source: CaptureSource?) {
         guard !closed else { return }
         let screen = active?.screen
         abandon()
-        var options = shot
-        if edit { options.action = .annotate }
-        completion(source, mode, screen, delay, options)
+        completion(source, mode, screen, delay, shot)
     }
     private func discardPanels() {
         for panel in panels {
@@ -386,6 +434,8 @@ final class SelectionView: NSView {
     var selection: CGRect = .zero
     var hovered: SCWindow?
     private var drag: BoxDrag?
+    private var editorChanges: AnyCancellable?
+    private weak var canvas: DrawingView?
     private var cursorPoint: CGPoint = .zero
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -417,6 +467,22 @@ final class SelectionView: NSView {
                 owner: self))
     }
     required init?(coder: NSCoder) { nil }
+    func installEditor(_ model: EditorModel?) {
+        editorChanges = nil
+        if let canvas {
+            canvas.finishEditing(cancel: true)
+            canvas.removeFromSuperview()
+            window?.makeFirstResponder(self)
+        }
+        guard let model else { return }
+        let canvas = DrawingView(model: model, capture: self)
+        self.canvas = canvas
+        canvas.frame = selection
+        addSubview(canvas, positioned: .below, relativeTo: bar)
+        editorChanges = model.objectWillChange.receive(on: DispatchQueue.main).sink { [weak canvas] in
+            canvas?.refresh()
+        }
+    }
     override func layout() {
         super.layout()
         placeBar()
@@ -483,7 +549,13 @@ final class SelectionView: NSView {
             } else if knob == 3 || knob == 7 {
                 NSCursor.resizeLeftRight.set()
             } else if selection.contains(cursorPoint) && knob == nil {
-                NSCursor.openHand.set()
+                if let canvas = session.inlineEditor?.canvas, canvas.hitTest(cursorPoint) != nil {
+                    switch canvas.model.tool {
+                    case .select: NSCursor.arrow.set()
+                    case .text: NSCursor.iBeam.set()
+                    default: NSCursor.crosshair.set()
+                    }
+                } else { NSCursor.openHand.set() }
             } else {
                 NSCursor.crosshair.set()
             }
@@ -492,6 +564,8 @@ final class SelectionView: NSView {
     override func mouseDown(with event: NSEvent) {
         guard let session else { return }
         session.activate(self, onClick: true)
+        session.inlineEditor?.canvas?.finishEditing()
+        window?.makeFirstResponder(self)
         cursorPoint = convert(event.locationInWindow, from: nil)
         if session.scope == .window {
             highlight()
@@ -504,6 +578,7 @@ final class SelectionView: NSView {
         }
         drag = BoxDrag(
             cursorPoint, selection: selection, radius: 9, forceNew: event.modifierFlags.contains(.option))
+        if let model = session.inlineEditor { model.selection = nil }
         bar?.isHidden = true
     }
     override func mouseDragged(with event: NSEvent) {
@@ -512,6 +587,7 @@ final class SelectionView: NSView {
         guard next != selection else { return }
         let previous = selection
         selection = next
+        canvas?.frame = next
         guard !previous.isEmpty, !next.isEmpty, previous.intersects(next) else {
             needsDisplay = true
             return
@@ -535,20 +611,39 @@ final class SelectionView: NSView {
         guard let drag, let session else { return }
         mouseDragged(with: event)
         self.drag = nil
+        if case .fresh = drag.kind, session.mode == .shot, session.instantShot,
+            !event.modifierFlags.contains(.shift), selection.width >= 4, selection.height >= 4,
+            session.inlineEditor == nil {
+            session.confirm()
+            return
+        }
         session.updateArea(selection)
         placeBar()
         bar?.isHidden = false
         window?.invalidateCursorRects(for: self)
-        if case .fresh = drag.kind, session.mode == .shot, session.instantShot,
-            !event.modifierFlags.contains(.shift),
-            selection.width >= 4, selection.height >= 4
-        {
-            session.confirm()
-        }
     }
     override func rightMouseDown(with event: NSEvent) { session?.cancel() }
+    func handleCommand(_ event: NSEvent) -> Bool {
+        guard let session, let model = session.inlineEditor, model.canvas?.isEditingText != true else { return false }
+        let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        switch (flags, event.charactersIgnoringModifiers?.lowercased()) {
+        case (.command, "c"): session.confirm(action: .clipboard)
+        case (.command, "s"): session.confirm(action: .file)
+        case (.command, "z"): model.undo()
+        case ([.command, .shift], "z"): model.undo(true)
+        default: return false
+        }
+        return true
+    }
     override func keyDown(with event: NSEvent) {
         guard let session else { return }
+        if handleCommand(event) { return }
+        if let model = session.inlineEditor, event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+            let tool = DrawingTool.allCases.first(where: { $0.key == event.charactersIgnoringModifiers?.lowercased() }),
+            tool != .crop {
+            model.choose(tool)
+            return
+        }
         switch event.keyCode {
         case 53: session.cancel()
         case 36, 76: session.confirm()
@@ -561,6 +656,7 @@ final class SelectionView: NSView {
             let r = selection.offsetBy(dx: dx, dy: dy)
             if bounds.contains(r) {
                 selection = r
+                canvas?.frame = r
                 placeBar()
                 needsDisplay = true
             }
@@ -628,8 +724,13 @@ struct CaptureBar: View {
     @AppStorage("mic") var mic = false
     @AppStorage("systemAudio") var systemAudio = false
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: session.inlineEditor == nil ? 8 : 3) {
             ToolButton(symbol: "xmark", title: tr("取消　Esc"), size: 13) { session.cancel() }
+            if let model = session.inlineEditor {
+                Separator()
+                SelectionTools(model: model)
+                Separator()
+            }
             if session.shot.isPrivate {
                 Label(tr("隐私截图"), systemImage: "lock.shield")
                 scopes.labelsHidden().pickerStyle(.segmented).fixedSize()
@@ -704,9 +805,13 @@ struct CaptureBar: View {
                     }
                 }.menuStyle(.borderlessButton).fixedSize().tint(Theme.ink)
                     .accessibilityLabel(tr("捕捉选项与倒计时")).help(tr("捕捉选项与倒计时"))
-                if session.reviewing && session.shot.action.destination != .editor {
-                    Button(tr("编辑"), systemImage: "pencil") { session.confirm(edit: true) }
-                        .buttonStyle(.borderless).tint(Theme.ink)
+                if session.inlineEditor != nil {
+                    if session.shot.action != .file {
+                        ToolButton(symbol: "square.and.arrow.down", title: tr("保存图片　⌘S")) { session.confirm(action: .file) }
+                    }
+                    if session.shot.action != .clipboard {
+                        ToolButton(symbol: "square.on.square", title: tr("复制图片　⌘C")) { session.confirm(action: .clipboard) }
+                    }
                 }
             }
             Button { session.confirm() } label: {
@@ -741,7 +846,8 @@ struct CaptureBar: View {
         if session.shot.scroll != nil { return tr("开始拼接") }
         guard session.reviewing else { return tr("截图") }
         switch session.shot.action {
-        case .annotate: return tr("编辑")
+        case .annotate: return tr("打开编辑器")
+        case .preview: return tr("完成")
         case .clipboard: return tr("复制")
         case .file: return tr("保存")
         default: return session.shot.action.title

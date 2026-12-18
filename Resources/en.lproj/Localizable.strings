@@ -16,6 +16,7 @@
 "快捷键…" = "Shortcuts…";
 "使用帮助" = "Help";
 "退出 modaShot" = "Quit modaShot";
+"隐藏 modaShot" = "Hide modaShot";
 "打开 modaShot" = "Open modaShot";
 "打开图片标注…" = "Annotate Image…";
 "打开图片…" = "Open Image…";
@@ -270,6 +271,8 @@
 "识别文字、智能打码与置顶" = "Recognize text, redact or pin";
 "最近捕捉与打开图片" = "Recent captures and open image";
 "复制图片　⌘C" = "Copy Image  ⌘C";
+"保存图片　⌘S" = "Save Image  ⌘S";
+"打开编辑器" = "Open Editor";
 "保存图片　⌘S，点按箭头选择格式" = "Save Image  ⌘S. Click the arrow to choose a format.";
 "重录" = "Record Again";
 "重新录制" = "Record Again";
@@ -354,7 +357,7 @@
 "找不到可捕捉的显示器。" = "No display is available for capture.";
 "拖动截图　⇧ 保留选区　空格切换窗口　Esc 取消" = "Drag to capture   ⇧ Keep selection   Space Window   Esc Cancel";
 "拖动选区　回车截图　空格切换窗口　Esc 取消" = "Drag to select   Return Confirm   Space Window   Esc Cancel";
-"拖动选区后可微调，按回车截图。" = "Move or resize the selection, then click Edit or press Return. ";
+"可直接在选区内标注，按回车完成。" = "Annotate in the selection and press Return to finish.";
 "拖动选择录制范围　空格切换窗口　Esc 取消" = "Drag to select a recording area   Space Window   Esc Cancel";
 "捕捉范围" = "Capture Area";
 "捕捉选项与倒计时" = "Capture Options and Timer";

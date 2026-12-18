@@ -156,15 +156,19 @@ struct Smoke {
         prefs.instantShot = false
         prefs.action = ScreenshotAction(destination: .stay, copies: true, saves: true)
         var results: [(CGRect?, ScreenshotAction)] = []
+        var annotations: Edits?
         func picker(_ mode: Mode = .shot) -> (SelectionSession, SelectionView) {
             let session = SelectionSession(
                 mode: mode, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)
-            ) { source, _, _, _, shot in results.append((source?.region, shot.action)) }
+            ) { source, _, _, _, shot in
+                results.append((source?.region, shot.action))
+                annotations = shot.annotations
+            }
             let view = SelectionView(session: session, display: display, screen: screen)
             session.activate(view)
             return (session, view)
         }
-        func drag(_ view: SelectionView, _ start: CGPoint, _ end: CGPoint, shift: Bool = false) {
+        func drag(_ view: NSView, _ start: CGPoint, _ end: CGPoint, shift: Bool = false) {
             for type in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
                 let point = type == .leftMouseDown ? start : end
                 let event = NSEvent.mouseEvent(
@@ -191,13 +195,27 @@ struct Smoke {
         try check(!review.reviewing && results.isEmpty, "空选区不能进入编辑。")
         drag(view, start, end)
         try check(review.reviewing && results.isEmpty, "松手后应保留选区。")
+        guard let model = review.inlineEditor, let canvas = model.canvas else { throw ShotError("缺少选区标注层。") }
+        try check(canvas.hitTest(view.selection.center) == nil, "空白处应可以移动选区。")
+        model.choose(.arrow)
+        try check(canvas.hitTest(view.selection.center) === canvas && canvas.hitTest(start) == nil,
+            "标注层抢占了选区调整点，或无法绘制。")
+        drag(canvas, CGPoint(x: 60, y: 45), CGPoint(x: 180, y: 95))
+        try check(model.edits.marks.count == 1 && results.isEmpty, "画箭头时意外结束选区。")
+        model.undo()
+        try check(model.edits.marks.isEmpty && model.canRedo, "选区内撤销失败。")
+        model.undo(true)
+        model.choose(.select)
         drag(view, CGPoint(x: 110, y: 120), CGPoint(x: 130, y: 140))
         drag(view, CGPoint(x: 320, y: 240), CGPoint(x: 350, y: 270))
         key(view, kVK_RightArrow)
         let expected = CGRect(x: 101, y: 110, width: 250, height: 160)
         try check(view.selection == expected && results.isEmpty, "拖移、缩放或键盘微调有误。")
-        review.confirm(edit: true)
+        review.confirm(action: .annotate)
         review.confirm()
+        let scale = screen.backingScaleFactor
+        try check(annotations?.marks.first?.a == CGPoint(x: 39 * scale, y: 25 * scale)
+            && annotations?.crop.size == CGSize(width: 250 * scale, height: 160 * scale), "调整选区后标注偏移。")
         try check(results.count == 1 && results[0].0 == expected && results[0].1 == .annotate,
                   "编辑应仅提交一次调整后的选区。")
         let (regular, next) = picker()
@@ -223,8 +241,14 @@ struct Smoke {
         try check(!movie.reviewing && results.count == 4, "录制不应进入截图编辑。")
         movie.mode = .shot
         movie.shot.scroll = .right
-        movie.confirm(edit: true)
-        try check(!movie.reviewing && results.count == 4, "滚动截图不应进入单帧编辑。")
+        movie.confirm(action: .annotate)
+        try check(!movie.reviewing && movie.inlineEditor == nil && results.count == 4, "滚动截图不应进入单帧编辑。")
+        let (privateShot, privateView) = picker()
+        privateShot.shot.isPrivate = true
+        drag(privateView, start, end, shift: true)
+        privateShot.confirm(action: .clipboard)
+        try check(privateShot.inlineEditor == nil && results.count == 4, "隐私截图绕过了遮挡核对。")
+        privateShot.cancel()
         print("选区保留、移动、缩放、微调、编辑、回车、取消与模式切换通过")
     }
 
@@ -378,7 +402,10 @@ struct Smoke {
         try await Task.sleep(for: .milliseconds(450))
         let windows = NSApp.windows.compactMap { $0 as? SettingsWindow }.filter(\.isVisible)
         guard windows.count == 1, let window = windows.first else { throw ShotError("设置窗口打开失败或重复打开。") }
-        defer { window.close() }
+        defer { if window.isVisible { window.close() } }
+        let appMenu = NSApp.mainMenu?.items.first?.submenu
+        try check(NSApp.activationPolicy() == .regular && appMenu?.title == "modaShot"
+            && appMenu?.item(withTitle: tr("设置…"))?.keyEquivalent == ",", "设置窗口没有激活应用菜单。")
         try Artwork.write(try await ownSource(window).screenshot(), to: url("settings.png"))
         click(window, x: 34, fromTop: 185)
         try await Task.sleep(for: .milliseconds(450))
@@ -562,6 +589,10 @@ struct Smoke {
             try check(studio.updateBlocker == nil, "撤销后仍阻止更新。")
         }
         editor.close()
+        try check(NSApp.activationPolicy() == .regular, "设置窗口仍在时提前退出了前台模式。")
+        window.close()
+        try await Task.sleep(for: .milliseconds(100))
+        try check(NSApp.activationPolicy() == .accessory, "最后一个主窗口关闭后未回到菜单栏。")
         print("截图设置、菜单、偏好迁移、剪贴板及标注检查通过")
     }
 
@@ -621,12 +652,28 @@ struct Smoke {
         defer { popup.close() }
         try await Task.sleep(for: .milliseconds(180))
         let content = try await SCShareableContent.currentProcess
-        let candidates = SelectionSession.orderedWindows(content, excluding: -1)
+        let candidates = SelectionSession.orderedWindows(content)
         guard let top = candidates.first(where: { $0.windowID == popup.windowNumber }),
             let base = candidates.first(where: { $0.windowID == window.windowNumber }) else {
             throw ShotError("缺少测试弹窗或底层窗口。")
         }
         let point = CGPoint(x: top.frame.midX, y: top.frame.midY)
+        let picker = SelectionSession(mode: .shot, scope: .window, content: content,
+            settings: Studio.shared.settings) { _, _, _, _, _ in }
+        try check(picker.window(at: point)?.windowID == top.windowID, "本应用弹窗被窗口截图跳过。")
+        if CGPreflightScreenCaptureAccess(), let display = content.displays.first(where: { $0.frame.contains(point) }) {
+            let sample = CGRect(x: point.x - display.frame.minX - 8, y: point.y - display.frame.minY - 8,
+                width: 16, height: 16)
+            let displaySource = CaptureSource(filter: picker.displayFilter(display), region: sample)
+            let pixels = try await displaySource.screenshot()
+            guard let color = NSBitmapImageRep(cgImage: pixels).colorAt(x: pixels.width / 2, y: pixels.height / 2)?
+                .usingColorSpace(.sRGB) else { throw ShotError("无法读取弹窗像素。") }
+            try check(color.blueComponent > 0.75 && color.redComponent < 0.3,
+                "区域与全屏截图的过滤器遗漏本应用弹窗。")
+            print("显示器过滤器保留了测试弹窗像素")
+        }
+        picker.mode = .video
+        try check(picker.window(at: point) == nil, "录制窗口不应包含自己的浮层或编辑器。")
         try check(base.frame.contains(point) && candidates.first(where: { $0.frame.contains(point) }) === top,
                   "窗口选择未命中顶层弹窗。")
         var source = try await ownSource(popup)
@@ -958,7 +1005,22 @@ struct Smoke {
             try check(
                 bar.frame.width < videoWidth && bar.frame.width > 300 && overlay.bounds.contains(bar.frame),
                 "捕捉栏没有跟随模式调整。")
-            withExtendedLifetime(picker) {}
+            picker.shot.action = .preview
+            picker.activate(overlay)
+            overlay.selection = CGRect(x: 224, y: 132, width: 750, height: 417)
+            picker.updateArea(overlay.selection)
+            guard let model = picker.inlineEditor, let canvas = model.canvas else { throw ShotError("未进入原位标注。") }
+            let unit = model.sourceScale
+            model.choose(.arrow)
+            model.put(Mark(tool: .arrow, a: CGPoint(x: 460 * unit, y: 295 * unit),
+                b: CGPoint(x: 610 * unit, y: 375 * unit), ink: Ink(.arrow)))
+            try await Task.sleep(for: .milliseconds(300))
+            try Artwork.write(try await source.screenshot(), to: url("selection-tools.png"))
+            print("选区标注栏", bar.frame, "标注区域", canvas.frame)
+            let button = bar.convert(bar.bounds.center, to: overlay)
+            try check(overlay.bounds.contains(bar.frame) && bar.hitTest(button) != nil
+                && canvas.frame == overlay.selection && !bar.frame.intersects(overlay.selection), "选区标注栏布局错误。")
+            picker.cancel()
         }
         guard let testScreen = win.screen else { throw ShotError("没有测试显示器。") }
         try await checkPreview(input, on: testScreen)

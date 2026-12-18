@@ -61,8 +61,7 @@ extension Studio {
         let entries = batchCandidates
         guard entries.count > 1, let latest = entries.last else { return }
         if let batchWindow {
-            NSApp.activate(ignoringOtherApps: true)
-            batchWindow.makeKeyAndOrderFront(nil)
+            presentWindow(batchWindow)
             return
         }
         finishOpenEdits()
@@ -77,8 +76,7 @@ extension Studio {
         window.appearance = NSAppearance(named: .aqua)
         batchWindow = window
         window.center()
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        presentWindow(window)
     }
 }
 
