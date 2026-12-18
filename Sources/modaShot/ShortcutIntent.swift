@@ -1,0 +1,40 @@
+import AppIntents
+
+enum CaptureTask: String, AppEnum {
+    case area, window, display, multi, privacy, text, pin, first, second, third
+
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Capture Mode"
+    static var caseDisplayRepresentations: [Self: DisplayRepresentation] = [
+        .area: "Capture Area", .window: "Capture Window", .display: "Capture Screen",
+        .multi: "Capture Multiple Areas", .privacy: "Private Capture", .text: "Copy Text", .pin: "Pin Area",
+        .first: "Capture Plan 1", .second: "Capture Plan 2", .third: "Capture Plan 3",
+    ]
+
+    var shortcut: Shortcut {
+        switch self {
+        case .area: .screenshot
+        case .window: .window
+        case .display: .display
+        case .multi: .multiArea
+        case .privacy: .privateShot
+        case .text: .captureText
+        case .pin: .pinArea
+        case .first: .quickCopy
+        case .second: .quickEdit
+        case .third: .quickSave
+        }
+    }
+}
+
+struct StartCaptureIntent: AppIntent {
+    static var title: LocalizedStringResource = "Start modaShot Capture"
+    static var openAppWhenRun: Bool { true }
+
+    @Parameter(title: "Capture Mode", default: .area)
+    var mode: CaptureTask
+
+    @MainActor func perform() async throws -> some IntentResult {
+        try Studio.shared.startIntent(mode.shortcut)
+        return .result()
+    }
+}

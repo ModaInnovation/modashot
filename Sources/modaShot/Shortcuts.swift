@@ -23,9 +23,9 @@ enum Shortcut: String, CaseIterable, Codable {
         case .editLast: tr("编辑上一张截图")
         case .copyLast: tr("复制上一张截图")
         case .reframeLast: tr("调整上一张截图范围")
-        case .quickCopy: tr("区域截图 1")
-        case .quickEdit: tr("区域截图 2")
-        case .quickSave: tr("区域截图 3")
+        case .quickCopy: tr("捕捉方案 1")
+        case .quickEdit: tr("捕捉方案 2")
+        case .quickSave: tr("捕捉方案 3")
         }
     }
 
@@ -271,69 +271,65 @@ struct ShortcutPreferences: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Form {
-                Section(tr("截图")) {
-                    row(.screenshot, "rectangle.dashed")
-                    row(.window, "macwindow")
-                    row(.display, "display")
-                    row(.repeatArea, "repeat")
-                    row(.multiArea, "rectangle.stack.badge.plus")
-                    row(.privateShot, "lock.shield")
-                    row(.captureText, "text.viewfinder")
-                    row(.pinArea, "pin")
+            ScrollViewReader { scroll in
+                shortcutList.onChange(of: settings.revealPlans, initial: true) {
+                    guard settings.revealPlans else { return }
+                    scroll.scrollTo(Shortcut.quickSave, anchor: .bottom)
+                    settings.revealPlans = false
                 }
-                Section(tr("录制")) {
-                    row(.gif, Mode.gif.symbol)
-                    row(.movie, Mode.video.symbol)
-                    row(.pause, "pause.circle")
-                    row(.stop, "stop.circle")
-                }
-                Section(tr("上一张截图")) {
-                    row(.editLast, "pencil")
-                    row(.copyLast, "square.on.square")
-                    row(.reframeLast, "crop")
-                }
-                Section(tr("区域截图工作流")) {
-                    ForEach([Shortcut.quickCopy, .quickEdit, .quickSave], id: \.self) { key in
-                        row(key, "rectangle.dashed")
-                        Picker(
-                            tr("截图后"),
-                            selection: Binding(
-                                get: { settings.workflow(key) }, set: { settings.workflows[key.rawValue] = $0 })
-                        ) {
-                            let chosen = settings.workflow(key)
-                            ForEach(
-                                settings.choices.contains(chosen) ? settings.choices : settings.choices + [chosen],
-                                id: \.self
-                            ) { action in Text(action.title).tag(action) }
-                        }
-                        if settings.workflow(key).saves {
-                            LabeledContent(tr("保存位置")) {
-                                Button(settings.saveFolder(key).lastPathComponent) {
-                                    let panel = NSOpenPanel()
-                                    panel.canChooseFiles = false
-                                    panel.canChooseDirectories = true
-                                    panel.directoryURL = settings.saveFolder(key)
-                                    if panel.runModal() == .OK { settings.folders[key.rawValue] = panel.url?.path }
-                                }.help(settings.saveFolder(key).path)
-                            }
-                        }
-                    }
-                }
-            }.formStyle(.grouped)
-            HStack {
-                if !keys.message.isEmpty {
-                    Label(keys.message, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-                } else if keys.editing != nil {
-                    Button(tr("取消"), action: keys.cancel)
-                }
-                Spacer()
-                Button(tr("恢复默认快捷键")) {
-                    keys.cancel()
-                    keys.reset()
-                }
-            }.frame(height: 36).padding(.horizontal, 22).padding(.bottom, 12)
+            }
+            footer
         }
+    }
+
+    private var shortcutList: some View {
+        Form {
+            Section(tr("截图")) {
+                row(.screenshot, "rectangle.dashed")
+                row(.window, "macwindow")
+                row(.display, "display")
+                row(.repeatArea, "repeat")
+                row(.multiArea, "rectangle.stack.badge.plus")
+                row(.privateShot, "lock.shield")
+                row(.captureText, "text.viewfinder")
+                row(.pinArea, "pin")
+            }
+            Section(tr("录制")) {
+                row(.gif, Mode.gif.symbol)
+                row(.movie, Mode.video.symbol)
+                row(.pause, "pause.circle")
+                row(.stop, "stop.circle")
+            }
+            Section(tr("上一张截图")) {
+                row(.editLast, "pencil")
+                row(.copyLast, "square.on.square")
+                row(.reframeLast, "crop")
+            }
+            Section(tr("捕捉方案")) {
+                ForEach(Shortcut.plans, id: \.self) { key in
+                    DisclosureGroup {
+                        CapturePlanSettings(settings: settings, key: key, plan: Binding(
+                            get: { settings.plans[key.rawValue] ?? CapturePlan() },
+                            set: { settings.plans[key.rawValue] = $0 }))
+                    } label: { row(key, settings.plan(key)?.scope.symbol ?? "rectangle.dashed") }.id(key)
+                }
+            }
+        }.formStyle(.grouped)
+    }
+
+    private var footer: some View {
+        HStack {
+            if !keys.message.isEmpty {
+                Label(keys.message, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            } else if keys.editing != nil {
+                Button(tr("取消"), action: keys.cancel)
+            }
+            Spacer()
+            Button(tr("恢复默认快捷键")) {
+                keys.cancel()
+                keys.reset()
+            }
+        }.frame(height: 36).padding(.horizontal, 22).padding(.bottom, 12)
     }
 
     private func row(_ key: Shortcut, _ symbol: String) -> some View {
@@ -341,7 +337,10 @@ struct ShortcutPreferences: View {
         let combo = keys.bindings[key]
         return HStack(spacing: 10) {
             Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 20)
-            Text(key.title)
+            Text(key.title).lineLimit(1)
+            if let plan = settings.plan(key), plan.title(for: key) != key.title {
+                Text(plan.title(for: key)).foregroundStyle(.secondary).lineLimit(1)
+            }
             Spacer()
             if keys.failed.contains(key) {
                 Label(tr("已占用"), systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange)

@@ -1,0 +1,77 @@
+import SwiftUI
+
+struct CapturePlan: Codable, Equatable {
+    var name = ""
+    var scope: Scope = .area
+    var freeze: Bool?
+    var cursor: Bool?
+    var hideIcons: Bool?
+    var instant: Bool?
+
+    func title(for key: Shortcut) -> String {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? key.title : clean
+    }
+}
+
+extension Shortcut {
+    static let plans: [Self] = [.quickCopy, .quickEdit, .quickSave]
+}
+
+extension ScreenshotSettings {
+    func plan(_ shortcut: Shortcut?) -> CapturePlan? {
+        guard let shortcut, Shortcut.plans.contains(shortcut) else { return nil }
+        return plans[shortcut.rawValue] ?? CapturePlan()
+    }
+}
+
+struct CapturePlanSettings: View {
+    @ObservedObject var settings: ScreenshotSettings
+    let key: Shortcut
+    @Binding var plan: CapturePlan
+
+    var body: some View {
+        TextField(tr("方案名称"), text: $plan.name, prompt: Text(key.title))
+            .onChange(of: plan.name) { plan.name = String(plan.name.prefix(32)) }
+        Picker(tr("捕捉范围"), selection: $plan.scope) {
+            ForEach(Scope.allCases, id: \.self) { Text(tr($0.rawValue)).tag($0) }
+        }.pickerStyle(.segmented)
+        Picker(tr("截图后"), selection: Binding(
+            get: { settings.workflow(key) }, set: { settings.workflows[key.rawValue] = $0 })
+        ) {
+            let chosen = settings.workflow(key)
+            let choices = settings.choices
+            ForEach(choices.contains(chosen) ? choices : choices + [chosen], id: \.self) { action in
+                Text(action.title).tag(action)
+            }
+        }
+        if settings.workflow(key).saves {
+            LabeledContent(tr("保存位置")) {
+                Button(settings.saveFolder(key).lastPathComponent) {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = false
+                    panel.canChooseDirectories = true
+                    panel.directoryURL = settings.saveFolder(key)
+                    if panel.runModal() == .OK { settings.folders[key.rawValue] = panel.url?.path }
+                }.help(settings.saveFolder(key).path)
+            }
+        }
+        if plan.scope == .area { option(tr("松手截图"), $plan.instant) }
+        option(tr("截图时冻结画面"), $plan.freeze)
+        option(tr("包含鼠标指针"), $plan.cursor)
+        if plan.scope != .window { option(tr("隐藏桌面图标"), $plan.hideIcons) }
+        Button(tr("重置方案")) {
+            settings.plans[key.rawValue] = nil
+            settings.workflows[key.rawValue] = nil
+            settings.folders[key.rawValue] = nil
+        }
+    }
+
+    private func option(_ title: String, _ value: Binding<Bool?>) -> some View {
+        Picker(title, selection: value) {
+            Text(tr("跟随设置")).tag(Bool?.none)
+            Text(tr("开启")).tag(Optional(true))
+            Text(tr("关闭")).tag(Optional(false))
+        }
+    }
+}

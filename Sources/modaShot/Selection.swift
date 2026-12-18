@@ -67,8 +67,10 @@ final class DisplayCaptureCache {
     }
     func content(mode: Mode, scope: Scope, shortcut: Shortcut?, scroll: ScrollAxis?,
         settings: ScreenshotSettings) async throws -> SCShareableContent {
+        let plan = settings.plan(shortcut)
         let reusable = mode == .shot && scope != .window && scroll == nil && shortcut != .repeatArea
-            && shortcut != .privateShot && settings.freezeScreen && !settings.hideDesktopIcons
+            && shortcut != .privateShot && (plan?.freeze ?? settings.freezeScreen)
+            && !(plan?.hideIcons ?? settings.hideDesktopIcons)
         let current = reusable ? snapshot() : []
         if let cached, !current.isEmpty, current == windows { return cached }
         clear()
@@ -174,19 +176,19 @@ final class SelectionSession: ObservableObject {
 
     init(
         mode: Mode, scope: Scope, content: SCShareableContent, settings: ScreenshotSettings,
-        quickCommand: SelectionCommand? = nil, multiArea: Bool = false,
+        quickCommand: SelectionCommand? = nil, multiArea: Bool = false, plan: CapturePlan? = nil,
         completion: @escaping (CaptureSource?, Mode, NSScreen?, Int, ShotOptions) -> Void
     ) {
         self.mode = mode
         self.settings = settings
         self.quickCommand = quickCommand
-        instantShot = settings.instantShot || quickCommand != nil
+        instantShot = (plan?.instant ?? settings.instantShot) || quickCommand != nil
         self.multiArea = multiArea
-        freezeScreen = settings.freezeScreen || multiArea
+        freezeScreen = (plan?.freeze ?? settings.freezeScreen) || multiArea
         choices = settings.choices
         shot = ShotOptions(
-            action: settings.action, includeCursor: settings.includeCursor,
-            hideDesktopIcons: settings.hideDesktopIcons, windowShadow: settings.windowShadow,
+            action: settings.action, includeCursor: plan?.cursor ?? settings.includeCursor,
+            hideDesktopIcons: plan?.hideIcons ?? settings.hideDesktopIcons, windowShadow: settings.windowShadow,
             windowClear: settings.windowClear)
         self.scope = scope
         self.content = content

@@ -140,19 +140,27 @@ struct BatchImage: Identifiable {
     }
 
     static func save(_ images: [Self], to folder: URL) async throws -> URL {
+        try ExportFolder.write(in: folder, name: "modaShot") { staging in
+            for (index, image) in images.enumerated() {
+                try Task.checkCancellation()
+                try FileManager.default.copyItem(at: image.url, to: staging.appendingPathComponent(image.filename(at: index)))
+            }
+        }
+    }
+}
+
+enum ExportFolder {
+    static func write(in folder: URL, name: String, body: (URL) throws -> Void) throws -> URL {
         let manager = FileManager.default
         let staging = folder.appendingPathComponent(".modaShot-" + UUID().uuidString, isDirectory: true)
         try manager.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? manager.removeItem(at: staging) }
-        for (index, image) in images.enumerated() {
-            try Task.checkCancellation()
-            try manager.copyItem(at: image.url, to: staging.appendingPathComponent(image.filename(at: index)))
-        }
+        try body(staging)
         try Task.checkCancellation()
         var number = 1
         while true {
-            let name = number == 1 ? "modaShot" : "modaShot (\(number))"
-            let destination = folder.appendingPathComponent(name, isDirectory: true)
+            let candidate = number == 1 ? name : "\(name) (\(number))"
+            let destination = folder.appendingPathComponent(candidate, isDirectory: true)
             if renamex_np(staging.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return destination }
             let code = errno
             guard code == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
@@ -160,6 +168,9 @@ struct BatchImage: Identifiable {
         }
     }
 
+}
+
+extension BatchImage {
     static func join(_ images: [Self], options: JoinOptions) throws -> CGImage {
         let frames = options.frames(for: images)
         let width = frames.map { max($0.maxX, $0.minX + (options.numbered ? 34 : 0)) }.max() ?? 0
@@ -240,6 +251,11 @@ private struct BatchView: View {
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
                 else if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
+                if selected.count == 2 {
+                    Button(tr("双图对比"), systemImage: "rectangle.split.2x1") {
+                        Studio.shared.compare(selected.map(\.url), retaining: selected)
+                    }
+                }
                 Button(tr("全选")) { for i in images.indices { images[i].selected = true } }
             }
             ScrollView {

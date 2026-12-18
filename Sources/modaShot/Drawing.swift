@@ -13,6 +13,8 @@ enum DrawingTool: String, CaseIterable, Codable {
     case text = "文字"
     case number = "序号"
     case mosaic = "马赛克"
+    case measure = "测量"
+    case magnify = "局部放大"
     case crop = "裁剪"
     var key: String {
         switch self {
@@ -26,6 +28,8 @@ enum DrawingTool: String, CaseIterable, Codable {
         case .text: "t"
         case .number: "n"
         case .mosaic: "m"
+        case .measure: "u"
+        case .magnify: "g"
         case .crop: "c"
         }
     }
@@ -41,6 +45,8 @@ enum DrawingTool: String, CaseIterable, Codable {
         case .text: "textformat"
         case .number: "1.circle"
         case .mosaic: nil
+        case .measure: "ruler"
+        case .magnify: "plus.magnifyingglass"
         case .crop: "crop"
         }
     }
@@ -117,6 +123,7 @@ struct Ink: Equatable, Codable {
     var outline = false
     var label = true
     var dashed = false
+    var magnification: Int?
 
     init(_ tool: DrawingTool) {
         switch tool {
@@ -133,6 +140,10 @@ struct Ink: Equatable, Codable {
             outline = true
         case .mosaic:
             width = 12
+            shadow = false
+        case .measure, .magnify:
+            color = Self.palette[5]
+            width = 2
             shadow = false
         default: break
         }
@@ -245,7 +256,7 @@ struct Mark: Equatable, Codable {
         return p
     }
     func hit(_ point: CGPoint, unit: CGFloat, radius: CGFloat) -> Bool {
-        if [.number, .text, .mosaic].contains(tool) {
+        if [.number, .text, .mosaic, .measure, .magnify].contains(tool) {
             return bounds(unit).insetBy(dx: -radius, dy: -radius).contains(point)
         }
         let shape = path(unit)
@@ -354,7 +365,9 @@ struct Artwork {
 
     func drawMarks(in context: CGContext, mosaicCache: NSCache<NSString, CGImage>?, livePreview: Bool = false) {
         for mark in edits.marks {
-            if livePreview && mark.tool == .mosaic {
+            if mark.tool == .magnify {
+                drawMagnifier(mark, in: context, live: livePreview)
+            } else if livePreview && mark.tool == .mosaic {
                 // 实时和倒计时模式在快门触发后才有像素可采样。
                 context.setFillColor(NSColor(hex: 0x252830).cgColor)
                 context.fill(CGRect(mark.a, mark.b))
@@ -382,6 +395,9 @@ struct Artwork {
                 color: NSColor.black.withAlphaComponent(0.3).cgColor)
         }
         switch mark.tool {
+        case .measure:
+            mark.drawMeasurement(in: g, unit: unit, bounds: edits.crop)
+        case .magnify: break
         case .text, .number:
             let frame = mark.bounds(unit)
             if ink.label || mark.tool == .number {

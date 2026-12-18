@@ -18,7 +18,7 @@ enum Mode: String, CaseIterable {
     var isMovie: Bool { self != .shot }
 }
 
-enum Scope: String, CaseIterable {
+enum Scope: String, CaseIterable, Codable {
     case area = "区域"
     case window = "窗口"
     case display = "全屏"

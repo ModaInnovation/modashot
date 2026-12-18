@@ -82,6 +82,7 @@ final class EditorModel: ObservableObject {
     @Published var selection: Int?
     @Published var cropping: CGRect?
     @Published var rangeAction: RangeAction?
+    @Published var reporting = false
     @Published var background = false
     @Published var inspectorVisible = false
     @Published var zoom: CGFloat = 0
@@ -381,8 +382,10 @@ final class DrawingView: NSView, NSTextFieldDelegate {
             if let frame = capture.session?.frame(for: capture.display) {
                 var frozen = Artwork(frame.image)
                 frozen.edits = artwork.edits
+                frozen.edits.crop = drawingBounds
                 frozen.drawMarks(in: g, mosaicCache: mosaicCache)
             } else {
+                artwork.edits.crop = drawingBounds
                 artwork.drawMarks(in: g, mosaicCache: nil, livePreview: true)
             }
         } else {
@@ -499,12 +502,23 @@ final class DrawingView: NSView, NSTextFieldDelegate {
                     q = start.offset(d * cos(angle), d * sin(angle)).bounded(drawingBounds)
                 }
             }
+            if model.tool == .measure {
+                let dx = abs(q.x - start.x), dy = abs(q.y - start.y)
+                if event.modifierFlags.contains(.shift) || min(dx, dy) * scale < 4 {
+                    if dx >= dy { q.y = start.y } else { q.x = start.x }
+                }
+            }
             if [.pen, .marker].contains(model.tool) { draft?.trail.append(q) }
             draft?.b = q
         }
         if let draft, let previous {
             let unit = model.artwork.unit
-            let margin = (draft.tool == .arrow ? draft.ink.width * 6 + 20 : draft.ink.width + 18) * unit
+            let margin: CGFloat
+            switch draft.tool {
+            case .measure: margin = 110 * unit
+            case .arrow: margin = (draft.ink.width * 6 + 20) * unit
+            default: margin = (draft.ink.width + 18) * unit
+            }
             let changed = previous.bounds(unit).union(draft.bounds(unit)).insetBy(dx: -margin, dy: -margin)
             setNeedsDisplay(toScreen(changed).insetBy(dx: -14, dy: -14))
         } else {

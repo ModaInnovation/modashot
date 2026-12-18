@@ -112,6 +112,13 @@ struct Smoke {
         window.select(.recording)
         try await Task.sleep(for: .milliseconds(350))
         try Artwork.write(try await ownSource(window).screenshot(), to: url("recording-settings.png"))
+        guard let plans = menu.item(withTitle: tr("捕捉方案"))?.submenu, plans.items.count == 5 else {
+            throw ShotError("缺少捕捉方案菜单。")
+        }
+        plans.performActionForItem(at: plans.items.count - 1)
+        try await Task.sleep(for: .milliseconds(400))
+        try check(window.settings.page == .shortcuts && !window.settings.revealPlans, "未定位捕捉方案。")
+        try Artwork.write(try await ownSource(window).screenshot(), to: url("plans.png"))
         window.select(.screenshot)
         print("快捷键注册、冲突、持久化、清除和恢复默认检查通过")
     }
@@ -154,6 +161,12 @@ struct Smoke {
         defer { defaults.removePersistentDomain(forName: suite) }
         let prefs = ScreenshotSettings(defaults: defaults)
         try check(prefs.instantShot, "默认应松手截图。")
+        let plan = CapturePlan(name: "Test", freeze: false, cursor: true, hideIcons: true, instant: false)
+        let custom = SelectionSession(mode: .shot, scope: .area, content: content, settings: prefs, plan: plan) {
+            _, _, _, _, _ in
+        }
+        try check(!custom.freezes && !custom.instantShot && custom.shot.includeCursor && custom.shot.hideDesktopIcons,
+            "方案偏好没有应用到选区。")
         prefs.instantShot = false
         prefs.action = ScreenshotAction(destination: .stay, copies: true, saves: true)
         var results: [(CGRect?, ScreenshotAction)] = []
@@ -903,6 +916,7 @@ struct Smoke {
         try Artwork.write(template, to: url("template.png"))
         let input = try Artwork.load(URL(fileURLWithPath: "Resources/Lago.jpg"))
         try await checkDelivery(input)
+        try await checkProfessionalTools()
         try await checkDrafts(input)
         try await checkReliability()
         if CommandLine.arguments.contains("--ci") {
@@ -1011,6 +1025,27 @@ struct Smoke {
         try check(model.format == .jpeg && win.subtitle.hasSuffix(jpeg), "窗口的保存格式没有更新。")
         formats.performActionForItem(at: 1)
         try check(model.format == .png, "切回 PNG 失败。")
+        formats.performActionForItem(at: formats.items.count - 1)
+        try await Task.sleep(for: .milliseconds(400))
+        guard let report = win.attachedSheet else { throw ShotError("保存菜单未打开问题报告。") }
+        try Artwork.write(try await ownSource(report).screenshot(), to: url("report.png"))
+        model.reporting = false
+        try await Task.sleep(for: .milliseconds(380))
+        model.choose(.measure)
+        pointer(.leftMouseDown, 240, 240)
+        pointer(.leftMouseDragged, 510, 241)
+        pointer(.leftMouseUp, 510, 241)
+        try check(model.edits.marks.last?.a.y == model.edits.marks.last?.b.y, "间距测量未吸附到水平线。")
+        model.choose(.magnify)
+        pointer(.leftMouseDown, 570, 230)
+        pointer(.leftMouseDragged, 830, 390)
+        pointer(.leftMouseUp, 830, 390)
+        try await Task.sleep(for: .milliseconds(280))
+        try Artwork.write(try await source.screenshot(), to: url("detail-marks.png"))
+        model.undo()
+        model.undo()
+        try check(model.edits == art.edits, "新标注撤销未还原原图。")
+        model.choose(.arrow)
         let regular = win.frame
         let originalWidth = canvas.bounds.width
         model.inspectorVisible = true

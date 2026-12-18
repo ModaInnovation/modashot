@@ -46,6 +46,14 @@ cp -X Resources/Outfit.ttf Resources/Outfit-OFL.txt "$app/Contents/Resources/"
 for locale in en zh-Hans; do
     ditto --noextattr --norsrc "Resources/$locale.lproj" "$app/Contents/Resources/$locale.lproj"
 done
+if xcrun --find appintentsmetadataprocessor >/dev/null 2>&1; then
+    bash Scripts/intents.sh "$app" "$work" "$sparkle"
+elif [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+    echo "缺少快捷指令元数据工具。" >&2
+    exit 1
+else
+    echo "本机构建需完整 Xcode 才能注册系统快捷指令。" >&2
+fi
 ditto --noextattr --norsrc Resources/Sounds "$app/Contents/Resources/Sounds"
 # 在输出目录暂存签名，避免云盘的 Finder 元数据进入应用包。
 assembled=$(mktemp -d "$output_dir/.package.XXXXXX")

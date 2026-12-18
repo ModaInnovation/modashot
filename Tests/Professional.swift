@@ -170,6 +170,64 @@ extension Smoke {
 }
 
 extension Smoke {
+    @MainActor static func checkProfessionalTools() async throws {
+        let suite = "modaShot.plans." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        let directory = url(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let prefs = ScreenshotSettings(defaults: defaults)
+        try check(prefs.plan(.screenshot) == nil && prefs.plan(.quickEdit) == CapturePlan(), "旧方案默认范围丢失。")
+        prefs.workflows[Shortcut.quickCopy.rawValue] = .copyAndPreview
+        let plan = CapturePlan(name: "UI", scope: .window, freeze: false, cursor: true, hideIcons: true, instant: false)
+        prefs.plans[Shortcut.quickCopy.rawValue] = plan
+        let restored = ScreenshotSettings(defaults: defaults)
+        try check(restored.plan(CaptureTask.first.shortcut) == plan && restored.workflow(.quickCopy) == .copyAndPreview
+            && restored.freezeScreen && !restored.includeCursor && !restored.hideDesktopIcons, "捕捉方案未持久化或意外改变全局设置。")
+        try check(Set(CaptureTask.allCases.map(\.shortcut)).count == 10 && CaptureTask.privacy.shortcut == .privateShot,
+            "快捷指令捕捉方式重复或隐私入口错误。")
+        let ruler = Mark(tool: .measure, a: CGPoint(x: 120, y: 70), b: CGPoint(x: 30, y: 70), ink: Ink(.measure))
+        var area = ruler
+        area.b.y = 30
+        try check(ruler.dimensions == "90 px" && area.dimensions == "90 × 40 px", "反向测量未按原图像素计算。")
+        guard let bitmap = Artwork.bitmap(160, 120) else { throw ShotError("无法准备测试图。") }
+        bitmap.setFillColor(NSColor.white.cgColor)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 160, height: 120))
+        bitmap.setFillColor(NSColor(hex: 0xff0000).cgColor)
+        bitmap.fill(CGRect(x: 90, y: 55, width: 8, height: 10))
+        var art = Artwork(bitmap.makeImage()!)
+        var lens = Mark(tool: .magnify, a: .zero, b: CGPoint(x: 160, y: 120), ink: Ink(.magnify))
+        lens.ink.magnification = 3
+        art.edits.marks = [lens]
+        func sample(_ image: CGImage) -> String? {
+            let frame = FrozenFrame(image: image, size: CGSize(width: 160, height: 120))
+            return PixelSample(frame, at: CGPoint(x: 122, y: 60))?.hex
+        }
+        try check(try sample(art.render()) == "#FF0000", "放大标注取样位置或倍率有误。")
+        let mask = Mark(tool: .mosaic, a: CGPoint(x: 90, y: 55), b: CGPoint(x: 98, y: 65), ink: Ink(.mosaic))
+        for marks in [[mask, lens], [lens, mask]] {
+            art.edits.marks = marks
+            try check(try sample(art.render()) == "#252830", "放大标注恢复了被遮挡内容。")
+        }
+        let edits = try JSONDecoder().decode(Edits.self, from: JSONEncoder().encode(art.edits))
+        try check(edits == art.edits, "放大标注草稿恢复失败。")
+        let report = IssueReport(title: "UI", steps: "1. Test", expected: "A", actual: "B")
+        let result = try await report.export(art, in: directory)
+        let second = try await report.export(art, in: directory)
+        let md = try String(contentsOf: result.appendingPathComponent("report.md"), encoding: .utf8)
+        let file = result.appendingPathComponent("screenshot.png")
+        try check(result != second && md.contains("(screenshot.png)") && md.contains("1. Test")
+            && !md.contains(directory.path) && !report.markdown(attachment: false).contains("screenshot.png"),
+            "报告丢失附件、覆盖已有文件或包含本机路径。")
+        try check(try sample(Artwork.load(file)) == "#252830", "报告附件未包含遮挡。")
+        let compare = try ComparisonImage.load(file)
+        try check(compare.size == CGSize(width: 160, height: 120), "对比图片尺寸错误。")
+        print("捕捉方案、快捷指令映射、像素测量、局部放大遮挡、对比图和问题报告通过")
+    }
+
     @MainActor static func checkDelivery(_ input: CGImage) async throws {
         let folder = url(UUID().uuidString)
         let board = NSPasteboard.withUniqueName()
@@ -330,6 +388,18 @@ extension Smoke {
         guard let batch = studio.batchWindow else { throw ShotError("批量处理窗口未打开。") }
         try await Task.sleep(for: .milliseconds(950))
         try Artwork.write(try await ownSource(batch).screenshot(), to: url("batch.png"))
+        var photos: [BatchImage] = []
+        for candidate in studio.batchCandidates.suffix(2) {
+            let image = try await BatchImage.prepare(candidate, oneX: false, folder: directory, selected: true)
+            photos.append(image)
+        }
+        studio.compare(photos.map(\.url), retaining: photos)
+        await studio.comparisonLoad?.value
+        guard let comparison = studio.comparisonWindow else { throw ShotError("未打开双图对比。") }
+        try await Task.sleep(for: .milliseconds(400))
+        try Artwork.write(try await ownSource(comparison).screenshot(), to: url("compare.png"))
+        comparison.close()
+        try check(studio.comparisonWindow == nil && comparison.contentViewController == nil, "关闭对比后仍持有图片。")
         batch.close()
         NSApp.windows.compactMap { $0 as? MainWindow }.filter { $0.recentID == studio.lastScreenshot?.id }.forEach { $0.close() }
         let text = try page(.down)

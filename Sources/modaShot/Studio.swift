@@ -75,6 +75,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     var privacyWindow: NSWindow?
     var libraryWindow: NSWindow?
     var batchWindow: NSWindow?
+    var comparisonWindow: NSWindow?
+    var comparisonLoad: Task<Void, Never>?
     var batchSaves = 0
     var conversion: Task<Void, Never>?
     private var settingsWindow: SettingsWindow?
@@ -188,6 +190,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         updateStatus()
         settingsWindow?.title = tr("modaShot 设置")
         libraryWindow?.title = tr("搜索截图")
+        comparisonWindow?.title = tr("双图对比")
         privacyWindow?.title = tr("核对遮挡")
         for window in windows { window.configureToolbar() }
     }
@@ -275,12 +278,29 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         item(tr("重复上次选区"), "repeat", .repeatArea) { self.handle(.repeatArea) }
         item(tr("窗口截图"), "macwindow", .window) { self.begin(.shot, scope: .window) }
         item(tr("全屏截图"), "display", .display) { self.begin(.shot, scope: .display) }
+        let plans = NSMenuItem(title: tr("捕捉方案"), action: nil, keyEquivalent: "")
+        plans.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
+        let planMenu = NSMenu()
+        for key in Shortcut.plans {
+            guard let plan = settings.plan(key) else { continue }
+            let hint = keys.hint(key)
+            let title = plan.title(for: key) + (hint.isEmpty ? "" : "　　 " + hint)
+            planMenu.addItem(MenuAction(title, plan.scope.symbol) { self.handle(key) })
+        }
+        planMenu.addItem(.separator())
+        planMenu.addItem(MenuAction(tr("编辑捕捉方案…"), "gearshape") {
+            self.settings.revealPlans = true
+            self.showShortcuts()
+        })
+        plans.submenu = planMenu
+        menu.addItem(plans)
         menu.addItem(.separator())
         item(tr("录 GIF"), Mode.gif.symbol, .gif) { self.begin(.gif) }
         item(tr("录视频"), Mode.video.symbol, .movie) { self.begin(.video) }
         item(tr("转换 GIF 或 MP4…"), "arrow.triangle.2.circlepath", nil, convertMovie)
         menu.addItem(.separator())
         item(tr("打开图片…"), "folder", nil, openFile)
+        item(tr("双图对比…"), "rectangle.split.2x1", nil, chooseComparison)
         item(tr("标注剪贴板图片"), "clipboard", nil, paste)
         if !previews.isEmpty || clipPreview != nil { item(tr("关闭全部浮窗"), "xmark.circle", nil, closePreviews) }
         let after = NSMenuItem(title: tr("截图后"), action: nil, keyEquivalent: "")
@@ -392,6 +412,13 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     private func showPrivacyWindow() {
         if let privacyWindow { presentWindow(privacyWindow) }
+    }
+    func startIntent(_ key: Shortcut) throws {
+        guard selection == nil, loading == nil, recorder == nil, privacyWindow == nil, NSApp.modalWindow == nil else {
+            throw ShotError(tr("请先完成当前操作。"))
+        }
+        startWindow?.close()
+        handle(key)
     }
     func handle(_ key: Shortcut, pasteboard: NSPasteboard = .general) {
         if privacyWindow != nil { showPrivacyWindow(); return }
@@ -512,7 +539,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         // 快速操作窗口可能在同一轮事件里交接给设置或编辑器。
         DispatchQueue.main.async { [weak self] in
             guard let self, startWindow == nil, settingsWindow == nil, windows.isEmpty,
-                libraryWindow == nil, batchWindow == nil, privacyWindow == nil else { return }
+                libraryWindow == nil, batchWindow == nil, comparisonWindow == nil, privacyWindow == nil else { return }
             NSApp.setActivationPolicy(.accessory)
         }
         if let window = notification.object as? NSWindow, window === privacyWindow {
@@ -524,6 +551,13 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         if let window = notification.object as? NSWindow, window === libraryWindow {
             window.contentViewController = nil
             libraryWindow = nil
+            return
+        }
+        if let window = notification.object as? NSWindow, window === comparisonWindow {
+            comparisonLoad?.cancel()
+            comparisonLoad = nil
+            window.contentViewController = nil
+            comparisonWindow = nil
             return
         }
         if let window = notification.object as? NSWindow, window === batchWindow {
@@ -963,6 +997,8 @@ extension Studio {
         if selection != nil { cancelCapture() }
     }
     func begin(_ mode: Mode, scope: Scope = .area, shortcut: Shortcut? = nil, scroll: ScrollAxis? = nil) {
+        let plan = settings.plan(shortcut)
+        let scope = plan?.scope ?? scope
         if privacyWindow != nil { showPrivacyWindow(); return }
         guard loading == nil, selection == nil, recorder == nil, NSApp.modalWindow == nil else {
             NSSound.beep()
@@ -1003,7 +1039,8 @@ extension Studio {
                 default: nil
                 }
                 let picker = SelectionSession(
-                    mode: mode, scope: scope, content: content, settings: settings, quickCommand: quickCommand, multiArea: shortcut == .multiArea
+                    mode: mode, scope: scope, content: content, settings: settings, quickCommand: quickCommand,
+                    multiArea: shortcut == .multiArea, plan: plan
                 ) {
                     source, mode, screen, delay, shot in
                     self.selection = nil

@@ -61,6 +61,7 @@ enum ScreenshotFormat: String, CaseIterable {
 @MainActor
 final class ScreenshotSettings: ObservableObject {
     @Published var page: SettingsPage = .screenshot
+    @Published var revealPlans = false
     @Published var generalPageID = UUID()
     static let durations = [3, 5, 10, 15, 30, 0]
     let defaults: UserDefaults
@@ -71,6 +72,9 @@ final class ScreenshotSettings: ObservableObject {
         didSet { defaults.set(try? JSONEncoder().encode(output), forKey: "outputPreferences") }
     }
 
+    @Published var plans: [String: CapturePlan] {
+        didSet { defaults.set(try? JSONEncoder().encode(plans), forKey: "capturePlans") }
+    }
     @Published var workflows: [String: ScreenshotAction] {
         didSet { defaults.set(try? JSONEncoder().encode(workflows), forKey: "workflows") }
     }
@@ -210,6 +214,9 @@ final class ScreenshotSettings: ObservableObject {
         windowShadow = defaults.bool(forKey: "windowShadow")
         windowClear = defaults.object(forKey: "windowClear") as? Bool ?? true
         folders = defaults.dictionary(forKey: "workflowFolders") as? [String: String] ?? [:]
+        plans = defaults.data(forKey: "capturePlans").flatMap {
+            try? JSONDecoder().decode([String: CapturePlan].self, from: $0)
+        } ?? [:]
         workflows =
             defaults.data(forKey: "workflows").flatMap {
                 try? JSONDecoder().decode([String: ScreenshotAction].self, from: $0)

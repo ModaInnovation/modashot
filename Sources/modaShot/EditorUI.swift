@@ -132,6 +132,7 @@ struct EditorView: View {
             annotationBar.padding(.horizontal, 19).padding(.bottom, 17)
         }.background(Color(nsColor: Theme.workspace).ignoresSafeArea())
             .sheet(item: $model.rangeAction) { action in ImageRangeSheet(model: model, action: action) }
+            .sheet(isPresented: $model.reporting) { ReportSheet(model: model) }
             .tint(Theme.accent).preferredColorScheme(.light)
     }
 
@@ -277,6 +278,12 @@ struct Inspector: View {
             numberField(tr("马赛克大小"), model.ink.width, 3...40) { change(\.width, $0, slider: true) }
         } else {
             if tool == .arrow { arrowPicker }
+            if tool == .magnify {
+                Picker(tr("放大倍数"), selection: Binding(get: { model.ink.magnification ?? 2 },
+                    set: { change(\.magnification, $0) })) {
+                    ForEach(2...4, id: \.self) { Text("\($0)×").tag($0) }
+                }.pickerStyle(.segmented)
+            }
             HStack {
                 Text(tr("颜色"))
                 Spacer()
@@ -326,10 +333,12 @@ struct Inspector: View {
                     change(\.width, $0, slider: true)
                 }
             }
-            numberField(tr("不透明度"), model.ink.opacity * 100, 5...100, unit: "%") {
-                change(\.opacity, $0 / 100, slider: true)
+            if tool != .magnify {
+                numberField(tr("不透明度"), model.ink.opacity * 100, 5...100, unit: "%") {
+                    change(\.opacity, $0 / 100, slider: true)
+                }
             }
-            Divider()
+            if tool != .magnify { Divider() }
             if tool == .text {
                 Picker(tr("字体"), selection: Binding(get: { model.ink.font }, set: { change(\.font, $0) })) {
                     ForEach(AnnotationFont.allCases, id: \.self) { font in Text(tr(font.rawValue)).tag(font) }
@@ -339,8 +348,8 @@ struct Inspector: View {
             }
             if [.rect, .oval].contains(tool) { toggle(tr("填充"), \.fill) }
             if [.rect, .oval, .line].contains(tool) { toggle(tr("虚线"), \.dashed) }
-            toggle(tr("阴影"), \.shadow)
-            if tool != .text || model.ink.label { toggle(tr("白色描边"), \.outline) }
+            if tool != .magnify { toggle(tr("阴影"), \.shadow) }
+            if ![.measure, .magnify].contains(tool) && (tool != .text || model.ink.label) { toggle(tr("白色描边"), \.outline) }
         }
         if model.tool == .select && model.selected != nil {
             Button(tr("删除标注"), role: .destructive, action: model.delete)
