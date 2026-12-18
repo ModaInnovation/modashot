@@ -69,6 +69,9 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     let settings: ScreenshotSettings
     let recall: CaptureRecall
     private var startWindow: StartWindow?
+    var privacy: PrivacyReview?
+    var privacyWindow: NSWindow?
+    var libraryWindow: NSWindow?
     var batchWindow: NSWindow?
     private var settingsWindow: SettingsWindow?
     private var restoreSettings = false
@@ -79,6 +82,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private var countdown: NSPanel?
     private var cancelKey: Any?
     private var recorder: Recorder?
+    let recordings = RecordingStore()
+    private var discardOnQuit = false
     private(set) var previews: [PreviewCard] = []
     var preview: PreviewCard? { previews.last }
     private var lastRegion: (CGDirectDisplayID, CGRect)?
@@ -123,7 +128,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             }
         } catch { self.error(error) }
         outputChanges = settings.$output.dropFirst().sink { [weak self] limits in
-            do { try self?.store.prune(limits) } catch { self?.error(error) }
+            do {
+                try self?.store.prune(limits)
+                self?.removePrunedHistory()
+            } catch { self?.error(error) }
         }
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.status = status
@@ -139,6 +147,13 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             object: nil)
         buildEditMenu()
         keys.start()
+        Task {
+            let clips = await recordings.recover()
+            for clip in clips {
+                unsaved.formUnion(clip.files)
+                remember(Recent(media: .recording(clip)))
+            }
+        }
         UpdateCenter.shared.start()
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification,
@@ -155,6 +170,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         buildEditMenu()
         updateStatus()
         settingsWindow?.title = tr("modaShot 设置")
+        libraryWindow?.title = tr("搜索截图")
+        privacyWindow?.title = tr("核对遮挡")
         for window in windows { window.configureToolbar() }
     }
 
@@ -217,7 +234,12 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             item(tr("取消捕捉"), "xmark") { self.cancelCapture() }
             return
         }
+        if privacyWindow != nil {
+            item(tr("核对遮挡"), "lock.shield") { self.showPrivacyWindow() }
+            return
+        }
         item(tr("区域截图"), "rectangle.dashed", .screenshot) { self.begin(.shot) }
+        item(tr("隐私截图"), "lock.shield", .privateShot) { self.handle(.privateShot) }
         for axis in ScrollAxis.allCases {
             item(tr(axis.rawValue + "截图"), axis.symbol) { self.begin(.shot, scroll: axis) }
         }
@@ -245,6 +267,9 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             let recent = NSMenuItem(title: tr("最近捕捉"), action: nil, keyEquivalent: "")
             recent.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
             let list = NSMenu()
+            if history.contains(where: { $0.historyPhoto != nil }) {
+                list.addItem(MenuAction(tr("搜索截图…"), "magnifyingglass", action: showLibrary))
+            }
             if let latest = lastScreenshot {
                 func command(_ key: Shortcut, _ symbol: String) {
                     let binding = keys.hint(key)
@@ -305,9 +330,16 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         showSettings()
         settingsWindow?.select(.shortcuts)
     }
+    private func showPrivacyWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        privacyWindow?.deminiaturize(nil)
+        privacyWindow?.makeKeyAndOrderFront(nil)
+    }
     func handle(_ key: Shortcut, pasteboard: NSPasteboard = .general) {
+        if privacyWindow != nil { showPrivacyWindow(); return }
         if NSApp.modalWindow != nil { return }
         switch key {
+        case .privateShot: begin(.shot, shortcut: .privateShot)
         case .screenshot: begin(.shot)
         case .repeatArea, .quickCopy, .quickEdit, .quickSave: begin(.shot, shortcut: key)
         case .window: begin(.shot, scope: .window)
@@ -410,6 +442,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         didOpen = true
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === privacyWindow { return privacy?.exporting != true }
         guard let win = sender as? MainWindow else { return true }
         if win.clip?.progress != nil {
             NSSound.beep()
@@ -418,6 +451,17 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         return true
     }
     func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === privacyWindow {
+            window.contentViewController = nil
+            privacyWindow = nil
+            privacy = nil
+            return
+        }
+        if let window = notification.object as? NSWindow, window === libraryWindow {
+            window.contentViewController = nil
+            libraryWindow = nil
+            return
+        }
         if let window = notification.object as? NSWindow, window === batchWindow {
             batchWindow = nil
             return
@@ -442,6 +486,14 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         win.editor = nil
         win.clip = nil
     }
+    private func removePrunedHistory() {
+        let kept = Set(store.shots.map(\.id))
+        history.removeAll { entry in
+            guard let photo = entry.historyPhoto, let id = photo.storedID, !kept.contains(id) else { return false }
+            try? FileManager.default.removeItem(at: photo.file)
+            return true
+        }
+    }
     private func remember(_ entry: Recent) {
         history.removeAll { $0.id == entry.id }
         history.insert(entry, at: 0)
@@ -461,7 +513,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             let old = history.remove(at: i)
             switch old.media {
             case .image(let photo): if !photo.isExample { try? FileManager.default.removeItem(at: photo.file) }
-            case .recording(let clip): for url in clip.files { try? FileManager.default.removeItem(at: url) }
+            case .recording(let clip):
+                if let folder = clip.files.first?.deletingLastPathComponent() {
+                    do { try recordings.remove(folder) } catch { recordings.message = error.localizedDescription }
+                }
             }
         }
     }
@@ -488,7 +543,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                     let art = try await photo.artwork()
                     let editor = EditorModel(art, name: photo.name, sample: photo.isExample, settings: settings) {
                         [weak self] changes in
-                        if photo.isCapture && photo.edits != changes { self?.batchWindow?.close() }
+                        if photo.edits != changes {
+                            if photo.isCapture { self?.batchWindow?.close() }
+                            self?.libraryWindow?.close()
+                        }
                         photo.edits = changes
                     }
                     editor.sourceScale = photo.scale
@@ -537,7 +595,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     ) {
         let file = exampleURL ?? sessionURL.appendingPathComponent(UUID().uuidString + ".png")
         let photo = PhotoEntry(name: name, source: image, example: exampleURL != nil, url: file,
-            capture: capture != nil || edits != nil)
+            capture: capture != nil || edits != nil, sourceApp: capture?.1.sourceApp)
         if let edits { photo.edits = edits }
         photo.scale = scale
         let entry = Recent(media: .image(photo))
@@ -553,7 +611,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         } else {
             reopen(entry)
         }
-        let date = Date()
+        let date = photo.date
         let keep = capture != nil && settings.output.days > 0
         if keep { savingScreenshots += 1 }
         let size = CGSize(width: image.width, height: image.height)
@@ -563,8 +621,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             guard success, settings.output.days > 0 else { return }
             do {
                 let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-                let saved = SavedShot(id: entry.id, name: name, date: date, size: size, scale: scale, bytes: bytes)
+                let saved = SavedShot(id: entry.id, name: name, date: date, size: size, scale: scale, bytes: bytes,
+                    sourceApp: photo.sourceApp)
                 try store.retain(saved, source: file, limits: settings.output)
+                removePrunedHistory()
             } catch { self.error(error) }
         }
     }
@@ -670,19 +730,35 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         addImage(image, name: settings.fileName(tr("粘贴")))
         return true
     }
-    func markExported(_ clip: Clip) { unsaved.subtract(clip.files) }
+    func markExported(_ clip: Clip) {
+        do {
+            try recordings.markExported(clip)
+            unsaved.subtract(clip.files)
+        } catch { self.error(error) }
+    }
+    func cleanRecordings() {
+        let openFiles = windows.compactMap { $0.clip?.clip.files.first }
+        let protected = Set((openFiles + Array(unsaved)).map { $0.deletingLastPathComponent() })
+        let removed = recordings.cleanExported(excluding: protected)
+        history.removeAll { entry in
+            guard case .recording(let clip) = entry.media, let file = clip.files.first else { return false }
+            return removed.contains(file.deletingLastPathComponent())
+        }
+    }
     var updateBlocker: String? {
+        if privacy != nil { return tr("请先完成隐私截图。") }
         if recorder != nil || selection != nil || loading != nil { return tr("请先结束捕捉，再安装更新。") }
         if savingScreenshots > 0 || windows.contains(where: { $0.clip?.progress != nil || $0.editor?.busy == true }) {
             return tr("请等待保存或导出完成，再安装更新。")
         }
-        if !unsaved.isEmpty { return tr("请先导出录制，再安装更新。") }
+        if recordings.recovering || !unsaved.isEmpty { return tr("请先导出录制，再安装更新。") }
         if windows.contains(where: { $0.editor?.hasPendingEdits == true }) {
             return tr("请保存标注或关闭编辑窗口，再安装更新。")
         }
         return nil
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if privacy?.exporting == true || recordings.recovering { return .terminateCancel }
         if recorder != nil {
             recorder?.stop()
             return .terminateCancel
@@ -695,15 +771,22 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         if !unsaved.isEmpty {
             let a = NSAlert()
             a.messageText = tr("还有未导出的录制")
-            a.informativeText = tr("退出会清除本次运行的临时文件。你可以在最近捕捉中打开并导出。")
+            a.informativeText = tr("保留后，下次启动可在最近捕捉中继续导出。")
+            a.addButton(withTitle: tr("保留并退出"))
             a.addButton(withTitle: tr("取消"))
             a.addButton(withTitle: tr("放弃并退出"))
-            if a.runModal() != .alertSecondButtonReturn { return .terminateCancel }
+            let response = a.runModal()
+            if response == .alertSecondButtonReturn { return .terminateCancel }
+            discardOnQuit = response == .alertThirdButtonReturn
         }
         return .terminateNow
     }
     func applicationWillTerminate(_ notification: Notification) {
         keys.stop()
+        if discardOnQuit {
+            for folder in Set(unsaved.map { $0.deletingLastPathComponent() }) { try? recordings.remove(folder) }
+        }
+        _ = recordings.cleanExported(excluding: [])
         try? FileManager.default.removeItem(at: sessionURL)
     }
 }
@@ -711,6 +794,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
 extension Studio {
     @objc private func screensChanged() { if selection != nil { cancelCapture() } }
     func begin(_ mode: Mode, scope: Scope = .area, shortcut: Shortcut? = nil, scroll: ScrollAxis? = nil) {
+        if privacyWindow != nil { showPrivacyWindow(); return }
         guard loading == nil, selection == nil, recorder == nil, NSApp.modalWindow == nil else {
             NSSound.beep()
             return
@@ -720,7 +804,9 @@ extension Studio {
             return
         }
         startWindow?.close()
+        libraryWindow?.close()
         batchWindow?.close()
+        if shortcut == .privateShot { recall.clear() }
         for card in previews { card.panel?.orderOut(nil) }
         keys.cancel()
         previousApp = NSWorkspace.shared.frontmostApplication
@@ -746,6 +832,7 @@ extension Studio {
                     }
                     self.capture(mode, source: source, screen: screen, delay: delay, shot: shot)
                 }
+                picker.shot.sourceApp = previousApp?.localizedName
                 picker.shot.scroll = scroll
                 if shortcut == .repeatArea {
                     guard let (id, box) = lastRegion,
@@ -759,7 +846,11 @@ extension Studio {
                     capture(.shot, source: source, screen: screen, delay: 0, shot: picker.shot)
                     return
                 }
-                if let shortcut {
+                if shortcut == .privateShot {
+                    picker.shot.isPrivate = true
+                    picker.shot.action = .annotate
+                    picker.shot.scroll = nil
+                } else if let shortcut {
                     picker.shot.action = settings.workflow(shortcut)
                     picker.shot.folder = settings.saveFolder(shortcut)
                 }
@@ -823,6 +914,16 @@ extension Studio {
             try await Task.sleep(for: .seconds(1))
         }
     }
+    func completeScreenshot(_ image: CGImage, shot: ShotOptions, screen: NSScreen, scale: CGFloat,
+        source: CaptureSource? = nil) {
+        if shot.isPrivate {
+            showPrivacy(image, scale: scale)
+            return
+        }
+        if let region = source?.region, let id = screen.displayID { lastRegion = (id, region) }
+        addImage(image, name: settings.fileName(tr("截屏")), capture: (screen, shot), scale: scale, source: source)
+    }
+
     private func capture(_ mode: Mode, source: CaptureSource, screen: NSScreen, delay: Int, shot: ShotOptions) {
         loading = Task {
             do {
@@ -857,16 +958,17 @@ extension Studio {
                     settings.playCaptureSound()
                     loading = nil
                     restoreWindows()
-                    if let region = source.region, let id = screen.displayID { lastRegion = (id, region) }
-                    addImage(
-                        image, name: settings.fileName(tr("截屏")), capture: (screen, shot),
-                        scale: CGFloat(source.filter.pointPixelScale), source: source)
+                    completeScreenshot(image, shot: shot, screen: screen, scale: CGFloat(source.filter.pointPixelScale),
+                        source: source)
                 } else {
+                    let name = settings.fileName(mode == .gif ? tr("动图") : tr("录屏"))
+                    let folder = try recordings.create(name: name, mode: mode, fps: options.fps)
                     let rec = Recorder(
-                        mode, source: source, options: options, screen: screen, directory: sessionURL,
-                        name: settings.fileName(mode == .gif ? tr("动图") : tr("录屏"))
+                        mode, source: source, options: options, screen: screen, directory: folder, name: name
                     ) { clip, error in
                         self.recorder = nil
+                        if clip == nil { try? self.recordings.removeEmpty(folder) }
+                        self.recordings.refreshSize()
                         self.updateStatus()
                         self.keys.setRecording(false)
                         self.restoreWindows()

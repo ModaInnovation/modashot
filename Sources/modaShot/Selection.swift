@@ -15,6 +15,8 @@ struct ShotOptions {
     var hideDesktopIcons: Bool
     var folder: URL?
     var scroll: ScrollAxis?
+    var isPrivate = false
+    var sourceApp: String?
     var windowShadow = false
     var windowClear = true
 }
@@ -51,7 +53,7 @@ final class SelectionSession: ObservableObject {
     private var frames: [CGDirectDisplayID: FrozenFrame] = [:]
     private var windowFrames: [CGWindowID: Task<CGImage?, Never>] = [:]
     private var refresh: Task<Void, Never>?
-    var freezes: Bool { freezeScreen && mode == .shot && delay == 0 && shot.scroll == nil }
+    var freezes: Bool { (freezeScreen || shot.isPrivate) && mode == .shot && delay == 0 && shot.scroll == nil }
     private var panels: [NSPanel] = []
     private let content: SCShareableContent
     private let windows: [SCWindow]
@@ -248,6 +250,7 @@ final class SelectionSession: ObservableObject {
                 NSSound.beep()
                 return
             }
+            shot.sourceApp = window.owningApplication?.applicationName
             let frozen = frame(for: view.display)
             let filter = frozen == nil ? SCContentFilter(desktopIndependentWindow: window) : displayFilter(view.display)
             let source = CaptureSource(
@@ -262,6 +265,10 @@ final class SelectionSession: ObservableObject {
             }
             let filter = displayFilter(view.display)
             let box = scope == .area ? view.selection.integral.intersection(view.bounds) : nil
+            if let box {
+                let point = box.center.offset(view.display.frame.minX, view.display.frame.minY)
+                shot.sourceApp = window(at: point)?.owningApplication?.applicationName ?? shot.sourceApp
+            }
             close(source: CaptureSource(filter: filter, region: box, frozen: frame(for: view.display)), edit: edit)
         }
     }
@@ -514,7 +521,10 @@ struct CaptureBar: View {
     var body: some View {
         HStack(spacing: 8) {
             ToolButton(symbol: "xmark", title: tr("取消　Esc"), size: 13) { session.cancel() }
-            if !session.reviewing {
+            if session.shot.isPrivate {
+                Label(tr("隐私截图"), systemImage: "lock.shield")
+                scopes.labelsHidden().pickerStyle(.segmented).fixedSize()
+            } else if !session.reviewing {
                 Menu {
                     modes
                 } label: {
@@ -533,60 +543,62 @@ struct CaptureBar: View {
                     active: systemAudio
                 ) { systemAudio.toggle() }
             }
-            Menu {
-                if session.reviewing {
-                    Menu(tr("选择捕捉方式")) { modes }
-                    scopes
-                    Divider()
-                }
-                Picker(tr("倒计时"), selection: $session.delay) {
-                    Text(tr("立即")).tag(0)
-                    Text(tr("3 秒")).tag(3)
-                    Text(tr("5 秒")).tag(5)
-                }
-                if session.mode.isMovie {
-                    let gif = session.mode == .gif
-                    RecordingQuality(gif: gif, fps: gif ? $gifFPS : $videoFPS, size: gif ? $gifSize : $videoSize)
-                    Divider()
-                    Toggle(tr("显示指针"), isOn: Binding(get: { !hideCursor }, set: { hideCursor = !$0 }))
-                    Toggle(tr("突出显示点击"), isOn: $clicks).disabled(hideCursor)
-                } else {
-                    Divider()
-                    Picker(tr("仅本次截图"), selection: $session.shot.action) {
-                        ForEach(session.choices, id: \.self) { action in Text(action.title).tag(action) }
-                    }.pickerStyle(.inline)
-                    if session.scope == .area {
-                        Picker(tr("滚动截图"), selection: $session.shot.scroll) {
-                            Text(tr("关闭")).tag(ScrollAxis?.none)
-                            ForEach(ScrollAxis.allCases, id: \.self) { axis in
-                                Text(tr(axis.rawValue)).tag(Optional(axis))
+            if !session.shot.isPrivate {
+                Menu {
+                    if session.reviewing {
+                        Menu(tr("选择捕捉方式")) { modes }
+                        scopes
+                        Divider()
+                    }
+                    Picker(tr("倒计时"), selection: $session.delay) {
+                        Text(tr("立即")).tag(0)
+                        Text(tr("3 秒")).tag(3)
+                        Text(tr("5 秒")).tag(5)
+                    }
+                    if session.mode.isMovie {
+                        let gif = session.mode == .gif
+                        RecordingQuality(gif: gif, fps: gif ? $gifFPS : $videoFPS, size: gif ? $gifSize : $videoSize)
+                        Divider()
+                        Toggle(tr("显示指针"), isOn: Binding(get: { !hideCursor }, set: { hideCursor = !$0 }))
+                        Toggle(tr("突出显示点击"), isOn: $clicks).disabled(hideCursor)
+                    } else {
+                        Divider()
+                        Picker(tr("仅本次截图"), selection: $session.shot.action) {
+                            ForEach(session.choices, id: \.self) { action in Text(action.title).tag(action) }
+                        }.pickerStyle(.inline)
+                        if session.scope == .area {
+                            Picker(tr("滚动截图"), selection: $session.shot.scroll) {
+                                Text(tr("关闭")).tag(ScrollAxis?.none)
+                                ForEach(ScrollAxis.allCases, id: \.self) { axis in
+                                    Text(tr(axis.rawValue)).tag(Optional(axis))
+                                }
                             }
                         }
+                        if session.scope == .window {
+                            Toggle(tr("窗口阴影"), isOn: $session.shot.windowShadow)
+                            Toggle(tr("透明背景"), isOn: $session.shot.windowClear)
+                        }
+                        Toggle(tr("包含鼠标指针"), isOn: $session.shot.includeCursor).disabled(session.shot.scroll != nil)
+                        if session.scope != .window {
+                            Toggle(tr("隐藏桌面图标"), isOn: $session.shot.hideDesktopIcons)
+                        }
                     }
-                    if session.scope == .window {
-                        Toggle(tr("窗口阴影"), isOn: $session.shot.windowShadow)
-                        Toggle(tr("透明背景"), isOn: $session.shot.windowClear)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "slider.horizontal.3")
+                        if session.mode.isMovie {
+                            Text("\(session.mode == .gif ? gifFPS : videoFPS) fps")
+                        } else if !session.reviewing {
+                            Text(session.shot.action.title)
+                        }
+                        if session.delay > 0 { Text(tr("%ld 秒", session.delay)) }
                     }
-                    Toggle(tr("包含鼠标指针"), isOn: $session.shot.includeCursor).disabled(session.shot.scroll != nil)
-                    if session.scope != .window {
-                        Toggle(tr("隐藏桌面图标"), isOn: $session.shot.hideDesktopIcons)
-                    }
+                }.menuStyle(.borderlessButton).fixedSize().tint(Theme.ink)
+                    .accessibilityLabel(tr("捕捉选项与倒计时")).help(tr("捕捉选项与倒计时"))
+                if session.reviewing && session.shot.action.destination != .editor {
+                    Button(tr("编辑"), systemImage: "pencil") { session.confirm(edit: true) }
+                        .buttonStyle(.borderless).tint(Theme.ink)
                 }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "slider.horizontal.3")
-                    if session.mode.isMovie {
-                        Text("\(session.mode == .gif ? gifFPS : videoFPS) fps")
-                    } else if !session.reviewing {
-                        Text(session.shot.action.title)
-                    }
-                    if session.delay > 0 { Text(tr("%ld 秒", session.delay)) }
-                }
-            }.menuStyle(.borderlessButton).fixedSize().tint(Theme.ink)
-                .accessibilityLabel(tr("捕捉选项与倒计时")).help(tr("捕捉选项与倒计时"))
-            if session.reviewing && session.shot.action.destination != .editor {
-                Button(tr("编辑"), systemImage: "pencil") { session.confirm(edit: true) }
-                    .buttonStyle(.borderless).tint(Theme.ink)
             }
             Button { session.confirm() } label: {
                 Text(confirmTitle).frame(minWidth: 52)
@@ -615,6 +627,7 @@ struct CaptureBar: View {
     }
 
     private var confirmTitle: String {
+        if session.shot.isPrivate { return tr("核对遮挡") }
         if session.mode.isMovie { return tr("开始录制") }
         if session.shot.scroll != nil { return tr("开始拼接") }
         guard session.reviewing else { return tr("截图") }

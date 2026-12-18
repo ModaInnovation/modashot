@@ -1,0 +1,148 @@
+import AppKit
+import AVFoundation
+import SwiftUI
+
+extension Smoke {
+    @MainActor static func checkReliability() async throws {
+        let suite = "modaShot.reliability." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        settings.privateKeywords = "internal.example\nProject Phoenix"
+        let rules = ScreenshotSettings(defaults: defaults).privateKeywords
+        let samples = ["hello@example.com", "182 0000 0000", "10.2.3.4", "/Users/test/Documents/",
+            "Authorization: Bearer sample", "https://INTERNAL.example/", "Project Phoenix", "public heading"]
+        let lines = samples.enumerated().map { index, text in
+            RecognizedLine(text: text, box: CGRect(x: 10, y: 10 + index * 50, width: 240, height: 26))
+        }
+        let area = CGRect(x: 0, y: 0, width: 280, height: 400)
+        var masks = PrivacyMask.detect(lines, rules: rules, bounds: area)
+        try check(masks.count == samples.count - 1, "敏感字段或自定义规则失效。")
+        masks[1].enabled = false
+        let bitmap = Artwork.bitmap(280, 400)!
+        bitmap.setFillColor(NSColor.white.cgColor)
+        bitmap.fill(area)
+        let original = bitmap.makeImage()!
+        let result = try PrivacyMask.flattened(original, masks: masks)
+        let pixels = NSBitmapImageRep(cgImage: result)
+        let covered = pixels.colorAt(x: 60, y: 20)!.usingColorSpace(.sRGB)!
+        let uncovered = pixels.colorAt(x: 60, y: 70)!.usingColorSpace(.sRGB)!
+        try check(covered.alphaComponent == 1 && covered.redComponent < 0.25 && uncovered.redComponent > 0.95,
+            "遮挡必须完全不透明，取消遮挡的位置应显示原图。")
+        let now = Date()
+        let item = HistoryItem(id: UUID(), name: "Screenshot", date: now, application: "Browser", preview: result,
+            text: "Local text 本地识别")
+        try check(item.matches("本地", app: "Browser", days: 1) && item.matches("LOCAL", app: "", days: 0)
+            && !item.matches("", app: "Terminal", days: 0)
+            && !item.matches("", app: "", days: 1, now: now.addingTimeInterval(90_000)), "历史筛选错误。")
+        let old = SavedShot(id: UUID(), name: "older", date: now, size: area.size, scale: 2, bytes: 256)
+        let upgraded = try JSONDecoder().decode(SavedShot.self, from: JSONEncoder().encode(old))
+        try check(upgraded.sourceApp == nil, "旧历史格式读取失败。")
+        var format = AudioStreamBasicDescription()
+        format.mFormatFlags = kAudioFormatFlagIsFloat
+        format.mBitsPerChannel = 32
+        var audio: [Float] = [0.1, -0.8, 0.2, 0.0]
+        let peak = audio.withUnsafeMutableBytes { bytes in
+            RecordingMeter.peak(AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(bytes.count),
+                mData: bytes.baseAddress), format: format)
+        }
+        let meter = RecordingMeter()
+        meter.add(peak, microphone: true)
+        meter.add(0.4, microphone: false)
+        let levels = meter.drain()
+        try check(abs(levels.microphone - 0.8) < 0.001 && levels.system == 0.4 && meter.drain().microphone == 0,
+            "音频电平串线或取峰值错误。")
+        var signal = RecordingSignal()
+        signal.update(0, elapsed: 7)
+        try check(!signal.silent, "过早提示无信号。")
+        signal.update(0, elapsed: 9)
+        try check(signal.silent, "未提示无信号。")
+        signal.update(peak, elapsed: 10)
+        try check(!signal.silent && signal.level > 0, "声音恢复后仍显示告警。")
+        let previous = url("verified.mp4")
+        try Data("original".utf8).write(to: previous)
+        do {
+            try await MediaExport.write(to: previous, verify: { try await MediaExport.validateVideo($0) }) { temp in
+                try Data("invalid".utf8).write(to: temp)
+            }
+        } catch {}
+        try check(try Data(contentsOf: previous) == Data("original".utf8), "损坏的成片覆盖了已有文件。")
+        print("逐项遮挡、关键词、历史筛选、音频电平与无信号提示、导出回滚通过")
+    }
+
+    @MainActor static func checkRecovery(_ segments: [URL]) async throws {
+        let root = url(UUID().uuidString)
+        let manager = FileManager.default
+        defer { try? manager.removeItem(at: root) }
+        var owner: RecordingStore? = RecordingStore(root: root)
+        let directory = try owner!.create(name: "可恢复片段", mode: .video, fps: 30)
+        for (index, source) in segments.enumerated() {
+            try manager.copyItem(at: source, to: directory.appendingPathComponent("00000\(index)-test.mp4"))
+        }
+        try Data("partial".utf8).write(to: directory.appendingPathComponent("000002-test.mp4"))
+        let other = RecordingStore(root: root)
+        try check(await other.recover().isEmpty, "活动录制被其他实例接管。")
+        owner = nil
+        let recovered = await other.recover()
+        guard let clip = recovered.first else { throw ShotError("异常退出后没有找回可用片段。") }
+        try check(clip.files.count == segments.count && other.damaged == 1 && other.bytes > 0,
+            "恢复片段或缓存统计不正确。")
+        try check(await other.recover().isEmpty, "同一片段被重复恢复。")
+        try check(other.cleanExported(excluding: []).isEmpty, "清理误删未导出片段。")
+        try other.markExported(clip)
+        try check(other.cleanExported(excluding: [directory]).isEmpty, "清理误删打开中的片段。")
+        try check(other.cleanExported(excluding: []).contains(directory) && !manager.fileExists(atPath: directory.path),
+            "导出完成后的缓存未清理。")
+        print("录制目录互斥、异常恢复、跳过损坏片段、缓存用量与安全清理通过")
+    }
+
+    @MainActor static func checkPrivacyWindows(on screen: NSScreen) async throws {
+        let suite = "modaShot.private." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        let studio = Studio(defaults: defaults)
+        let board = NSPasteboard.withUniqueName()
+        let manager = FileManager.default
+        try manager.createDirectory(at: studio.sessionURL, withIntermediateDirectories: true)
+        defer {
+            studio.privacyWindow?.close()
+            studio.libraryWindow?.close()
+            studio.closePreviews()
+            board.releaseGlobally()
+            defaults.removePersistentDomain(forName: suite)
+            try? manager.removeItem(at: studio.sessionURL)
+        }
+        let sample = try page(.down).cropping(to: CGRect(x: 0, y: 0, width: 800, height: 450))!
+        studio.settings.action = ScreenshotAction(destination: .preview, copies: true, saves: true)
+        studio.settings.folder = studio.sessionURL
+        studio.settings.privateKeywords = "Section"
+        let boardState = NSPasteboard.general.changeCount
+        let origin = FrozenFrame(image: sample, size: CGSize(width: 800, height: 450))
+        studio.recall.keep(origin, region: CGRect(x: 0, y: 0, width: 200, height: 200), for: UUID())
+        var shot = ShotOptions(action: studio.settings.action, includeCursor: false, hideDesktopIcons: true)
+        shot.isPrivate = true
+        studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
+        guard let review = studio.privacy, let panel = studio.privacyWindow else { throw ShotError("未打开隐私核对。") }
+        for _ in 0..<160 where review.scanning { try await Task.sleep(for: .milliseconds(50)) }
+        try check(!review.scanning && !review.masks.isEmpty, "没有自动检测到遮挡内容。")
+        try check(studio.history.isEmpty && studio.recall.frame == nil && studio.preview == nil,
+            "隐私截图进入历史、回溯或浮窗。")
+        try check(try manager.contentsOfDirectory(atPath: studio.sessionURL.path).isEmpty, "隐私原图被写入临时目录。")
+        try check(NSPasteboard.general.changeCount == boardState, "确认前写入了系统剪贴板。")
+        try await Task.sleep(for: .milliseconds(350))
+        try Artwork.write(try await ownSource(panel).screenshot(), to: url("privacy.png"))
+        review.confirm(save: false, pasteboard: board)
+        for _ in 0..<100 where review.exporting { try await Task.sleep(for: .milliseconds(40)) }
+        try check(board.data(forType: .png) != nil && studio.privacy == nil && studio.history.isEmpty,
+            "隐私截图确认后未释放或没有交付图像。")
+        shot.isPrivate = false
+        shot.sourceApp = "Browser"
+        shot.action = .preview
+        studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
+        studio.showLibrary()
+        try await Task.sleep(for: .milliseconds(620))
+        guard let library = studio.libraryWindow else { throw ShotError("搜索窗口未显示。") }
+        try Artwork.write(try await ownSource(library).screenshot(), to: url("history.png"))
+        try check(studio.lastScreenshot?.historyPhoto?.sourceApp == "Browser", "历史遗漏来源信息。")
+        print("隐私截图绕过原图输出、历史、回溯与浮窗，核对和历史窗口通过")
+    }
+}

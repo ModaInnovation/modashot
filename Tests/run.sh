@@ -17,5 +17,5 @@ done
 swiftc -whole-module-optimization -num-threads 3 -target arm64-apple-macos15.0 \
     -parse-as-library -F "$sparkle" -framework Sparkle \
     -Xlinker -rpath -Xlinker "$sparkle" \
-    "${files[@]}" Tests/Smoke.swift Tests/Professional.swift -o "$sparkle/Smoke"
+    "${files[@]}" Tests/Smoke.swift Tests/Professional.swift Tests/Reliability.swift -o "$sparkle/Smoke"
 "$sparkle/Smoke" "$qa/proof" "$@"

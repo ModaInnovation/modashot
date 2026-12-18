@@ -180,6 +180,9 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         case .recent:
             menu.addItem(MenuAction(tr("打开图片…"), "folder", action: studio.openFile))
             menu.addItem(MenuAction(tr("从剪贴板打开"), "clipboard", action: studio.paste))
+            if studio.history.contains(where: { $0.historyPhoto != nil }) {
+                menu.addItem(MenuAction(tr("搜索截图…"), "magnifyingglass", action: studio.showLibrary))
+            }
             if !studio.history.isEmpty {
                 menu.addItem(.separator())
                 menu.addItem(.sectionHeader(title: tr("最近捕捉")))

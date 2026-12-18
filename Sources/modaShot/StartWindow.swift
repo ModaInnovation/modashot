@@ -66,6 +66,7 @@ private struct StartView: View {
                 action(.screenshot, "rectangle.dashed")
                 action(.window, "macwindow")
                 action(.display, "display")
+                action(.privateShot, "lock.shield")
                 Divider().padding(.vertical, 4)
                 action(.gif, "livephoto")
                 action(.movie, "video")

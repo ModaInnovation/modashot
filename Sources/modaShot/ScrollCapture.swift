@@ -4,7 +4,11 @@ import SwiftUI
 enum ScrollAxis: String, CaseIterable {
     case down = "向下滚动"
     case right = "向右滚动"
-    var symbol: String { self == .right ? "arrow.right.to.line" : "arrow.down.to.line" }
+    case up = "向上滚动"
+    case left = "向左滚动"
+    var horizontal: Bool { self == .right || self == .left }
+    var backward: Bool { self == .up || self == .left }
+    var symbol: String { "arrow." + String(describing: self) + ".to.line" }
 }
 
 // 仅缩小垂直于滚动方向的一边，沿滚动轴保留逐像素精度。
@@ -75,56 +79,106 @@ private struct StripSamples {
 }
 
 actor ScrollMosaic {
+    private struct Step {
+        let image: CGImage
+        let start: Int
+        var shift: Int
+    }
     let axis: ScrollAxis
     private var previous: StripSamples?
     private var last: CGImage?
     private var pieces: [CGImage] = []
+    private var steps: [Step] = []
     private var offset = 0
     private var start = 0
     init(_ axis: ScrollAxis) { self.axis = axis }
-    private var horizontal: Bool { axis == .right }
-    private func rect(_ origin: Int, _ length: Int, _ image: CGImage) -> CGRect {
-        horizontal
-            ? CGRect(x: origin, y: 0, width: length, height: image.height)
-            : CGRect(x: 0, y: origin, width: image.width, height: length)
+    private var horizontal: Bool { axis.horizontal }
+    private var length: Int { offset + (previous?.length ?? 0) }
+    var canUndo: Bool { !steps.isEmpty }
+
+    // 拼接沿滚动方向累积，上、左方向只反转坐标和片段次序，原始像素始终正向。
+    private func rect(_ origin: Int, _ count: Int, extent: Int, cross: Int) -> CGRect {
+        let position = axis.backward ? extent - origin - count : origin
+        return horizontal ? CGRect(x: position, y: 0, width: count, height: cross)
+            : CGRect(x: 0, y: position, width: cross, height: count)
+    }
+    private func cross(_ image: CGImage) -> Int { horizontal ? image.height : image.width }
+    private func validate(_ total: Int, image: CGImage) throws {
+        guard total <= 60000, total * cross(image) <= 64_000_000 else {
+            throw ShotError(tr("已达到长图尺寸上限，请完成截图。"))
+        }
+    }
+    private func slice(_ step: Step, extent: Int) throws -> (CGImage, Int) {
+        let cut = (extent + step.shift) / 2
+        let box = rect(step.start, cut - step.start, extent: extent, cross: cross(step.image))
+        guard cut > step.start, let part = step.image.cropping(to: box),
+            let bitmap = Artwork.bitmap(part.width, part.height) else { throw ShotError(tr("无法拼接图片。")) }
+        bitmap.draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
+        guard let copy = bitmap.makeImage() else { throw ShotError(tr("无法保存图片片段。")) }
+        return (copy, cut - step.shift)
     }
     func append(_ image: CGImage) throws -> Int? {
         let sample = try StripSamples(image, horizontal: horizontal)
         if let previous, let last {
-            guard image.width == last.width, image.height == last.height, let shift = previous.offset(to: sample)
-            else { return nil }
-            guard shift > 0 else { return offset + sample.length }
-            let length = offset + shift + sample.length
-            let cross = horizontal ? image.height : image.width
-            guard length <= 60000, length * cross <= 64_000_000 else { throw ShotError(tr("已达到长图尺寸上限，请完成截图。")) }
-            // 在重叠区域中部切换帧，保留开头和结尾各一次，跳过固定标题栏。
-            let cut = (sample.length + shift) / 2
-            guard let part = last.cropping(to: rect(start, cut - start, last)),
-                let bitmap = Artwork.bitmap(part.width, part.height)
-            else { throw ShotError(tr("无法拼接图片。")) }
-            bitmap.draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
-            guard let copy = bitmap.makeImage() else { throw ShotError(tr("无法保存图片片段。")) }
+            guard image.width == last.width, image.height == last.height else { return nil }
+            let match = axis.backward ? sample.offset(to: previous) : previous.offset(to: sample)
+            guard let shift = match else { return nil }
+            guard shift > 0 else { return length }
+            try validate(length + shift, image: image)
+            let step = Step(image: last, start: start, shift: shift)
+            let (copy, nextStart) = try slice(step, extent: sample.length)
             pieces.append(copy)
-            start = cut - shift
+            steps.append(step)
+            let bytes = max(1, last.bytesPerRow * last.height)
+            let capacity = max(1, min(8, 32_000_000 / bytes))
+            if steps.count > capacity { steps.removeFirst(steps.count - capacity) }
+            start = nextStart
             offset += shift
-        }
+        } else { try validate(sample.length, image: image) }
         last = image
         previous = sample
-        return offset + sample.length
+        return length
     }
-    func finish() throws -> CGImage {
+    func undo() throws -> Int {
+        guard let step = steps.last else { return length }
+        let sample = try StripSamples(step.image, horizontal: horizontal)
+        last = step.image
+        previous = sample
+        offset -= step.shift
+        start = step.start
+        steps.removeLast()
+        pieces.removeLast()
+        return length
+    }
+    func adjust(_ delta: Int) throws -> Int {
+        guard var step = steps.last, let previous else { return length }
+        step.shift += delta
+        guard step.shift > 0, step.shift < previous.length else { return length }
+        try validate(length + delta, image: step.image)
+        let (copy, nextStart) = try slice(step, extent: previous.length)
+        steps[steps.count - 1] = step
+        pieces[pieces.count - 1] = copy
+        offset += delta
+        start = nextStart
+        return length
+    }
+    func finish(maxEdge: Int? = nil) throws -> CGImage {
         guard let last, let previous else { throw ShotError(tr("没有可用的截图。")) }
-        if pieces.isEmpty { return last }
-        let bounds = rect(0, offset + previous.length, last)
-        guard let g = Artwork.bitmap(Int(bounds.width), Int(bounds.height)),
-            let tail = last.cropping(to: rect(start, previous.length - start, last))
+        if pieces.isEmpty && maxEdge == nil { return last }
+        let width = cross(last)
+        let bounds = rect(0, length, extent: length, cross: width)
+        let ratio = min(1, CGFloat(maxEdge ?? max(length, width)) / CGFloat(max(length, width)))
+        let targetWidth = max(1, Int((bounds.width * ratio).rounded()))
+        let targetHeight = max(1, Int((bounds.height * ratio).rounded()))
+        let tailBox = rect(start, previous.length - start, extent: previous.length, cross: width)
+        guard let g = Artwork.bitmap(targetWidth, targetHeight), let tail = last.cropping(to: tailBox)
         else { throw ShotError(tr("无法分配长图内存。")) }
-        g.translateBy(x: 0, y: bounds.height)
-        g.scaleBy(x: 1, y: -1)
+        g.translateBy(x: 0, y: CGFloat(targetHeight))
+        g.scaleBy(x: CGFloat(targetWidth) / bounds.width, y: -CGFloat(targetHeight) / bounds.height)
         var position = 0
         for image in pieces + [tail] {
             let size = horizontal ? image.width : image.height
-            g.drawUpright(image, in: rect(position, size, image))
+            g.drawUpright(image, in: rect(position, size, extent: length, cross: width))
             position += size
         }
         guard let image = g.makeImage() else { throw ShotError(tr("长图生成失败。")) }
@@ -134,59 +188,94 @@ actor ScrollMosaic {
 
 @MainActor
 final class ScrollCapture: ObservableObject {
+    enum Edit { case undo, adjust(Int) }
     @Published var status = tr("准备中…")
     @Published var ready = false
+    @Published var paused = false
+    @Published var preview: CGImage?
+    @Published var canUndo = false
+    @Published private(set) var edit: Edit?
     let axis: ScrollAxis
     var done = false
     var cancelled = false
+    private var lastLength = 0
     init(_ axis: ScrollAxis) { self.axis = axis }
+
+    func request(_ action: Edit) {
+        guard edit == nil, canUndo else { return }
+        paused = true
+        edit = action
+    }
     func run(source: CaptureSource, screen: NSScreen) async throws -> CGImage {
         let mosaic = ScrollMosaic(axis)
-        let bar = floatingPanel(
-            ScrollControls(session: self), size: CGSize(width: 368, height: 56),
-            origin: CGPoint(x: screen.visibleFrame.midX - 184, y: screen.visibleFrame.minY + 22))
-        bar.isMovableByWindowBackground = true
+        let size = CGSize(width: 584, height: 82)
+        let bar = floatingPanel(ScrollControls(session: self), size: size,
+            origin: CGPoint(x: screen.visibleFrame.midX - size.width / 2, y: screen.visibleFrame.minY + 22))
         defer {
             bar.close()
             bar.contentView = nil
         }
-        var paused = false
         while !done {
             try Task.checkCancellation()
-            if !paused {
-                let frame = try await source.screenshot()
-                do {
-                    if let length = try await mosaic.append(frame) {
-                        status = "\(length) px"
-                        ready = true
-                    } else {
-                        status = tr("未匹配，请稍回滚")
+            do {
+                if let edit {
+                    defer { self.edit = nil }
+                    switch edit {
+                    case .undo: try await update(mosaic.undo(), mosaic: mosaic)
+                    case .adjust(let delta): try await update(mosaic.adjust(delta), mosaic: mosaic)
                     }
-                } catch {
-                    if !ready { throw error }
-                    paused = true
-                    status = tr("已停止，请完成")
+                } else if !paused {
+                    let frame = try await source.screenshot()
+                    if !paused && !done {
+                        if let length = try await mosaic.append(frame) {
+                            try await update(length, mosaic: mosaic)
+                        } else { status = tr("未匹配，请稍回滚") }
+                    }
                 }
+            } catch {
+                if !ready { throw error }
+                paused = true
+                status = tr("已暂停，可继续或完成")
             }
-            try await Task.sleep(for: .milliseconds(220))
+            try await Task.sleep(for: .milliseconds(paused ? 65 : 220))
         }
         if cancelled { throw CancellationError() }
         return try await mosaic.finish()
+    }
+    private func update(_ length: Int, mosaic: ScrollMosaic) async throws {
+        status = "\(length) px"
+        guard length != lastLength else { return }
+        preview = try await mosaic.finish(maxEdge: 240)
+        canUndo = await mosaic.canUndo
+        lastLength = length
+        ready = true
     }
 }
 
 struct ScrollControls: View {
     @ObservedObject var session: ScrollCapture
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 7) {
             ToolButton(symbol: "xmark", title: tr("取消")) {
                 session.cancelled = true
                 session.done = true
             }
-            Label(tr(session.axis.rawValue), systemImage: session.axis.symbol)
-            Text(session.status).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
-            Spacer()
-            Button(tr("完成")) { session.done = true }.primaryAction(Theme.accent).disabled(!session.ready)
-        }.padding(9).frame(width: 364).floatingSurface(Capsule()).preferredColorScheme(.light)
+            if let preview = session.preview {
+                Image(decorative: preview, scale: 1).resizable().scaledToFit().frame(width: 64, height: 60)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Label(tr(session.axis.rawValue), systemImage: session.axis.symbol).fontWeight(.medium)
+                Text(session.status).font(.callout).monospacedDigit().foregroundStyle(.secondary).lineLimit(2)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销上次拼接")) { session.request(.undo) }
+                ToolButton(symbol: "minus", title: tr("接缝缩短 1 像素")) { session.request(.adjust(-1)) }
+                ToolButton(symbol: "plus", title: tr("接缝延长 1 像素")) { session.request(.adjust(1)) }
+            }.disabled(!session.canUndo || session.edit != nil)
+            ToolButton(symbol: session.paused ? "play.fill" : "pause.fill", title: session.paused ? tr("继续") : tr("暂停")) {
+                session.paused.toggle()
+            }.disabled(!session.ready || session.edit != nil)
+            Button(tr("完成")) { session.done = true }.primaryAction(Theme.accent).disabled(!session.ready || session.edit != nil)
+        }.padding(10).floatingSurface(RoundedRectangle(cornerRadius: 22)).preferredColorScheme(.light)
     }
 }

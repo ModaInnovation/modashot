@@ -52,6 +52,7 @@ struct SavedShot: Codable {
     let size: CGSize
     let scale: CGFloat
     let bytes: Int
+    var sourceApp: String? = nil
 }
 
 // 会话和历史分别引用原图，历史过期后仍可编辑当前窗口。

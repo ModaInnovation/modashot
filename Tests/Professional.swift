@@ -4,8 +4,8 @@ import ScreenCaptureKit
 
 extension Smoke {
     @MainActor static func page(_ axis: ScrollAxis) throws -> CGImage {
-        let width = axis == .right ? 1800 : 800
-        let height = axis == .right ? 550 : 1800
+        let width = axis.horizontal ? 1800 : 800
+        let height = axis.horizontal ? 550 : 1800
         let g = Artwork.bitmap(width, height)!
         g.setFillColor(NSColor.white.cgColor)
         g.fill(CGRect(x: 0, y: 0, width: width, height: height))
@@ -23,7 +23,7 @@ extension Smoke {
                 ]
             ).draw(at: CGPoint(x: x, y: y))
         }
-        if axis == .right {
+        if axis.horizontal {
             for col in 0..<12 {
                 for row in 0..<10 {
                     let x = col * 150
@@ -43,11 +43,20 @@ extension Smoke {
         }
         return g.makeImage()!
     }
+    private static func fixedBars(_ image: CGImage, horizontal: Bool) throws -> CGImage {
+        let bitmap = Artwork.bitmap(image.width, image.height)!
+        let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        bitmap.draw(image, in: full)
+        bitmap.setFillColor(NSColor(hex: 0xe1e4ef).cgColor)
+        bitmap.fill(full.divided(atDistance: 56, from: horizontal ? .minXEdge : .minYEdge).slice)
+        bitmap.fill(full.divided(atDistance: 48, from: horizontal ? .maxXEdge : .maxYEdge).slice)
+        return bitmap.makeImage()!
+    }
     @MainActor static func liveScroll(_ axis: ScrollAxis, page: CGImage) async throws {
         guard let screen = NSScreen.main else { throw ShotError("缺少显示器。") }
         let scale = screen.backingScaleFactor
         let pixels =
-            axis == .right ? CGSize(width: 800, height: page.height) : CGSize(width: page.width, height: 800)
+            axis.horizontal ? CGSize(width: 800, height: page.height) : CGSize(width: page.width, height: 800)
         let rect = CGRect(x: 40, y: 110, width: pixels.width / scale, height: pixels.height / scale)
         let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -57,7 +66,8 @@ extension Smoke {
         view.imageScaling = .scaleAxesIndependently
         window.contentView = view
         func display(_ origin: CGFloat) {
-            let offset = axis == .right ? CGPoint(x: origin, y: 0) : CGPoint(x: 0, y: origin)
+            let coordinate = axis.backward ? 1000 - origin : origin
+            let offset = axis.horizontal ? CGPoint(x: coordinate, y: 0) : CGPoint(x: 0, y: coordinate)
             let frame = page.cropping(to: CGRect(origin: offset, size: pixels))!
             view.image = NSImage(cgImage: frame, size: rect.size)
             window.displayIfNeeded()
@@ -75,30 +85,58 @@ extension Smoke {
             for _ in 0..<60 where session.status != expected { try await Task.sleep(for: .milliseconds(50)) }
             try check(session.status == expected, "实机\(axis.rawValue)未对齐，期望 \(expected)，得到 \(session.status)。")
         }
+        try check(session.preview != nil && session.canUndo, "长图预览或撤销不可用。")
+        session.request(.adjust(-1))
+        for _ in 0..<60 where session.edit != nil { try await Task.sleep(for: .milliseconds(30)) }
+        try check(session.paused && session.status == "1799 px", "接缝微调未暂停采样。")
+        session.request(.undo)
+        for _ in 0..<60 where session.edit != nil { try await Task.sleep(for: .milliseconds(30)) }
+        try check(session.status == "1582 px", "暂停后撤销的位置错误。")
+        session.paused = false
+        for _ in 0..<60 where session.status != "1800 px" { try await Task.sleep(for: .milliseconds(50)) }
         session.done = true
         let image = try await run.value
         try check(image.width == page.width && image.height == page.height, "实机拼接尺寸错误。")
-        try Artwork.write(image, to: url(axis == .right ? "live-wide.png" : "live-long.png"))
+        try Artwork.write(image, to: url("live-\(axis).png"))
         print("ScreenCaptureKit 连续采样通过", axis.rawValue, image.width, image.height)
     }
     @MainActor static func professionalChecks(live: Bool = true) async throws {
         for axis in ScrollAxis.allCases {
             let full = try page(axis)
             let mosaic = ScrollMosaic(axis)
+            let pinned = ScrollMosaic(axis)
             for start in [0, 205, 205, 524, 782, 1000] {
+                let position = axis.backward ? 1000 - start : start
                 let box =
-                    axis == .right
-                    ? CGRect(x: start, y: 0, width: 800, height: full.height)
-                    : CGRect(x: 0, y: start, width: full.width, height: 800)
-                let length = try await mosaic.append(full.cropping(to: box)!)
+                    axis.horizontal
+                    ? CGRect(x: position, y: 0, width: 800, height: full.height)
+                    : CGRect(x: 0, y: position, width: full.width, height: 800)
+                let sample = full.cropping(to: box)!
+                let length = try await mosaic.append(sample)
+                let header = try fixedBars(sample, horizontal: axis.horizontal)
+                let sticky = try await pinned.append(header)
+                try check(sticky == length, "固定导航栏影响了滚动偏移。")
                 try check(length == start + 800, "\(axis.rawValue)偏移错误，期望 \(start + 800)，得到 \(length ?? -1)。")
             }
+            try check(try await mosaic.adjust(-1) == 1799, "接缝微调失败。")
+            try check(try await mosaic.adjust(1) == 1800, "接缝还原失败。")
+            try check(try await mosaic.undo() == 1582, "撤销拼接失败。")
+            let edge = axis.backward ? 0 : 1000
+            let last = axis.horizontal ? CGRect(x: edge, y: 0, width: 800, height: full.height)
+                : CGRect(x: 0, y: edge, width: full.width, height: 800)
+            try check(try await mosaic.append(full.cropping(to: last)!) == 1800, "续截失败。")
+            let preview = try await mosaic.finish(maxEdge: 240)
+            try check(max(preview.width, preview.height) == 240, "预览图尺寸异常。")
             let result = try await mosaic.finish()
+            let withBars = try await pinned.finish()
+            let expected = try fixedBars(full, horizontal: axis.horizontal)
+            try check(withBars.dataProvider!.data! as Data == expected.dataProvider!.data! as Data,
+                "固定导航栏在拼接中重复出现。")
             try check(
                 result.width == full.width && result.height == full.height
                     && result.dataProvider!.data! as Data == full.dataProvider!.data! as Data,
                 "\(axis.rawValue)像素不一致。")
-            try Artwork.write(result, to: url(axis == .right ? "wide.png" : "long.png"))
+            try Artwork.write(result, to: url("scroll-\(axis).png"))
             print(axis.rawValue, result.width, result.height, "逐像素一致")
             if live { try await liveScroll(axis, page: full) }
         }

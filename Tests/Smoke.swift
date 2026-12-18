@@ -133,7 +133,7 @@ struct Smoke {
         let menuKeys = captureNames + captureNames.map { $0 + "截图" } + Mode.allCases.map(\.rawValue)
         let toolKeys = DrawingTool.allCases.map(\.rawValue) + AnnotationFont.allCases.map(\.rawValue)
         let styleKeys = ArrowShape.allCases.map { $0.rawValue + "箭头" }
-        let deliveryKeys = ["复制文件路径", "上一张截图", "调整截图范围", "移除中间区域", "批量处理截图…", "复制二维码内容", "文件大小上限"]
+        let deliveryKeys = ["隐私截图", "核对遮挡", "搜索截图", "录制缓存", "复制文件路径", "上一张截图", "调整截图范围", "移除中间区域", "批量处理截图…", "复制二维码内容", "文件大小上限"]
         for key in menuKeys + toolKeys + styleKeys + deliveryKeys + SettingsPage.allCases.map(\.rawValue) {
             try check(locale.string(key) != key, "缺少英文文案：" + key)
         }
@@ -701,6 +701,7 @@ struct Smoke {
         try Artwork.write(template, to: url("template.png"))
         let input = try Artwork.load(URL(fileURLWithPath: "Resources/Lago.jpg"))
         try await checkDelivery(input)
+        try await checkReliability()
         if CommandLine.arguments.contains("--ci") {
             let suite = "modaShot.ci." + UUID().uuidString
             let defaults = UserDefaults(suiteName: suite)!
@@ -713,6 +714,7 @@ struct Smoke {
         try await professionalChecks()
         try await checkSettings(input, on: display)
         try await checkDeliveryWindows(input, screen: display)
+        try await checkPrivacyWindows(on: display)
         let art = Artwork(input, sample: true)
         let model = EditorModel(art, name: "示例 · 布莱埃斯湖", sample: true) { _ in }
         let frame = CGRect(x: 100, y: 120, width: 1220, height: 736)
@@ -860,6 +862,7 @@ struct Smoke {
             segments.append(part)
             print("片段", i, part.lastPathComponent)
         }
+        try await checkRecovery(segments)
         let clip = Clip(files: segments, mode: .video, fps: 30, name: "窗口录制")
         let asset = try await clip.asset()
         let duration = try await asset.load(.duration).seconds

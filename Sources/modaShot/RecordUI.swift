@@ -29,13 +29,32 @@ func floatingPanel<Content: View>(_ content: Content, size: CGSize, origin: CGPo
 final class Recorder: ObservableObject {
     enum State { case starting, recording, pausing, paused, finishing }
     let source: CaptureSource
-    let options: RecordingOptions
+    @Published private(set) var options: RecordingOptions
     let mode: Mode
     let screen: NSScreen
     let directory: URL
     let completion: (Clip?, Error?) -> Void
     @Published private(set) var state: State = .starting
     @Published private(set) var seconds: Double = 0
+    @Published private(set) var microphone = RecordingSignal()
+    @Published private(set) var system = RecordingSignal()
+    @Published private(set) var inputs: [AVCaptureDevice] = []
+    @Published private(set) var microphoneName = ""
+    @Published private(set) var outputName = ""
+    @Published private(set) var switching = false
+    @Published private var diskWarning = ""
+    @Published private var deviceNotice = ""
+    private var noticeUntil: TimeInterval = 0
+    private var nextCheck: TimeInterval = 0
+    var warning: String {
+        if !diskWarning.isEmpty { return diskWarning }
+        if !deviceNotice.isEmpty { return deviceNotice }
+        if state == .recording {
+            if options.mic && microphone.silent { return tr("麦克风暂无信号") }
+            if options.systemAudio && system.silent { return tr("系统声音暂无信号") }
+        }
+        return ""
+    }
     private(set) var panel: NSPanel?
     private var files: [URL] = []
     private var current: CaptureSegment?
@@ -60,30 +79,97 @@ final class Recorder: ObservableObject {
     }
     func start() {
         let visible = screen.visibleFrame
-        let width: CGFloat = mode == .gif ? 344 : 388
+        let width: CGFloat = mode == .gif ? 344 : 510
         let origin = CGPoint(x: visible.midX - width / 2, y: visible.minY + 28)
-        panel = floatingPanel(RecordBar(recorder: self), size: CGSize(width: width, height: 56), origin: origin)
+        panel = floatingPanel(RecordBar(recorder: self), size: CGSize(width: width, height: 86), origin: origin)
         resume()
     }
     private func resume() {
         state = .starting
-        let segment = CaptureSegment(directory: directory)
+        if let id = options.microphoneID, !AudioDevices.microphones.contains(where: { $0.uniqueID == id }) {
+            options.microphoneID = nil
+            announce(tr("已切换至系统默认麦克风"))
+        }
+        let segment = CaptureSegment(directory: directory, index: files.count)
         current = segment
         Task {
             do {
+                try RecordingStore.requireSpace(directory)
                 try await segment.begin(source: source, options: options)
                 guard !done else { return }
                 segment.interrupted = { [weak owner = self] error in owner?.interruption(error) }
                 state = .recording
                 started = ProcessInfo.processInfo.systemUptime
-                timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak owner = self] _ in
+                microphone = RecordingSignal(lastSound: previous)
+                system = RecordingSignal(lastSound: previous)
+                nextCheck = 0
+                let interval = options.systemAudio || options.mic ? 0.15 : 0.5
+                timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak owner = self] _ in
                     MainActor.assumeIsolated { owner?.tick() }
                 }
                 if stopAfterTransition { stop() }
             } catch { finish(error: error) }
         }
     }
-    private func tick() { seconds = previous + ProcessInfo.processInfo.systemUptime - started }
+    private func tick() {
+        seconds = previous + ProcessInfo.processInfo.systemUptime - started
+        if let levels = current?.meter.drain() {
+            if options.mic { microphone.update(levels.microphone, elapsed: seconds) }
+            if options.systemAudio { system.update(levels.system, elapsed: seconds) }
+        }
+        guard seconds >= nextCheck else { return }
+        nextCheck = seconds + 2
+        checkDevices()
+        if let space = RecordingStore.available(directory) {
+            diskWarning = space < 1_000_000_000 ? tr("磁盘剩余 %@", ByteCountFormatter.string(fromByteCount: space, countStyle: .file)) : ""
+            if space < 128_000_000 { interruption(ShotError(tr("磁盘空间不足，录制已停止。"))) }
+        }
+    }
+    private func announce(_ text: String) {
+        noticeUntil = seconds + 5
+        deviceNotice = text
+    }
+    private func checkDevices() {
+        if seconds >= noticeUntil { deviceNotice = "" }
+        if options.mic {
+            inputs = AudioDevices.microphones
+            let selected = inputs.first { $0.uniqueID == options.microphoneID }
+            if options.microphoneID != nil && selected == nil {
+                changeMicrophone(nil)
+                return
+            }
+            let name = (selected ?? AVCaptureDevice.default(for: .audio))?.localizedName ?? tr("未找到麦克风")
+            if !microphoneName.isEmpty && name != microphoneName { announce(tr("麦克风已切换至 %@", name)) }
+            microphoneName = name
+        }
+        if options.systemAudio {
+            let name = AudioDevices.currentOutput() ?? tr("系统声音")
+            if !outputName.isEmpty && name != outputName { announce(tr("音频输出已切换至 %@", name)) }
+            outputName = name
+        }
+    }
+    func changeMicrophone(_ id: String?) {
+        guard !switching, options.mic, id != options.microphoneID else { return }
+        var updated = options
+        updated.microphoneID = id
+        if state == .paused {
+            options = updated
+            return
+        }
+        guard state == .recording, let current else { return }
+        switching = true
+        Task {
+            defer { switching = false }
+            do {
+                try await current.changeInput(updated, source: source)
+                guard self.current === current else { return }
+                options = updated
+                if id == nil { announce(tr("已切换至系统默认麦克风")) }
+                microphone = RecordingSignal(lastSound: seconds)
+                nextCheck = 0
+            } catch { announce(tr("麦克风切换失败，请检查设备。")) }
+        }
+    }
     private func interruption(_ error: Error?) {
         guard state == .recording else { return }
         endSegment(pausing: false, external: error)
@@ -102,7 +188,7 @@ final class Recorder: ObservableObject {
         guard let current else { return }
         timer?.invalidate()
         timer = nil
-        tick()
+        seconds = previous + ProcessInfo.processInfo.systemUptime - started
         previous = seconds
         state = pausing ? .pausing : .finishing
         Task {
@@ -118,7 +204,11 @@ final class Recorder: ObservableObject {
                 }
                 files.append(url)
                 if pausing && !stopAfterTransition { state = .paused } else { finish(error: external) }
-            } catch { finish(error: error) }
+            } catch {
+                // 中断回调与文件写完的顺序可能相反，先尝试读取磁盘上已经完整的片段。
+                if (try? await MediaExport.validateVideo(current.url)) != nil { files.append(current.url) }
+                finish(error: error)
+            }
         }
     }
     private func finish(error: Error? = nil) {
@@ -143,8 +233,7 @@ struct RecordBar: View {
             Circle().fill(recorder.state == .paused ? Color.orange : Color.red).frame(width: 9, height: 9)
             Text(durationText(recorder.seconds)).font(.system(size: 15, weight: .semibold).monospacedDigit())
             if recorder.mode == .video {
-                Image(systemName: recorder.options.mic ? "mic.fill" : "mic.slash")
-                Image(systemName: recorder.options.systemAudio ? "speaker.wave.2" : "speaker.slash")
+                RecordingLevels(recorder: recorder)
             } else {
                 Text("GIF").font(.callout.weight(.semibold)).foregroundStyle(.secondary)
             }
@@ -164,8 +253,15 @@ struct RecordBar: View {
             } label: {
                 Label(tr("停止"), systemImage: "stop.fill")
             }.primaryAction(.red).disabled(recorder.changing).help(tr("停止　") + Studio.shared.keys.hint(.stop))
-        }.padding(.leading, 22).padding(.trailing, 10).frame(maxWidth: .infinity, maxHeight: .infinity)
+        }.padding(.leading, 22).padding(.trailing, 10).frame(maxWidth: .infinity).frame(height: 56)
             .floatingSurface(Capsule()).environment(\.appearsActive, true)
+            .frame(maxHeight: .infinity, alignment: .bottom)
+            .overlay(alignment: .top) {
+                if !recorder.warning.isEmpty {
+                    Label(recorder.warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout).lineLimit(1).padding(.horizontal, 12).padding(.vertical, 4).floatingSurface(Capsule())
+                }
+            }
     }
 }
 

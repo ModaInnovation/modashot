@@ -8,11 +8,17 @@ final class PhotoEntry {
     let file: URL
     let isExample: Bool
     let isCapture: Bool
+    let date: Date
+    let sourceApp: String?
+    let storedID: UUID?
     var edits: Edits
     private var loaded: CGImage?
     var scale: CGFloat = 1
     init(saved: SavedShot, url: URL) {
         name = saved.name
+        date = saved.date
+        sourceApp = saved.sourceApp
+        storedID = saved.id
         file = url
         isExample = false
         // 跨次运行的历史只保存原图。快捷复制和批量交付应使用本次捕捉的编辑结果。
@@ -20,7 +26,10 @@ final class PhotoEntry {
         scale = saved.scale
         edits = Edits(crop: CGRect(origin: .zero, size: saved.size))
     }
-    init(name: String, source: CGImage, example: Bool = false, url: URL, capture: Bool = false) {
+    init(name: String, source: CGImage, example: Bool = false, url: URL, capture: Bool = false, sourceApp: String? = nil) {
+        self.sourceApp = sourceApp
+        date = Date()
+        storedID = nil
         self.name = name
         isExample = example
         isCapture = capture
@@ -71,6 +80,10 @@ struct Recent: Identifiable {
     }
     let id = UUID()
     let media: Media
+    var historyPhoto: PhotoEntry? {
+        if case .image(let photo) = media, photo.isCapture || photo.storedID != nil { return photo }
+        return nil
+    }
     var screenshot: PhotoEntry? {
         if case .image(let photo) = media, photo.isCapture { return photo }
         return nil

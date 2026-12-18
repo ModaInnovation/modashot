@@ -107,6 +107,7 @@ final class ScreenshotSettings: ObservableObject {
     }
     @Published var instantShot: Bool { didSet { defaults.set(instantShot, forKey: "instantShot") } }
     @Published var freezeScreen: Bool { didSet { defaults.set(freezeScreen, forKey: "freezeScreen") } }
+    @Published var privateKeywords: String { didSet { defaults.set(privateKeywords, forKey: "privateKeywords") } }
     @Published var allowReframe: Bool { didSet { defaults.set(allowReframe, forKey: "allowReframe") } }
     @Published var captureSound: Bool {
         didSet {
@@ -244,6 +245,7 @@ final class ScreenshotSettings: ObservableObject {
         dismissAfterAction = defaults.bool(forKey: "previewDismiss")
         instantShot = defaults.object(forKey: "instantShot") as? Bool ?? true
         freezeScreen = defaults.object(forKey: "freezeScreen") as? Bool ?? true
+        privateKeywords = defaults.string(forKey: "privateKeywords") ?? ""
         allowReframe = defaults.object(forKey: "allowReframe") as? Bool ?? true
         captureSound = defaults.object(forKey: "captureSound") as? Bool ?? true
         let name = defaults.string(forKey: "captureSoundName") ?? "Pop"
@@ -504,6 +506,12 @@ struct ScreenshotSettingsView: View {
             if settings.action.showsPreview {
                 previewOptions
             }
+            Section(tr("隐私截图")) {
+                TextField(tr("额外遮挡的关键词，每行一个"), text: $settings.privateKeywords, axis: .vertical)
+                    .lineLimit(2...5).textFieldStyle(.roundedBorder).disableAutocorrection(true)
+                Text(tr("在本机匹配整行文字。可填写内部域名、客户名或项目名。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section(tr("窗口截图")) {
                 Toggle(tr("保留窗口阴影"), isOn: $settings.windowShadow)
                 Toggle(tr("透明背景"), isOn: $settings.windowClear)
@@ -573,6 +581,7 @@ struct RecordingPreferences: View {
                 Toggle(tr("录制系统声音"), isOn: $systemAudio)
             }
             Section("GIF") { RecordingQuality(gif: true, fps: $gifFPS, size: $gifSize) }
+            RecordingStorageSettings()
             Section(tr("指针")) {
                 Toggle(tr("显示鼠标指针"), isOn: Binding(get: { !hideCursor }, set: { hideCursor = !$0 }))
                 Toggle(tr("突出显示点击"), isOn: $clicks).disabled(hideCursor)

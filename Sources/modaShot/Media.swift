@@ -85,6 +85,7 @@ struct RecordingOptions {
     var fps: Int
     var cursor: Bool
     var clicks: Bool
+    var microphoneID: String?
     var systemAudio: Bool
     var mic: Bool
     var maxEdge: Int
@@ -154,6 +155,7 @@ struct CaptureSource {
             c.queueDepth = 3
             c.capturesAudio = options.systemAudio
             c.captureMicrophone = options.mic
+            c.microphoneCaptureDeviceID = options.microphoneID
             c.excludesCurrentProcessAudio = true
             c.showMouseClicks = options.clicks
             c.streamName = "modaShot"
@@ -179,16 +181,25 @@ struct CaptureSource {
 // 暂停时结束当前文件并释放采集流。只有收到系统的写入完成通知才允许读取该片段。
 @MainActor
 final class CaptureSegment: NSObject, SCRecordingOutputDelegate, SCStreamDelegate {
+    let meter = RecordingMeter()
     private var stream: SCStream?
     private var output: SCRecordingOutput?
     private var result: Result<URL, Error>?
     private var waiter: CheckedContinuation<URL, Error>?
     var interrupted: ((Error?) -> Void)?
-    private let url: URL
+    let url: URL
     private var stopping = false
     private var started = false
 
-    init(directory: URL) { url = directory.appendingPathComponent(UUID().uuidString + ".mp4") }
+    init(directory: URL, index: Int = 0) {
+        let name = String(format: "%06d-", index) + UUID().uuidString + ".mp4"
+        url = directory.appendingPathComponent(name)
+    }
+
+    func changeInput(_ options: RecordingOptions, source: CaptureSource) async throws {
+        guard let stream, !stopping else { throw CancellationError() }
+        try await stream.updateConfiguration(source.configuration(options))
+    }
 
     func begin(source: CaptureSource, options: RecordingOptions) async throws {
         let config = SCRecordingOutputConfiguration()
@@ -197,6 +208,7 @@ final class CaptureSegment: NSObject, SCRecordingOutputDelegate, SCStreamDelegat
         config.videoCodecType = .h264
         let output = SCRecordingOutput(configuration: config, delegate: self)
         let stream = SCStream(filter: source.filter, configuration: source.configuration(options), delegate: self)
+        try meter.attach(to: stream, options: options)
         try stream.addRecordingOutput(output)
         self.output = output
         self.stream = stream
@@ -292,12 +304,34 @@ struct Clip {
 
 // 在目标目录中写临时文件，导出完成后一次性替换，取消或失败时保留原文件。
 enum MediaExport {
-    static func write(to destination: URL, body: (URL) async throws -> Void) async throws {
+    static func validateVideo(_ url: URL, expected: Double? = nil) async throws {
+        let asset = AVURLAsset(url: url)
+        let time = try await asset.load(.duration)
+        guard time.isNumeric, time.seconds > 0, try await asset.load(.isPlayable),
+            try await !asset.loadTracks(withMediaType: .video).isEmpty else { throw ShotError(tr("无法验证导出文件。")) }
+        if let expected, time.seconds + 0.15 < expected { throw ShotError(tr("无法验证导出文件。")) }
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.maximumSize = CGSize(width: 96, height: 96)
+        _ = try await generator.image(at: .zero)
+    }
+
+    static func validateGIF(_ url: URL) throws {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetStatus(source) == .statusComplete,
+            CGImageSourceGetCount(source) > 0,
+            CGImageSourceCreateImageAtIndex(source, CGImageSourceGetCount(source) - 1, nil) != nil else {
+            throw ShotError(tr("无法验证导出文件。"))
+        }
+    }
+
+    static func write(to destination: URL, verify: ((URL) async throws -> Void)? = nil,
+        body: (URL) async throws -> Void) async throws {
         let manager = FileManager.default
         let temp = destination.deletingLastPathComponent().appendingPathComponent(".modaShot-" + UUID().uuidString)
             .appendingPathExtension(destination.pathExtension)
         defer { try? manager.removeItem(at: temp) }
         try await body(temp)
+        try Task.checkCancellation()
+        try await verify?(temp)
         try Task.checkCancellation()
         if manager.fileExists(atPath: destination.path) {
             _ = try manager.replaceItemAt(destination, withItemAt: temp)
@@ -310,6 +344,11 @@ enum MediaExport {
         _ clip: Clip, from: Double, to: Double, url: URL, byteLimit: Int? = nil,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws {
+        let cache = RecordingStore.directory.resolvingSymlinksInPath().path + "/"
+        let output = url.resolvingSymlinksInPath()
+        guard !output.path.hasPrefix(cache), !clip.files.contains(output) else {
+            throw ShotError(tr("请选择录制缓存之外的保存位置。"))
+        }
         let asset = try await clip.asset()
         let duration = try await asset.load(.duration)
         guard from >= 0, to > from, duration.isNumeric, from < duration.seconds else {
@@ -320,7 +359,10 @@ enum MediaExport {
         let range = CMTimeRange(
             start: CMTime(seconds: from, preferredTimescale: 60000),
             end: CMTime(seconds: end, preferredTimescale: 60000))
-        try await write(to: url) { temp in
+        try await write(to: url, verify: { file in
+            if clip.mode == .gif { try validateGIF(file) }
+            else { try await validateVideo(file, expected: range.duration.seconds) }
+        }) { temp in
             if clip.mode == .gif {
                 var scale: CGFloat = 1
                 for _ in 0..<5 {
