@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import ScreenCaptureKit
 
 extension Smoke {
@@ -113,5 +114,163 @@ extension Smoke {
         editor.undo()
         try check(editor.edits.marks.isEmpty, "自动打码无法撤销。")
         print("文字识别和敏感信息遮挡通过")
+    }
+}
+
+extension Smoke {
+    @MainActor static func checkDelivery(_ input: CGImage) async throws {
+        let folder = url(UUID().uuidString)
+        let board = NSPasteboard.withUniqueName()
+        let suite = "modaShot.delivery." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            board.releaseGlobally()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let prefs = ScreenshotSettings(defaults: defaults)
+        let recall = CaptureRecall(settings: prefs)
+        let frame = FrozenFrame(image: input, size: CGSize(width: 887, height: 443.5))
+        let region = CGRect(x: 50, y: 40, width: 250, height: 150)
+        recall.keep(frame, region: region, for: UUID())
+        try check(recall.origin == CGPoint(x: 100, y: 80), "冻结画面原点没有转换到像素。")
+        var art = Artwork(try frame.cropped(to: region))
+        var mark = Mark(tool: .pen, a: CGPoint(x: 20, y: 60), b: CGPoint(x: 40, y: 90), ink: Ink(.pen))
+        mark.trail = [CGPoint(x: 30, y: 72)]
+        art.edits.marks = [mark]
+        let revised = try ImageRange.adjusted(art, frame: frame, origin: recall.origin,
+            to: CGRect(x: 10, y: 15, width: 1400, height: 800))
+        try check(revised.source.width == 1400 && revised.source.height == 800 && revised.unit == art.unit
+            && revised.edits.marks == [mark.moved(90, 65)], "扩大截图后标注错位或粗细改变。")
+        prefs.allowReframe = false
+        try check(recall.frame == nil && recall.id == nil && !ScreenshotSettings(defaults: defaults).allowReframe,
+            "关闭选区调整后缓存或偏好未更新。")
+        prefs.allowReframe = true
+        recall.keep(frame, region: region, for: UUID(), lifetime: .milliseconds(15))
+        try await Task.sleep(for: .milliseconds(65))
+        try check(recall.frame == nil && recall.id == nil, "冻结画面超时未释放。")
+
+        let band = CGRect(x: 50, y: 40, width: 140, height: 90)
+        let rows = try ImageRange.omitting(art.source, band: band, columns: false)
+        let columns = try ImageRange.omitting(art.source, band: band, columns: true)
+        try check(rows.height == 228 && rows.width == 500 && columns.width == 378 && columns.height == 300,
+            "移除行列时尺寸错误。")
+        do {
+            _ = try ImageRange.omitting(art.source, band: art.edits.crop, columns: true)
+            throw ShotError("误删了整张图。")
+        } catch let failure as ShotError where failure.errorDescription == tr("请在要移除的区域两侧保留内容。") {}
+        let first = try BatchImage.prepare(id: UUID(), art: Artwork(rows), name: "1", scale: 1,
+            folder: folder, selected: true)
+        let second = try BatchImage.prepare(id: UUID(), art: Artwork(columns), name: "2", scale: 1,
+            folder: folder, selected: true)
+        let wide = try BatchImage.join([first, second], horizontal: true)
+        let tall = try BatchImage.join([second, first], horizontal: false)
+        try check(wide.width == 878 && wide.height == 300 && tall.width == 500 && tall.height == 528, "多图拼接尺寸错误。")
+        try ClipboardRequest(board).write([first.url as NSURL, second.url as NSURL])
+        try check(board.pasteboardItems?.count == 2, "批量复制丢失文件。")
+        let stale = ClipboardRequest(board)
+        try await ImageActions.deliver(art, name: "截图", format: .path, scale: 2, request: ClipboardRequest(board), directory: folder)
+        guard let path = board.string(forType: .string) else { throw ShotError("缺少文件路径。") }
+        let exported = try Artwork.load(URL(fileURLWithPath: path))
+        try check(exported.width == 250 && exported.height == 150, "复制路径没有应用输出倍率。")
+        do {
+            try stale.write(["old" as NSString])
+            throw ShotError("过期复制覆盖了新内容。")
+        } catch is CancellationError {}
+        try await ImageActions.deliver(art, name: "截图", format: .file, scale: 1, request: ClipboardRequest(board), directory: folder)
+        try check(board.string(forType: .fileURL) != nil, "复制为文件缺少文件地址。")
+        let otherApp = ClipboardRequest(board)
+        board.clearContents()
+        board.setString("new", forType: .string)
+        do {
+            try otherApp.write(["old" as NSString])
+            throw ShotError("覆盖了其他应用的剪贴板。")
+        } catch is CancellationError {}
+        let destination = folder.appendingPathComponent("compressed.png")
+        let limit = 150_000
+        try await ImageActions.save(Artwork(input), to: ExportDestination(url: destination, byteLimit: limit), type: .png)
+        let kept = try Data(contentsOf: destination)
+        try check(kept.count <= limit && NSImage(data: kept) != nil, "压缩图片无效或超过上限。")
+        do {
+            try await ImageActions.save(art, to: ExportDestination(url: destination, byteLimit: 1), type: .png)
+            throw ShotError("无法满足大小限制时误报成功。")
+        } catch let failure as ShotError where failure.errorDescription == ExportSize.tooLarge.errorDescription {}
+        try check(try Data(contentsOf: destination) == kept, "压缩失败破坏了已有文件。")
+        let payload = "https://example.com/modashot"
+        let code = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data(payload.utf8)])!.outputImage!
+        let large = code.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        let image = CIContext().createCGImage(large, from: large.extent)!
+        try check(try TextScan.content(image, qr: true) == payload, "未正确读取二维码。")
+        print("冻结选区调整、标注对齐、移除行列、批量拼接、剪贴板、二维码和目标体积导出通过")
+    }
+}
+
+extension Smoke {
+    @MainActor static func checkDeliveryWindows(_ input: CGImage, screen: NSScreen) async throws {
+        let studio = Studio.shared
+        let board = NSPasteboard.withUniqueName()
+        let directory = studio.sessionURL
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            board.releaseGlobally()
+            studio.recall.clear()
+            studio.batchWindow?.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let frame = FrozenFrame(image: input, size: CGSize(width: input.width, height: input.height))
+        let region = CGRect(x: 302, y: 117, width: 996, height: 581)
+        let art = Artwork(try frame.cropped(to: region))
+        studio.openResult(art, scale: 1)
+        guard let entry = studio.lastScreenshot else { throw ShotError("未记录最新截图。") }
+        func window() -> MainWindow? {
+            NSApp.windows.compactMap { $0 as? MainWindow }.first { $0.recentID == entry.id && $0.isVisible }
+        }
+        for _ in 0..<60 where window() == nil { try await Task.sleep(for: .milliseconds(50)) }
+        guard let original = window(), let model = original.editor else { throw ShotError("无法打开截图。") }
+        let mark = Mark(tool: .arrow, a: CGPoint(x: 200, y: 150), b: CGPoint(x: 100, y: 200), ink: Ink(.arrow))
+        model.put(mark)
+        model.copyImage(close: true, pasteboard: board)
+        model.put(mark.moved(0, 42))
+        for _ in 0..<100 where model.busy { try await Task.sleep(for: .milliseconds(40)) }
+        try check(original.isVisible && board.data(forType: .png) != nil, "复制时的新标注导致窗口误关。")
+        model.copyImage(close: true, pasteboard: board)
+        for _ in 0..<100 where model.busy { try await Task.sleep(for: .milliseconds(40)) }
+        try check(!original.isVisible, "复制成功后未关闭窗口。")
+        let edited = board.data(forType: .png)
+        board.clearContents()
+        studio.handle(.copyLast, pasteboard: board)
+        for _ in 0..<100 where board.data(forType: .png) == nil { try await Task.sleep(for: .milliseconds(40)) }
+        try check(edited != nil && board.data(forType: .png) == edited, "复制上一张截图没有保留标注。")
+        studio.handle(.editLast)
+        for _ in 0..<60 where window() == nil { try await Task.sleep(for: .milliseconds(50)) }
+        guard let reopened = window(), let editor = reopened.editor else { throw ShotError("没有重新打开编辑器。") }
+        try check(editor.edits.marks.count == 2, "重新打开后丢失了矢量标注。")
+        studio.recall.keep(frame, region: region, for: entry.id)
+        studio.handle(.reframeLast)
+        try await Task.sleep(for: .milliseconds(600))
+        guard let sheet = reopened.attachedSheet else { throw ShotError("调整范围面板未显示。") }
+        try Artwork.write(try await ownSource(sheet).screenshot(), to: url("reframe.png"))
+        studio.recall.clear()
+        try await Task.sleep(for: .milliseconds(420))
+        try check(editor.rangeAction == nil && reopened.attachedSheet == nil, "缓存过期后仍显示冻结画面。")
+        reopened.close()
+        studio.openResult(Artwork(input), scale: 1)
+        try await Task.sleep(for: .milliseconds(340))
+        studio.showBatch()
+        guard let batch = studio.batchWindow else { throw ShotError("批量处理窗口未打开。") }
+        try await Task.sleep(for: .milliseconds(950))
+        try Artwork.write(try await ownSource(batch).screenshot(), to: url("batch.png"))
+        batch.close()
+        NSApp.windows.compactMap { $0 as? MainWindow }.filter { $0.recentID == studio.lastScreenshot?.id }.forEach { $0.close() }
+        let text = try page(.down)
+        let sample = PhotoEntry(name: "识别", source: text, url: url("scan.png"))
+        let card = PreviewCard(Recent(media: .image(sample)), image: text, settings: studio.settings)
+        card.show(screen)
+        defer { card.close() }
+        card.scan(qr: false, pasteboard: board)
+        for _ in 0..<200 where card.working { try await Task.sleep(for: .milliseconds(50)) }
+        try check(board.string(forType: .string)?.contains("@") == true, "浮窗没有复制识别结果。")
+        print("复制并关闭、继续编辑、调整冻结画面、批量窗口与浮窗识别通过")
     }
 }

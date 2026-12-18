@@ -133,7 +133,8 @@ struct Smoke {
         let menuKeys = captureNames + captureNames.map { $0 + "截图" } + Mode.allCases.map(\.rawValue)
         let toolKeys = DrawingTool.allCases.map(\.rawValue) + AnnotationFont.allCases.map(\.rawValue)
         let styleKeys = ArrowShape.allCases.map { $0.rawValue + "箭头" }
-        for key in menuKeys + toolKeys + styleKeys + SettingsPage.allCases.map(\.rawValue) {
+        let deliveryKeys = ["复制文件路径", "上一张截图", "调整截图范围", "移除中间区域", "批量处理截图…", "复制二维码内容", "文件大小上限"]
+        for key in menuKeys + toolKeys + styleKeys + deliveryKeys + SettingsPage.allCases.map(\.rawValue) {
             try check(locale.string(key) != key, "缺少英文文案：" + key)
         }
         try check(AppLocale(defaults: defaults).language == .english, "语言偏好未持久化。")
@@ -699,6 +700,7 @@ struct Smoke {
         else { throw ShotError("菜单栏图标无法渲染。") }
         try Artwork.write(template, to: url("template.png"))
         let input = try Artwork.load(URL(fileURLWithPath: "Resources/Lago.jpg"))
+        try await checkDelivery(input)
         if CommandLine.arguments.contains("--ci") {
             let suite = "modaShot.ci." + UUID().uuidString
             let defaults = UserDefaults(suiteName: suite)!
@@ -710,6 +712,7 @@ struct Smoke {
         guard let display = NSScreen.main else { throw ShotError("没有测试显示器。") }
         try await professionalChecks()
         try await checkSettings(input, on: display)
+        try await checkDeliveryWindows(input, screen: display)
         let art = Artwork(input, sample: true)
         let model = EditorModel(art, name: "示例 · 布莱埃斯湖", sample: true) { _ in }
         let frame = CGRect(x: 100, y: 120, width: 1220, height: 736)
@@ -789,7 +792,7 @@ struct Smoke {
         try Artwork.write(screenshot, to: url("editor.png"))
         print("窗口截图", screenshot.width, screenshot.height, "窗口有焦点", win.isKeyWindow)
         let menus = win.toolbar?.items.compactMap { ($0 as? NSMenuToolbarItem)?.menu } ?? []
-        try check(menus.count == 4, "截图、历史或格式菜单缺失。")
+        try check(menus.count == 5, "截图、历史、复制或格式菜单缺失。")
         for menu in menus {
             menu.delegate?.menuNeedsUpdate?(menu)
             menu.update()
@@ -870,6 +873,17 @@ struct Smoke {
             throw ShotError("GIF 无法打开。")
         }
         try check(CGImageSourceGetCount(data) == Int(((trimmed - 0.1) * 12).rounded()), "GIF 帧数不正确")
+        let sizeLimit = try ExportSize.bytes(url("clip.gif")) / 2
+        let limitedGIF = url("limited.gif")
+        try await MediaExport.export(gif, from: 0.1, to: trimmed, url: limitedGIF, byteLimit: sizeLimit) { _ in }
+        try check(try ExportSize.bytes(limitedGIF) <= sizeLimit, "GIF 超过目标大小。")
+        guard let capped = CGImageSourceCreateWithURL(limitedGIF as CFURL, nil) else { throw ShotError("压缩 GIF 无法打开。") }
+        try check(CGImageSourceGetCount(capped) == CGImageSourceGetCount(data), "压缩 GIF 丢帧。")
+        let video = url("limited.mp4")
+        try await MediaExport.export(clip, from: 0.1, to: trimmed, url: video, byteLimit: 5_000_000) { _ in }
+        let recordedDuration = try await AVURLAsset(url: video).load(.duration).seconds
+        try check(try ExportSize.bytes(video) <= 5_000_000 && abs(recordedDuration - (trimmed - 0.1)) < 0.15,
+            "压缩视频超出限制或被截断。")
         print("录制时长", duration, "GIF 帧数", CGImageSourceGetCount(data))
         let cm = ClipModel(clip)
         let clipView = NSHostingView(rootView: ClipView(model: cm))

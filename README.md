@@ -4,7 +4,7 @@ modaShot 是一款为 Apple 芯片 Mac 设计的原生菜单栏截图和录屏�
 
 [![观看 modaShot 宣传片《Hold That.》，36 秒，720p](https://modainnovation.com/modashot/poster.jpg)](https://modainnovation.com/modashot#film)
 
-[产品官网](https://modainnovation.com/modashot) · [播放宣传片（36 秒，720p）](https://modainnovation.com/modashot/hold-that.mp4) · [下载最新版](https://modainnovation.com/modashot/download)
+[产品路线图](ROADMAP.md) · [产品官网](https://modainnovation.com/modashot) · [播放宣传片（36 秒，720p）](https://modainnovation.com/modashot/hold-that.mp4) · [下载最新版](https://modainnovation.com/modashot/download)
 
 ## 功能
 

@@ -131,6 +131,7 @@ struct EditorView: View {
             }.animation(reduceMotion ? nil : .snappy(duration: 0.23), value: model.inspectorVisible)
             annotationBar.padding(.horizontal, 19).padding(.bottom, 17)
         }.background(Color(nsColor: Theme.workspace).ignoresSafeArea())
+            .sheet(item: $model.rangeAction) { action in ImageRangeSheet(model: model, action: action) }
             .tint(Theme.accent).preferredColorScheme(.light)
     }
 

@@ -13,6 +13,13 @@ struct RecognizedLine {
 }
 
 enum TextScan {
+    static func content(_ image: CGImage, qr: Bool) throws -> String {
+        if !qr { return try read(image).map(\.text).joined(separator: "\n") }
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        try VNImageRequestHandler(cgImage: image).perform([request])
+        return (request.results ?? []).compactMap(\.payloadStringValue).joined(separator: "\n")
+    }
     static func read(_ image: CGImage) throws -> [RecognizedLine] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
@@ -35,6 +42,7 @@ extension EditorModel {
         canvas?.finishEditing()
         let snapshot = artwork
         busy = true
+        let request = redact ? nil : ClipboardRequest()
         notify(tr("正在识别文字…"))
         Task {
             defer { busy = false }
@@ -53,10 +61,9 @@ extension EditorModel {
                         notify(tr("未识别到文字"))
                         return
                     }
-                    let board = NSPasteboard.general
-                    board.clearContents()
                     let text = lines.map(\.text).joined(separator: "\n")
-                    notify(board.setString(text, forType: .string) ? tr("已复制 %ld 行文字", lines.count) : tr("复制失败"))
+                    do { try request?.write([text as NSString]) } catch is CancellationError { return }
+                    notify(tr("已复制 %ld 行文字", lines.count))
                 }
             } catch { Studio.shared.error(error) }
         }

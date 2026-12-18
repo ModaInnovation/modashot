@@ -4,6 +4,7 @@ import SwiftUI
 
 enum Shortcut: String, CaseIterable, Codable {
     case screenshot, window, display, gif, movie, pause, stop, repeatArea, quickCopy, quickEdit, quickSave
+    case editLast, copyLast, reframeLast
 
     var title: String {
         switch self {
@@ -15,6 +16,9 @@ enum Shortcut: String, CaseIterable, Codable {
         case .pause: tr("暂停或继续")
         case .stop: tr("停止录制")
         case .repeatArea: tr("重复上次选区")
+        case .editLast: tr("编辑上一张截图")
+        case .copyLast: tr("复制上一张截图")
+        case .reframeLast: tr("调整上一张截图范围")
         case .quickCopy: tr("区域截图 1")
         case .quickEdit: tr("区域截图 2")
         case .quickSave: tr("区域截图 3")
@@ -31,7 +35,7 @@ enum Shortcut: String, CaseIterable, Codable {
         case .movie: key = (kVK_ANSI_V, "V")
         case .pause: key = (kVK_ANSI_P, "P")
         case .stop: key = (kVK_ANSI_S, "S")
-        case .window, .display, .repeatArea, .quickCopy, .quickEdit, .quickSave: return nil
+        case .window, .display, .repeatArea, .quickCopy, .quickEdit, .quickSave, .editLast, .copyLast, .reframeLast: return nil
         }
         return KeyCombo(code: UInt32(key.0), modifiers: UInt32(controlKey | optionKey), name: key.1)
     }
@@ -86,7 +90,7 @@ struct KeyCombo: Codable, Equatable {
             kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_X, kVK_ANSI_Z, kVK_ANSI_A, kVK_ANSI_S, kVK_ANSI_O,
             kVK_ANSI_W, kVK_ANSI_Q, kVK_ANSI_Comma, kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_Equal, kVK_ANSI_Minus,
         ]
-        if (flags == .command && editing.contains(code)) || (flags == [.command, .shift] && code == kVK_ANSI_Z) {
+        if (flags == .command && editing.contains(code)) || (flags == [.command, .shift] && [kVK_ANSI_Z, kVK_ANSI_C].contains(code)) {
             throw ShotError(tr("这个组合键用于编辑或窗口操作，请换一个。"))
         }
         return KeyCombo(code: UInt32(code), modifiers: mods, name: name)
@@ -274,6 +278,11 @@ struct ShortcutPreferences: View {
                     row(.movie, Mode.video.symbol)
                     row(.pause, "pause.circle")
                     row(.stop, "stop.circle")
+                }
+                Section(tr("上一张截图")) {
+                    row(.editLast, "pencil")
+                    row(.copyLast, "square.on.square")
+                    row(.reframeLast, "crop")
                 }
                 Section(tr("区域截图工作流")) {
                     ForEach([Shortcut.quickCopy, .quickEdit, .quickSave], id: \.self) { key in

@@ -58,6 +58,10 @@ enum CaptureName {
         for (key, value) in zip(tokens, values) {
             result = result.replacingOccurrences(of: key, with: value)
         }
+        return sanitized(result, fallback: values.prefix(3).joined(separator: " "))
+    }
+
+    static func sanitized(_ result: String, fallback: String) -> String {
         let forbidden = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/:"))
         let clean = result.components(separatedBy: forbidden).joined(separator: "-")
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
@@ -67,7 +71,7 @@ enum CaptureName {
             guard name.utf8.count + character.utf8.count <= 220 else { break }
             name.append(character)
         }
-        return name.isEmpty ? values.prefix(3).joined(separator: " ") : name
+        return name.isEmpty ? fallback : name
     }
 }
 
@@ -102,10 +106,16 @@ struct FrozenFrame {
     let image: CGImage
     let size: CGSize
 
+    func pixelRect(_ region: CGRect) -> CGRect {
+        region.applying(CGAffineTransform(scaleX: CGFloat(image.width) / size.width, y: CGFloat(image.height) / size.height)).integral
+    }
+
     func cropped(to region: CGRect?) throws -> CGImage {
         guard let region else { return image }
-        let scale = CGAffineTransform(scaleX: CGFloat(image.width) / size.width, y: CGFloat(image.height) / size.height)
-        let pixels = region.applying(scale).integral
+        return try copyPixels(pixelRect(region))
+    }
+
+    func copyPixels(_ pixels: CGRect) throws -> CGImage {
         // 独立拷贝选区，避免小截图在历史记录中一直持有整屏像素。
         guard let part = image.cropping(to: pixels), let context = Artwork.bitmap(part.width, part.height) else {
             throw ShotError(tr("无法裁切冻结画面。"))
@@ -297,7 +307,8 @@ enum MediaExport {
     }
 
     static func export(
-        _ clip: Clip, from: Double, to: Double, url: URL, progress: @escaping @Sendable (Double) -> Void
+        _ clip: Clip, from: Double, to: Double, url: URL, byteLimit: Int? = nil,
+        progress: @escaping @Sendable (Double) -> Void
     ) async throws {
         let asset = try await clip.asset()
         let duration = try await asset.load(.duration)
@@ -311,11 +322,32 @@ enum MediaExport {
             end: CMTime(seconds: end, preferredTimescale: 60000))
         try await write(to: url) { temp in
             if clip.mode == .gif {
-                try await gif(asset: asset, range: range, fps: clip.fps, output: temp, progress: progress)
-            } else if !trimmed, clip.files.count == 1 {
-                try FileManager.default.copyItem(at: clip.files[0], to: temp)
-            } else {
-                let preset = trimmed ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough
+                var scale: CGFloat = 1
+                for _ in 0..<5 {
+                    try await gif(asset: asset, range: range, fps: clip.fps, output: temp, scale: scale, progress: progress)
+                    guard let byteLimit else { return }
+                    let size = try ExportSize.bytes(temp)
+                    if size <= byteLimit { return }
+                    scale *= ExportSize.shrinkFactor(limit: byteLimit, bytes: size)
+                    try FileManager.default.removeItem(at: temp)
+                }
+                throw ExportSize.tooLarge
+            }
+            if !trimmed, clip.files.count == 1 {
+                let size = try ExportSize.bytes(clip.files[0])
+                if size <= (byteLimit ?? Int.max) {
+                    try FileManager.default.copyItem(at: clip.files[0], to: temp)
+                    return
+                }
+            }
+            // 每次编码完整的时间范围。截断到指定字节数会丢掉视频尾部。
+            var presets = [trimmed ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough]
+            if byteLimit != nil {
+                if !trimmed && clip.files.count == 1 { presets = [AVAssetExportPresetHighestQuality] }
+                presets += [AVAssetExportPresetMediumQuality, AVAssetExportPresetLowQuality]
+            }
+            for preset in presets {
+                try Task.checkCancellation()
                 guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
                     throw ShotError(tr("系统无法创建视频导出任务。"))
                 }
@@ -327,11 +359,15 @@ enum MediaExport {
                 defer { updates.cancel() }
                 session.timeRange = range
                 try await session.export(to: temp, as: .mp4)
+                guard let byteLimit else { return }
+                if try ExportSize.bytes(temp) <= byteLimit { return }
+                try FileManager.default.removeItem(at: temp)
             }
+            throw ExportSize.tooLarge
         }
     }
 
-    private static func gif(asset: AVAsset, range: CMTimeRange, fps: Int, output: URL, progress: (Double) -> Void)
+    private static func gif(asset: AVAsset, range: CMTimeRange, fps: Int, output: URL, scale: CGFloat, progress: (Double) -> Void)
         async throws
     {
         let count = max(1, Int((range.duration.seconds * Double(fps)).rounded()))
@@ -371,7 +407,8 @@ enum MediaExport {
                 }
                 if let pixel = current?.imageBuffer {
                     let ci = CIImage(cvPixelBuffer: pixel)
-                    image = context.createCGImage(ci, from: ci.extent)
+                    let scaled = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                    image = context.createCGImage(scaled, from: scaled.extent.integral)
                 }
                 guard let image else { throw reader.error ?? ShotError(tr("没有可用的视频画面。")) }
                 let tick = 100.0 / Double(fps)

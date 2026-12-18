@@ -261,11 +261,9 @@ final class ClipModel: ObservableObject {
     func export() {
         guard duration > 0, progress == nil else { return }
         pause()
-        let save = NSSavePanel()
-        let gif = clip.mode == .gif
-        save.allowedContentTypes = [gif ? .gif : .mpeg4Movie]
-        save.nameFieldStringValue = clip.name + (gif ? ".gif" : ".mp4")
-        guard save.runModal() == .OK, let url = save.url else { return }
+        let type: UTType = clip.mode == .gif ? .gif : .mpeg4Movie
+        guard let destination = ExportDestination.choose(name: clip.name, type: type) else { return }
+        let url = destination.url
         progress = 0
         note = ""
         let rangeStart = start
@@ -276,7 +274,8 @@ final class ClipModel: ObservableObject {
                 exporting = nil
             }
             do {
-                try await MediaExport.export(clip, from: rangeStart, to: rangeEnd, url: url) {
+                try await MediaExport.export(clip, from: rangeStart, to: rangeEnd, url: url,
+                    byteLimit: destination.byteLimit) {
                     [weak owner = self] n in
                     Task { @MainActor [weak owner] in if owner?.progress != nil { owner?.progress = n } }
                 }

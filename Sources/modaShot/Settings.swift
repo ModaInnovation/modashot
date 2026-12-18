@@ -107,6 +107,7 @@ final class ScreenshotSettings: ObservableObject {
     }
     @Published var instantShot: Bool { didSet { defaults.set(instantShot, forKey: "instantShot") } }
     @Published var freezeScreen: Bool { didSet { defaults.set(freezeScreen, forKey: "freezeScreen") } }
+    @Published var allowReframe: Bool { didSet { defaults.set(allowReframe, forKey: "allowReframe") } }
     @Published var captureSound: Bool {
         didSet {
             defaults.set(captureSound, forKey: "captureSound")
@@ -243,6 +244,7 @@ final class ScreenshotSettings: ObservableObject {
         dismissAfterAction = defaults.bool(forKey: "previewDismiss")
         instantShot = defaults.object(forKey: "instantShot") as? Bool ?? true
         freezeScreen = defaults.object(forKey: "freezeScreen") as? Bool ?? true
+        allowReframe = defaults.object(forKey: "allowReframe") as? Bool ?? true
         captureSound = defaults.object(forKey: "captureSound") as? Bool ?? true
         let name = defaults.string(forKey: "captureSoundName") ?? "Pop"
         let sounds = CaptureTone.builtIn + CaptureTone.system + imported
@@ -489,6 +491,9 @@ struct ScreenshotSettingsView: View {
                     }
                 }
                 Toggle(tr("截图时冻结画面"), isOn: $settings.freezeScreen)
+                if settings.freezeScreen {
+                    Toggle(tr("在内存中保留冻结画面 30 秒以调整选区"), isOn: $settings.allowReframe)
+                }
                 Toggle(tr("截图后播放提示音"), isOn: $settings.captureSound)
                 if settings.captureSound {
                     CaptureToneControls(settings: settings)

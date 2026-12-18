@@ -7,6 +7,7 @@ final class PhotoEntry {
     let name: String
     let file: URL
     let isExample: Bool
+    let isCapture: Bool
     var edits: Edits
     private var loaded: CGImage?
     var scale: CGFloat = 1
@@ -14,12 +15,15 @@ final class PhotoEntry {
         name = saved.name
         file = url
         isExample = false
+        // 跨次运行的历史只保存原图。快捷复制和批量交付应使用本次捕捉的编辑结果。
+        isCapture = false
         scale = saved.scale
         edits = Edits(crop: CGRect(origin: .zero, size: saved.size))
     }
-    init(name: String, source: CGImage, example: Bool = false, url: URL) {
+    init(name: String, source: CGImage, example: Bool = false, url: URL, capture: Bool = false) {
         self.name = name
         isExample = example
+        isCapture = capture
         file = url
         loaded = source
         edits = Artwork(source, sample: example).edits
@@ -67,6 +71,10 @@ struct Recent: Identifiable {
     }
     let id = UUID()
     let media: Media
+    var screenshot: PhotoEntry? {
+        if case .image(let photo) = media, photo.isCapture { return photo }
+        return nil
+    }
     var scale: CGFloat {
         if case .image(let photo) = media { return photo.scale }
         return 1
@@ -87,18 +95,9 @@ struct Recent: Identifiable {
 
 @MainActor
 enum ImageActions {
-    static func chooseURL(name: String, type: UTType) -> URL? {
-        let save = NSSavePanel()
-        save.allowedContentTypes = [type]
-        save.canCreateDirectories = true
-        save.nameFieldStringValue = name + "." + (type.preferredFilenameExtension ?? "png")
-        NSApp.activate(ignoringOtherApps: true)
-        return save.runModal() == .OK ? save.url : nil
-    }
-    static func save(_ art: Artwork, to url: URL, type: UTType, scale: CGFloat = 1) async throws {
-        try await MediaExport.write(to: url) { temp in
-            let image = try art.render(scale: scale)
-            try Artwork.write(image, to: temp, type: type)
+    nonisolated static func save(_ art: Artwork, to destination: ExportDestination, type: UTType, scale: CGFloat = 1) async throws {
+        try await MediaExport.write(to: destination.url) { temp in
+            try ExportSize.writeImage(art, to: temp, type: type, scale: scale, limit: destination.byteLimit)
         }
     }
     static func autoSave(_ image: CGImage, name: String, folder: URL, type: UTType, scale: CGFloat = 1) async throws
@@ -123,10 +122,9 @@ enum ImageActions {
             }
         }.value
     }
-    private static var latestCopy: UUID?
-    static func copy(_ art: Artwork, to pasteboard: NSPasteboard? = nil, scale: CGFloat = 1) async throws {
-        let request = UUID()
-        latestCopy = request
+    static func copy(_ art: Artwork, to pasteboard: NSPasteboard? = nil, scale: CGFloat = 1,
+        request: ClipboardRequest? = nil) async throws {
+        let request = request ?? ClipboardRequest(pasteboard ?? .general)
         let data: Data = try await Task.detached(priority: .userInitiated) {
             let image = try art.render(scale: scale)
             let data = NSMutableData()
@@ -137,25 +135,30 @@ enum ImageActions {
             guard CGImageDestinationFinalize(destination) else { throw ShotError(tr("无法编码图片。")) }
             return data as Data
         }.value
-        // 连续截图时，较慢的旧图不能覆盖新一次复制。
-        guard latestCopy == request else { throw CancellationError() }
-        let board = pasteboard ?? NSPasteboard.general
-        board.clearContents()
-        guard board.setData(data, forType: .png) else { throw ShotError(tr("剪贴板不可用，请重试。")) }
+        let item = NSPasteboardItem()
+        guard item.setData(data, forType: .png) else { throw ShotError(tr("无法编码图片。")) }
+        try request.write([item])
     }
 }
 
 extension EditorModel {
-    func copyImage() {
+    func copyImage(as format: CopyFormat = .image, close: Bool = false, pasteboard: NSPasteboard = .general) {
         guard !busy else { return }
         canvas?.finishEditing()
         busy = true
         let snapshot = artwork
+        let request = ClipboardRequest(pasteboard)
+        let scale = settings?.output.copyAtOne == true ? sourceScale : 1
         Task {
             defer { busy = false }
             do {
-                try await ImageActions.copy(snapshot, scale: settings?.output.copyAtOne == true ? sourceScale : 1)
-                notify(tr("已复制到剪贴板"))
+                try await ImageActions.deliver(snapshot, name: name, format: format, scale: scale,
+                    request: request, directory: Studio.shared.sessionURL)
+                if close && edits == snapshot.edits && canvas?.isEditingText != true && rangeAction == nil {
+                    canvas?.window?.performClose(nil)
+                } else {
+                    notify(format == .image ? tr("已复制到剪贴板") : tr("已复制，临时文件保留至退出"))
+                }
             } catch is CancellationError {
                 return
             } catch { Studio.shared.error(error) }
@@ -164,7 +167,7 @@ extension EditorModel {
     func save() {
         guard !busy else { return }
         canvas?.finishEditing()
-        guard let url = ImageActions.chooseURL(name: name, type: format) else { return }
+        guard let destination = ExportDestination.choose(name: name, type: format) else { return }
         let snapshot = artwork
         let type = format
         busy = true
@@ -172,9 +175,9 @@ extension EditorModel {
             defer { busy = false }
             do {
                 try await ImageActions.save(
-                    snapshot, to: url, type: type, scale: settings?.output.saveAtOne == true ? sourceScale : 1)
+                    snapshot, to: destination, type: type, scale: settings?.output.saveAtOne == true ? sourceScale : 1)
                 savedEdits = snapshot.edits
-                notify(tr("已保存 %@", url.lastPathComponent))
+                notify(tr("已保存 %@", destination.url.lastPathComponent))
             } catch { Studio.shared.error(error) }
         }
     }
@@ -185,6 +188,7 @@ final class PreviewCard: NSObject, ObservableObject {
     enum Result: String {
         case copied = "已复制"
         case saved = "已保存"
+        case empty = "未识别到内容"
     }
 
     let entry: Recent
@@ -221,7 +225,9 @@ final class PreviewCard: NSObject, ObservableObject {
         copyScale = settings.output.copyAtOne ? entry.scale : 1
         saveScale = settings.output.saveAtOne ? entry.scale : 1
         // 极窄的截图也要为操作栏留出一个按钮的宽度。
-        size = CGSize(width: max(64, (width * scale).rounded()), height: max(64, (height * scale).rounded()))
+        let previewWidth = max(86, (width * scale).rounded())
+        let minimumHeight: CGFloat = previewWidth < 150 ? 178 : 64
+        size = CGSize(width: previewWidth, height: max(minimumHeight, (height * scale).rounded()))
     }
 
     func dragProvider() -> NSItemProvider {
@@ -298,23 +304,52 @@ final class PreviewCard: NSObject, ObservableObject {
         close()
         Studio.shared.reopen(entry)
     }
-    func action(copy: Bool, pasteboard: NSPasteboard? = nil) {
+    func scan(qr: Bool, pasteboard: NSPasteboard = .general) {
         guard !working else { return }
         working = true
         notice = nil
         timer?.cancel()
-        let art = Artwork(image)
+        let request = ClipboardRequest(pasteboard)
+        let image = image
         Task {
             defer {
                 working = false
                 schedule()
             }
             do {
-                if copy {
-                    try await ImageActions.copy(art, to: pasteboard, scale: copyScale)
+                let text = try await Task.detached(priority: .userInitiated) {
+                    try TextScan.content(image, qr: qr)
+                }.value
+                guard panel != nil else { return }
+                guard !text.isEmpty else {
+                    confirm(.empty)
+                    return
+                }
+                try request.write([text as NSString])
+                if dismissAfterAction { close() } else { confirm(.copied) }
+            } catch is CancellationError { return }
+            catch { Studio.shared.error(error) }
+        }
+    }
+    func action(copy: Bool, pasteboard: NSPasteboard? = nil, format: CopyFormat = .image) {
+        guard !working else { return }
+        working = true
+        notice = nil
+        timer?.cancel()
+        let art = Artwork(image)
+        let request = copy ? ClipboardRequest(pasteboard ?? .general) : nil
+        Task {
+            defer {
+                working = false
+                schedule()
+            }
+            do {
+                if let request {
+                    try await ImageActions.deliver(art, name: entry.name, format: format, scale: copyScale,
+                        request: request, directory: Studio.shared.sessionURL)
                 } else {
-                    guard let url = ImageActions.chooseURL(name: entry.name, type: saveType) else { return }
-                    try await ImageActions.save(art, to: url, type: saveType, scale: saveScale)
+                    guard let destination = ExportDestination.choose(name: entry.name, type: saveType) else { return }
+                    try await ImageActions.save(art, to: destination, type: saveType, scale: saveScale)
                 }
                 if dismissAfterAction { close() } else { confirm(copy ? .copied : .saved) }
             } catch is CancellationError {
@@ -329,6 +364,7 @@ struct PreviewView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
+    @ObservedObject private var recall = Studio.shared.recall
     private var vertical: Bool { card.size.width < 150 }
     private var showingTools: Bool { card.alwaysShowTools || card.hovering || voiceOver }
 
@@ -343,8 +379,16 @@ struct PreviewView: View {
                 .contentShape(shape)
         }.buttonStyle(.plain).accessibilityLabel(tr("打开截图并标注"))
             .onDrag { card.dragProvider() }
-            .contextMenu {
-                Button(tr("关闭全部浮窗")) { card.closeAll?() }
+            .contextMenu { moreActions }
+            .overlay(alignment: .topTrailing) {
+                if showingTools {
+                    Menu { moreActions } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Theme.ink)
+                    }.menuStyle(.borderlessButton).menuIndicator(.hidden)
+                        .frame(width: 27, height: 27).floatingSurface(Circle()).padding(9)
+                        .accessibilityLabel(tr("更多操作")).help(tr("更多操作"))
+                }
             }
             .overlay(alignment: .topLeading) {
                 if showingTools {
@@ -362,9 +406,9 @@ struct PreviewView: View {
                 }
             }
             .overlay {
-                if let notice = card.notice, !showingTools {
+                if let notice = card.notice, !showingTools || notice == .empty {
                     HStack(spacing: 5) {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                        Image(systemName: notice == .empty ? "text.magnifyingglass" : "checkmark.circle.fill").foregroundStyle(.green)
                         if !vertical { Text(tr(notice.rawValue)).font(.callout.weight(.medium)) }
                     }.padding(.horizontal, 10).frame(height: 28).floatingSurface(Capsule())
                         .padding(9).accessibilityLabel(tr(notice.rawValue)).allowsHitTesting(false)
@@ -373,6 +417,24 @@ struct PreviewView: View {
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: card.hovering)
             .animation(.easeOut(duration: 0.12), value: card.notice)
             .environment(\.appearsActive, true).preferredColorScheme(.light)
+    }
+
+    @ViewBuilder private var moreActions: some View {
+        Group {
+            if recall.id == card.entry.id {
+                Button(tr("调整截图范围")) { Studio.shared.reopen(card.entry, reframe: true) }
+            }
+            Button(tr("识别并复制文字")) { card.scan(qr: false) }
+            Button(tr("复制二维码内容")) { card.scan(qr: true) }
+            Divider()
+            Button(tr("复制为文件")) { card.action(copy: true, format: .file) }
+            Button(tr("复制文件路径")) { card.action(copy: true, format: .path) }
+            if Studio.shared.batchCandidates.count > 1 {
+                Button(tr("批量处理截图…")) { Studio.shared.showBatch() }
+            }
+        }.disabled(card.working)
+        Divider()
+        Button(tr("关闭全部浮窗")) { card.closeAll?() }
     }
 
     private var actions: some View {

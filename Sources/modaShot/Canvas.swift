@@ -81,6 +81,7 @@ final class EditorModel: ObservableObject {
     @Published var tool: DrawingTool = .arrow
     @Published var selection: Int?
     @Published var cropping: CGRect?
+    @Published var rangeAction: RangeAction?
     @Published var background = false
     @Published var inspectorVisible = false
     @Published var zoom: CGFloat = 0

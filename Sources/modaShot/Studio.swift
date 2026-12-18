@@ -18,6 +18,10 @@ final class MainWindow: NSWindow {
             return true
         }
         if firstResponder is NSTextView { return super.performKeyEquivalent(with: event) }
+        if mods == [.command, .shift], event.keyCode == kVK_ANSI_C, let editor {
+            editor.copyImage(close: true)
+            return true
+        }
         if mods == [.command, .shift], event.keyCode == kVK_ANSI_Z, let editor {
             editor.undo(true)
             return true
@@ -63,7 +67,9 @@ final class MenuAction: NSMenuItem {
 final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     static let shared = Studio()
     let settings: ScreenshotSettings
+    let recall: CaptureRecall
     private var startWindow: StartWindow?
+    var batchWindow: NSWindow?
     private var settingsWindow: SettingsWindow?
     private var restoreSettings = false
     let keys: GlobalKeys
@@ -82,7 +88,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private var windows: [MainWindow] = []
     private var hiddenWindows: [MainWindow] = []
     @Published private(set) var history: [Recent] = []
-    private let sessionURL = FileManager.default.temporaryDirectory.appendingPathComponent(
+    let sessionURL = FileManager.default.temporaryDirectory.appendingPathComponent(
         "modaShot-" + UUID().uuidString, isDirectory: true)
     private var didOpen = false
     private var previousApp: NSRunningApplication?
@@ -93,6 +99,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
 
     init(defaults: UserDefaults = .standard) {
         settings = ScreenshotSettings(defaults: defaults)
+        recall = CaptureRecall(settings: settings)
         keys = GlobalKeys(defaults: defaults)
         super.init()
     }
@@ -238,6 +245,20 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             let recent = NSMenuItem(title: tr("最近捕捉"), action: nil, keyEquivalent: "")
             recent.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
             let list = NSMenu()
+            if let latest = lastScreenshot {
+                func command(_ key: Shortcut, _ symbol: String) {
+                    let binding = keys.hint(key)
+                    let label = binding.isEmpty ? key.title : key.title + "　　 " + binding
+                    list.addItem(MenuAction(label, symbol) { self.handle(key) })
+                }
+                command(.editLast, "pencil")
+                command(.copyLast, "square.on.square")
+                if recall.id == latest.id { command(.reframeLast, "crop") }
+                if batchCandidates.count > 1 {
+                    list.addItem(MenuAction(tr("批量处理截图…"), "square.stack") { self.showBatch() })
+                }
+                list.addItem(.separator())
+            }
             for entry in history { list.addItem(MenuAction(entry.name, entry.symbol) { self.reopen(entry) }) }
             recent.submenu = list
             menu.addItem(recent)
@@ -284,7 +305,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         showSettings()
         settingsWindow?.select(.shortcuts)
     }
-    func handle(_ key: Shortcut) {
+    func handle(_ key: Shortcut, pasteboard: NSPasteboard = .general) {
         if NSApp.modalWindow != nil { return }
         switch key {
         case .screenshot: begin(.shot)
@@ -293,6 +314,25 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         case .display: begin(.shot, scope: .display)
         case .gif: begin(.gif)
         case .movie: begin(.video)
+        case .editLast, .copyLast, .reframeLast:
+            guard recorder == nil, selection == nil, loading == nil, let entry = lastScreenshot,
+                let photo = entry.screenshot else { NSSound.beep(); return }
+            if key == .reframeLast && recall.id != entry.id { NSSound.beep(); return }
+            if key == .copyLast {
+                if let editor = windows.first(where: { $0.recentID == entry.id })?.editor {
+                    editor.copyImage(pasteboard: pasteboard)
+                    return
+                }
+                let request = ClipboardRequest(pasteboard)
+                let scale = settings.output.copyAtOne ? photo.scale : 1
+                Task {
+                    do {
+                        let snapshot = try await photo.artwork()
+                        try await ImageActions.copy(snapshot, scale: scale, request: request)
+                    } catch is CancellationError { return }
+                    catch { self.error(error) }
+                }
+            } else { reopen(entry, reframe: key == .reframeLast) }
         case .pause: recorder?.toggle()
         case .stop: recorder?.stop()
         }
@@ -378,6 +418,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         return true
     }
     func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === batchWindow {
+            batchWindow = nil
+            return
+        }
         if let window = notification.object as? StartWindow, window === startWindow {
             startWindow = nil
             return
@@ -421,8 +465,16 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             }
         }
     }
-    func reopen(_ entry: Recent) {
+    var lastScreenshot: Recent? { history.first { $0.screenshot != nil } }
+
+    func reopen(_ entry: Recent, reframe: Bool = false) {
+        previews.first(where: { $0.entry.id == entry.id })?.close()
         if let win = windows.first(where: { $0.recentID == entry.id }) {
+            if reframe && recall.id == entry.id {
+                win.editor?.canvas?.finishEditing()
+                win.editor?.rangeAction = .reframe
+            }
+            if win.isMiniaturized { win.deminiaturize(nil) }
             NSApp.activate(ignoringOtherApps: true)
             win.makeKeyAndOrderFront(nil)
             return
@@ -430,12 +482,14 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         guard openRequests.insert(entry.id).inserted else { return }
         switch entry.media {
         case .image(let photo):
-            Task {
+            Task { [self] in
                 defer { openRequests.remove(entry.id) }
                 do {
                     let art = try await photo.artwork()
                     let editor = EditorModel(art, name: photo.name, sample: photo.isExample, settings: settings) {
-                        photo.edits = $0
+                        [weak self] changes in
+                        if photo.isCapture && photo.edits != changes { self?.batchWindow?.close() }
+                        photo.edits = changes
                     }
                     editor.sourceScale = photo.scale
                     editor.tool = settings.firstTool
@@ -443,6 +497,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                     show(
                         EditorView(model: editor), entry: entry, size: CGSize(width: 1220, height: 736),
                         minimum: CGSize(width: 900, height: 540), editor: editor)
+                    if reframe && recall.id == entry.id { editor.rangeAction = .reframe }
                 } catch { self.error(error) }
             }
         case .recording(let clip):
@@ -468,15 +523,31 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }
         load(url, example: true)
     }
+    func finishOpenEdits() {
+        for window in windows { window.editor?.canvas?.finishEditing() }
+    }
+
+    func openResult(_ result: Artwork, scale: CGFloat) {
+        addImage(result.source, name: settings.fileName(tr("截屏")), scale: scale, edits: result.edits)
+    }
+
     private func addImage(
         _ image: CGImage, name: String, exampleURL: URL? = nil, capture: (NSScreen, ShotOptions)? = nil,
-        scale: CGFloat = 1
+        scale: CGFloat = 1, edits: Edits? = nil, source: CaptureSource? = nil
     ) {
         let file = exampleURL ?? sessionURL.appendingPathComponent(UUID().uuidString + ".png")
-        let photo = PhotoEntry(name: name, source: image, example: exampleURL != nil, url: file)
+        let photo = PhotoEntry(name: name, source: image, example: exampleURL != nil, url: file,
+            capture: capture != nil || edits != nil)
+        if let edits { photo.edits = edits }
         photo.scale = scale
         let entry = Recent(media: .image(photo))
         remember(entry)
+        if photo.isCapture {
+            recall.clear()
+            if settings.allowReframe, settings.freezeScreen, let frame = source?.frozen, let region = source?.region {
+                recall.keep(frame, region: region, for: entry.id)
+            }
+        }
         if let (screen, shot) = capture {
             presentScreenshot(entry, image: image, screen: screen, action: shot.action, folder: shot.folder)
         } else {
@@ -533,10 +604,11 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }
         if action.copies {
             let card = action.showsPreview ? preview : nil
+            let request = ClipboardRequest(pasteboard ?? .general)
             Task {
                 do {
                     try await ImageActions.copy(
-                        Artwork(image), to: pasteboard, scale: output.copyAtOne ? entry.scale : 1)
+                        Artwork(image), scale: output.copyAtOne ? entry.scale : 1, request: request)
                     card?.confirm(.copied)
                 } catch is CancellationError {
                     return
@@ -648,6 +720,7 @@ extension Studio {
             return
         }
         startWindow?.close()
+        batchWindow?.close()
         for card in previews { card.panel?.orderOut(nil) }
         keys.cancel()
         previousApp = NSWorkspace.shared.frontmostApplication
@@ -787,7 +860,7 @@ extension Studio {
                     if let region = source.region, let id = screen.displayID { lastRegion = (id, region) }
                     addImage(
                         image, name: settings.fileName(tr("截屏")), capture: (screen, shot),
-                        scale: CGFloat(source.filter.pointPixelScale))
+                        scale: CGFloat(source.filter.pointPixelScale), source: source)
                 } else {
                     let rec = Recorder(
                         mode, source: source, options: options, screen: screen, directory: sessionURL,

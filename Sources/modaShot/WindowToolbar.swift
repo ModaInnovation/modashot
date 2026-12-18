@@ -62,13 +62,13 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
         let item: NSToolbarItem
-        if [.shot, .recent, .saveImage, .photoTools].contains(id) {
+        if [.shot, .recent, .copyImage, .saveImage, .photoTools].contains(id) {
             let button = NSMenuToolbarItem(itemIdentifier: id)
             button.menu = NSMenu()
             button.menu.identifier = NSUserInterfaceItemIdentifier(id.rawValue)
             button.menu.delegate = self
             menuNeedsUpdate(button.menu)
-            button.showsIndicator = id == .shot || id == .saveImage
+            button.showsIndicator = id == .shot || id == .saveImage || id == .copyImage
             item = button
         } else {
             item = NSToolbarItem(itemIdentifier: id)
@@ -148,6 +148,11 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             for axis in ScrollAxis.allCases {
                 menu.addItem(MenuAction(tr(axis.rawValue + "截图"), axis.symbol) { studio.begin(.shot, scroll: axis) })
             }
+        case .copyImage:
+            guard let editor else { return }
+            menu.addItem(MenuAction(tr("复制并关闭　⇧⌘C"), "checkmark.circle") { editor.copyImage(close: true) })
+            menu.addItem(MenuAction(tr("复制为文件"), "doc") { editor.copyImage(as: .file) })
+            menu.addItem(MenuAction(tr("复制文件路径"), "link") { editor.copyImage(as: .path) })
         case .saveImage:
             menu.addItem(.sectionHeader(title: tr("保存格式")))
             for format in [UTType.png, .jpeg, .heic] {
@@ -161,6 +166,17 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             menu.addItem(MenuAction(tr("识别并复制文字"), "text.viewfinder") { editor.scan(redact: false) })
             menu.addItem(MenuAction(tr("遮挡手机号与邮箱"), "eye.slash") { editor.scan(redact: true) })
             menu.addItem(MenuAction(tr("置顶图片"), "pin") { editor.pin() })
+            menu.addItem(.separator())
+            if let recentID, studio.recall.id == recentID {
+                menu.addItem(MenuAction(tr("调整截图范围"), "crop") {
+                    editor.canvas?.finishEditing()
+                    editor.rangeAction = .reframe
+                })
+            }
+            menu.addItem(MenuAction(tr("移除中间区域"), "rectangle.split.3x1") {
+                editor.canvas?.finishEditing()
+                editor.rangeAction = .omit
+            })
         case .recent:
             menu.addItem(MenuAction(tr("打开图片…"), "folder", action: studio.openFile))
             menu.addItem(MenuAction(tr("从剪贴板打开"), "clipboard", action: studio.paste))

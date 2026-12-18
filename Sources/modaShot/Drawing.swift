@@ -272,6 +272,7 @@ struct Edits: Equatable {
     var crop: CGRect
     var marks: [Mark] = []
     var border = BorderStyle()
+    var annotationUnit: CGFloat?
     var output: CGRect { CGRect(origin: .zero, size: crop.insetBy(dx: -border.padding, dy: -border.padding).size) }
     var displacement: CGPoint { CGPoint(x: border.padding - crop.minX, y: border.padding - crop.minY) }
 }
@@ -279,7 +280,7 @@ struct Edits: Equatable {
 struct Artwork {
     let source: CGImage
     var edits: Edits
-    var unit: CGFloat { min(4, max(0.6, CGFloat(max(source.width, source.height)) / 870)) }
+    var unit: CGFloat { edits.annotationUnit ?? min(4, max(0.6, CGFloat(max(source.width, source.height)) / 870)) }
 
     init(_ image: CGImage, sample: Bool = false) {
         source = image
@@ -467,11 +468,11 @@ struct Artwork {
         return result
     }
 
-    static func write(_ image: CGImage, to url: URL, type: UTType = .png) throws {
+    static func write(_ image: CGImage, to url: URL, type: UTType = .png, quality: Double = 0.96) throws {
         guard let file = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else {
             throw ShotError(tr("无法创建图片文件。"))
         }
-        CGImageDestinationAddImage(file, image, [kCGImageDestinationLossyCompressionQuality: 0.96] as CFDictionary)
+        CGImageDestinationAddImage(file, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
         if !CGImageDestinationFinalize(file) { throw ShotError(tr("图片写入失败，请检查磁盘空间。")) }
     }
 }
