@@ -140,8 +140,9 @@ extension Smoke {
             try check(try await mosaic.append(full.cropping(to: last)!) == 1800, "续截失败。")
             let preview = try await mosaic.finish(maxEdge: 240)
             try check(max(preview.width, preview.height) == 240, "预览图尺寸异常。")
-            let result = try await mosaic.finish()
-            let withBars = try await pinned.finish()
+            let result = try await mosaic.takeImage()
+            try check(await !mosaic.canUndo, "最终合成后仍持有撤销帧。")
+            let withBars = try await pinned.takeImage()
             let expected = try fixedBars(full, horizontal: axis.horizontal)
             try check(withBars.dataProvider!.data! as Data == expected.dataProvider!.data! as Data,
                 "固定导航栏在拼接中重复出现。")

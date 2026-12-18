@@ -54,6 +54,7 @@ extension Smoke {
         let cropped = try await photo.thumbnail(maxEdge: 400)
         try check(cropped.width == 100 && cropped.height == 180, "历史缩略图没有应用裁剪。")
         try await checkSharedPNG(original)
+        try await checkStoredPreviews(original)
         var format = AudioStreamBasicDescription()
         format.mFormatFlags = kAudioFormatFlagIsFloat
         format.mBitsPerChannel = 32
@@ -84,6 +85,51 @@ extension Smoke {
         } catch {}
         try check(try Data(contentsOf: previous) == Data("original".utf8), "损坏的成片覆盖了已有文件。")
         print("逐项遮挡、关键词、历史筛选、音频电平与无信号提示、导出回滚通过")
+    }
+
+    @MainActor static func checkStoredPreviews(_ source: CGImage) async throws {
+        let folder = url(UUID().uuidString)
+        let files = FileManager.default
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("source.png")
+        try Artwork.write(source, to: file)
+        let store = ShotStore(directory: folder.appendingPathComponent("History"))
+        var limits = OutputPreferences()
+        let shot = SavedShot(id: UUID(), name: "Test", date: Date(), size: CGSize(width: source.width, height: source.height),
+            scale: 1, bytes: try ExportSize.bytes(file))
+        let preview = store.previewPath(shot.id)
+        try store.retain(shot, source: file, limits: limits, preview: source)
+        try check(!files.fileExists(atPath: preview.path), "仅本次运行时写入了持久缩略图。")
+        limits.days = 7
+        try store.retain(shot, source: file, limits: limits, preview: source)
+        let session = folder.appendingPathComponent("Session")
+        try files.createDirectory(at: session, withIntermediateDirectories: true)
+        let storage = HistoryStorage(directory: store.directory)
+        let saved = try await storage.restore(limits: limits, session: session)
+        guard let item = saved.first else { throw ShotError("无法恢复历史。") }
+        let original = session.appendingPathComponent(item.id.uuidString + ".png")
+        try check(try item.storageBytes == shot.bytes + ExportSize.bytes(preview), "空间限制遗漏预览文件。")
+        let photo = PhotoEntry(saved: item, url: original, preview: preview)
+        _ = try await photo.thumbnail(maxEdge: 400)
+        photo.edits.crop = CGRect(x: 3, y: 3, width: 40, height: 42)
+        try check(try await photo.thumbnail(maxEdge: 400).width == 40, "裁剪后仍在使用持久缩略图。")
+        try Data("corrupt".utf8).write(to: preview)
+        let fallback = PhotoEntry(saved: item, url: original, preview: preview)
+        try check(try await fallback.thumbnail(maxEdge: 400).width == source.width, "损坏预览未回退到原图。")
+        limits.days = 0
+        let kept = try await storage.update(limits)
+        try check(kept.isEmpty && !files.fileExists(atPath: preview.path) && files.fileExists(atPath: original.path),
+            "关闭历史保留后未清理预览，或误删当前会话文件。")
+        limits.days = 7
+        let migrated = try await storage.update(limits, adding: shot, source: file)
+        try check(migrated.contains(shot.id), "未能保留旧格式记录。")
+        let legacy = PhotoEntry(saved: shot, url: original, preview: preview)
+        _ = try await legacy.thumbnail(maxEdge: 400, storage: storage, limits: limits)
+        try check(files.fileExists(atPath: preview.path), "旧历史浏览后没有补齐缩略图。")
+        try files.removeItem(at: store.path(shot.id))
+        try store.load()
+        try check(store.shots.isEmpty && !files.fileExists(atPath: preview.path), "缺失原图仍保留了缩略图。")
     }
 
     @MainActor static func checkSharedPNG(_ source: CGImage) async throws {

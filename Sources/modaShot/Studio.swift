@@ -78,6 +78,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     let keys: GlobalKeys
     private var status: NSStatusItem?
     private var selection: SelectionSession?
+    private let displayCache = DisplayCaptureCache()
     private var loading: Task<Void, Never>?
     private var countdown: NSPanel?
     private var cancelKey: Any?
@@ -88,8 +89,9 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     var preview: PreviewCard? { previews.last }
     private var lastRegion: (CGDirectDisplayID, CGRect)?
     private var outputChanges: AnyCancellable?
-    private let store = ShotStore(
-        directory: URL.applicationSupportDirectory.appendingPathComponent("modaShot/History"))
+    private static let historyDirectory = URL.applicationSupportDirectory.appendingPathComponent("modaShot/History")
+    let store = HistoryStorage(directory: Studio.historyDirectory)
+    private var historyWrite: Task<Void, Never>?
     private var windows: [MainWindow] = []
     private var hiddenWindows: [MainWindow] = []
     @Published private(set) var history: [Recent] = []
@@ -118,20 +120,25 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             NSApp.terminate(nil)
             return
         }
-        do {
-            try store.load()
-            try store.prune(settings.output)
-            for item in store.shots {
-                let url = sessionURL.appendingPathComponent(item.id.uuidString + ".png")
-                try FileManager.default.linkItem(at: store.path(item.id), to: url)
-                history.append(Recent(media: .image(PhotoEntry(saved: item, url: url))))
-            }
-        } catch { self.error(error) }
-        outputChanges = settings.$output.dropFirst().sink { [weak self] limits in
+        let limits = settings.output
+        savingScreenshots += 1
+        historyWrite = Task {
+            defer { savingScreenshots -= 1 }
             do {
-                try self?.store.prune(limits)
-                self?.removePrunedHistory()
-            } catch { self?.error(error) }
+                let restored = try await store.restore(limits: limits, session: sessionURL)
+                let room = max(0, settings.output.count - history.count)
+                let visible = settings.output.days == 0 ? 0 : room
+                history.append(contentsOf: restored.prefix(visible).map { item in
+                    let url = sessionURL.appendingPathComponent(item.id.uuidString + ".png")
+                    let preview = ShotStore.previewPath(item.id, in: Self.historyDirectory)
+                    return Recent(media: .image(PhotoEntry(saved: item, url: url, preview: preview)))
+                })
+            } catch { self.error(error) }
+        }
+        outputChanges = settings.$output.removeDuplicates { old, new in
+            old.days == new.days && old.count == new.count && old.megabytes == new.megabytes
+        }.dropFirst().sink { [weak self] limits in
+            self?.updateHistory(limits)
         }
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.status = status
@@ -486,8 +493,20 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         win.editor = nil
         win.clip = nil
     }
-    private func removePrunedHistory() {
-        let kept = Set(store.shots.map(\.id))
+    private func updateHistory(_ limits: OutputPreferences, adding item: SavedShot? = nil, source: URL? = nil,
+        preview: CGImage? = nil) {
+        let preceding = historyWrite
+        savingScreenshots += 1
+        historyWrite = Task {
+            defer { savingScreenshots -= 1 }
+            await preceding?.value
+            do {
+                let kept = try await store.update(limits, adding: item, source: source, preview: preview)
+                removePrunedHistory(kept)
+            } catch { self.error(error) }
+        }
+    }
+    private func removePrunedHistory(_ kept: Set<UUID>) {
         history.removeAll { entry in
             guard let photo = entry.historyPhoto, let id = photo.storedID, !kept.contains(id) else { return false }
             try? FileManager.default.removeItem(at: photo.file)
@@ -628,8 +647,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                 let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
                 let saved = SavedShot(id: entry.id, name: name, date: date, size: size, scale: scale, bytes: bytes,
                     sourceApp: photo.sourceApp)
-                try store.retain(saved, source: file, limits: settings.output)
-                removePrunedHistory()
+                updateHistory(settings.output, adding: saved, source: file, preview: photo.archivePreview)
             } catch { self.error(error) }
         }
     }
@@ -797,7 +815,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
 }
 
 extension Studio {
-    @objc private func screensChanged() { if selection != nil { cancelCapture() } }
+    @objc private func screensChanged() {
+        displayCache.clear()
+        if selection != nil { cancelCapture() }
+    }
     func begin(_ mode: Mode, scope: Scope = .area, shortcut: Shortcut? = nil, scroll: ScrollAxis? = nil) {
         if privacyWindow != nil { showPrivacyWindow(); return }
         guard loading == nil, selection == nil, recorder == nil, NSApp.modalWindow == nil else {
@@ -824,7 +845,8 @@ extension Studio {
         }
         loading = Task {
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let content = try await displayCache.content(mode: mode, scope: scope, shortcut: shortcut,
+                    scroll: scroll, settings: settings)
                 try Task.checkCancellation()
                 let picker = SelectionSession(
                     mode: mode, scope: scope, content: content, settings: settings
@@ -859,14 +881,19 @@ extension Studio {
                     picker.shot.action = settings.workflow(shortcut)
                     picker.shot.folder = settings.saveFolder(shortcut)
                 }
-                try await picker.prepareFrames()
-                try Task.checkCancellation()
                 loading = nil
                 selection = picker
-                if mode.isMovie { NSApp.activate(ignoringOtherApps: true) }
-                picker.show()
+                do {
+                    try await picker.present()
+                } catch {
+                    picker.abandon()
+                    guard selection === picker else { return }
+                    selection = nil
+                    throw error
+                }
             } catch {
                 if !Task.isCancelled {
+                    displayCache.clear()
                     loading = nil
                     restoreWindows()
                     self.error(error)

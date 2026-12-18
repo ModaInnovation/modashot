@@ -11,6 +11,9 @@ final class PhotoEntry {
     let date: Date
     let sourceApp: String?
     let storedID: UUID?
+    private let storedPreview: URL?
+    private var needsPreview: Bool
+    private let originalSize: CGSize
     private static let thumbnails: NSCache<NSUUID, CGImage> = {
         let cache = NSCache<NSUUID, CGImage>()
         cache.totalCostLimit = 16 * 1024 * 1024
@@ -25,20 +28,26 @@ final class PhotoEntry {
     deinit { cache.removeObject(forKey: thumbnailKey) }
     private var loaded: CGImage?
     var scale: CGFloat = 1
-    init(saved: SavedShot, url: URL) {
+    init(saved: SavedShot, url: URL, preview: URL? = nil) {
+        storedPreview = preview
+        needsPreview = saved.previewBytes == nil
+        originalSize = saved.size
         name = saved.name
         date = saved.date
         sourceApp = saved.sourceApp
         storedID = saved.id
         file = url
         isExample = false
-        // 跨次运行的历史只保存原图。快捷复制和批量交付应使用本次捕捉的编辑结果。
+        // 跨次运行的历史不含标注。快捷复制和批量交付只使用本次捕捉的编辑结果。
         isCapture = false
         scale = saved.scale
         edits = Edits(crop: CGRect(origin: .zero, size: saved.size))
     }
     init(name: String, source: CGImage, example: Bool = false, url: URL, capture: Bool = false, sourceApp: String? = nil) {
         self.sourceApp = sourceApp
+        originalSize = CGSize(width: source.width, height: source.height)
+        storedPreview = nil
+        needsPreview = false
         date = Date()
         storedID = nil
         self.name = name
@@ -104,12 +113,23 @@ final class PhotoEntry {
         cache.setObject(image, forKey: thumbnailKey, cost: image.bytesPerRow * image.height)
     }
 
-    func thumbnail(maxEdge: Int) async throws -> CGImage {
+    var archivePreview: CGImage? {
+        guard edits == Edits(crop: CGRect(origin: .zero, size: originalSize)) else { return nil }
+        return cache.object(forKey: thumbnailKey)
+    }
+
+    func thumbnail(maxEdge: Int, storage: HistoryStorage? = nil, limits: OutputPreferences? = nil) async throws -> CGImage {
         if maxEdge == 400, let cached = cache.object(forKey: thumbnailKey) { return cached }
         let original = loaded
         let file = file
         let snapshot = edits
+        let sidecar = needsPreview ? nil : storedPreview
+        let size = originalSize
         let result = try await Task.detached(priority: .utility) {
+            if maxEdge == 400, let sidecar, snapshot == Edits(crop: CGRect(origin: .zero, size: size)),
+                let image = try? Artwork.load(sidecar), max(image.width, image.height) <= maxEdge {
+                return image
+            }
             // 只有未编辑的完整截图才能直接从磁盘缩略，裁剪和遮挡必须按成图绘制。
             if original == nil, snapshot.marks.isEmpty, snapshot.border.index == 0,
                 let source = CGImageSourceCreateWithURL(file as CFURL, nil),
@@ -132,6 +152,12 @@ final class PhotoEntry {
         try Task.checkCancellation()
         guard snapshot == edits else { throw CancellationError() }
         if maxEdge == 400 { storeThumbnail(result) }
+        if maxEdge == 400, needsPreview, let storage, let limits, let storedID,
+            snapshot == Edits(crop: CGRect(origin: .zero, size: size)) {
+            needsPreview = false
+            await storage.addPreview(result, id: storedID, limits: limits)
+            guard snapshot == edits else { throw CancellationError() }
+        }
         return result
     }
 }

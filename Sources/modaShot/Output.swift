@@ -53,6 +53,12 @@ struct SavedShot: Codable {
     let scale: CGFloat
     let bytes: Int
     var sourceApp: String? = nil
+    var previewBytes: Int? = nil
+    var storageBytes: Int {
+        let extra = max(0, previewBytes ?? 0)
+        guard bytes >= 0, bytes <= Int.max - extra else { return Int.max }
+        return bytes + extra
+    }
 }
 
 // 会话和历史分别引用原图，历史过期后仍可编辑当前窗口。
@@ -62,23 +68,67 @@ final class ShotStore {
     private(set) var shots: [SavedShot] = []
     init(directory: URL) { self.directory = directory }
     func path(_ id: UUID) -> URL { directory.appendingPathComponent(id.uuidString + ".png") }
+    static func previewPath(_ id: UUID, in directory: URL) -> URL {
+        directory.appendingPathComponent(id.uuidString + ".preview.png")
+    }
+    func previewPath(_ id: UUID) -> URL { Self.previewPath(id, in: directory) }
     var index: URL { directory.appendingPathComponent("index.json") }
 
     func load() throws {
         guard files.fileExists(atPath: index.path) else { return }
         let data = try Data(contentsOf: index)
-        shots = try JSONDecoder().decode([SavedShot].self, from: data).filter {
-            files.fileExists(atPath: path($0.id).path)
+        let saved = try JSONDecoder().decode([SavedShot].self, from: data)
+        shots = saved.filter { files.fileExists(atPath: path($0.id).path) }
+        let ids = Set(shots.filter { $0.previewBytes != nil }.map(\.id))
+        for file in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            where file.lastPathComponent.hasSuffix(".preview.png") {
+            let name = file.deletingPathExtension().deletingPathExtension().lastPathComponent
+            if let id = UUID(uuidString: name), !ids.contains(id), !file.hasDirectoryPath {
+                try? files.removeItem(at: file)
+            }
         }
     }
-    func retain(_ item: SavedShot, source: URL, limits: OutputPreferences) throws {
+    // 旧版历史首次被浏览时补齐预览。空间不足时优先保留已有原图。
+    func addPreview(_ image: CGImage, id: UUID, limits: OutputPreferences) throws {
+        guard limits.days > 0, let position = shots.firstIndex(where: { $0.id == id }),
+            shots[position].previewBytes == nil else { return }
+        let url = previewPath(id)
+        let remaining = limits.megabytes * 1_048_576 - shots.reduce(0) { $0 + $1.storageBytes }
+        do {
+            try Artwork.write(image, to: url)
+            let bytes = try ExportSize.bytes(url)
+            guard bytes <= remaining else {
+                try? files.removeItem(at: url)
+                return
+            }
+            shots[position].previewBytes = bytes
+            try JSONEncoder().encode(shots).write(to: index, options: .atomic)
+        } catch {
+            shots[position].previewBytes = nil
+            try? files.removeItem(at: url)
+            throw error
+        }
+    }
+    func retain(_ item: SavedShot, source: URL, limits: OutputPreferences, preview: CGImage? = nil) throws {
         guard limits.days > 0, item.bytes <= limits.megabytes * 1_048_576 else { return }
         try files.createDirectory(
             at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let target = path(item.id)
         try files.linkItem(at: source, to: target)
-        do { try prune(limits, adding: item) } catch {
+        var saved = item
+        let thumbnail = previewPath(item.id)
+        if let preview {
+            do {
+                try Artwork.write(preview, to: thumbnail)
+                let count = try ExportSize.bytes(thumbnail)
+                if count <= limits.megabytes * 1_048_576 - item.bytes {
+                    saved.previewBytes = count
+                } else { try? files.removeItem(at: thumbnail) }
+            } catch { try? files.removeItem(at: thumbnail) }
+        }
+        do { try prune(limits, adding: saved) } catch {
             try? files.removeItem(at: target)
+            try? files.removeItem(at: thumbnail)
             throw error
         }
     }
@@ -92,9 +142,9 @@ final class ShotStore {
         var remaining = limits.megabytes * 1_048_576
         var removed: [SavedShot] = []
         for item in all {
-            if limits.days > 0 && item.date >= cutoff && keep.count < limits.count && item.bytes <= remaining {
+            if limits.days > 0 && item.date >= cutoff && keep.count < limits.count && item.storageBytes <= remaining {
                 keep.append(item)
-                remaining -= item.bytes
+                remaining -= item.storageBytes
             } else {
                 removed.append(item)
             }
@@ -102,6 +152,45 @@ final class ShotStore {
         guard adding != nil || !removed.isEmpty else { return }
         try JSONEncoder().encode(keep).write(to: index, options: .atomic)
         shots = keep
-        for item in removed { try? files.removeItem(at: path(item.id)) }
+        for item in removed {
+            try? files.removeItem(at: path(item.id))
+            if item.previewBytes != nil { try? files.removeItem(at: previewPath(item.id)) }
+        }
+    }
+}
+
+// 顺序处理索引、原图硬链接与预览文件，避免在主线程读取历史目录。
+actor HistoryStorage {
+    private let store: ShotStore
+    private var loaded = false
+    init(directory: URL) { store = ShotStore(directory: directory) }
+
+    private func load() throws {
+        guard !loaded else { return }
+        try store.load()
+        loaded = true
+    }
+    func restore(limits: OutputPreferences, session: URL) throws -> [SavedShot] {
+        try load()
+        try store.prune(limits)
+        for item in store.shots {
+            let target = session.appendingPathComponent(item.id.uuidString + ".png")
+            if !FileManager.default.fileExists(atPath: target.path) {
+                try FileManager.default.linkItem(at: store.path(item.id), to: target)
+            }
+        }
+        return store.shots
+    }
+    func addPreview(_ image: CGImage, id: UUID, limits: OutputPreferences) {
+        guard loaded else { return }
+        try? store.addPreview(image, id: id, limits: limits)
+    }
+    func update(_ limits: OutputPreferences, adding item: SavedShot? = nil, source: URL? = nil,
+        preview: CGImage? = nil) throws -> Set<UUID> {
+        try load()
+        if let item, let source {
+            try store.retain(item, source: source, limits: limits, preview: preview)
+        } else { try store.prune(limits) }
+        return Set(store.shots.map(\.id))
     }
 }

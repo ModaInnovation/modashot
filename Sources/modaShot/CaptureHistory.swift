@@ -132,25 +132,22 @@ struct CaptureHistory: View {
         }.value
         guard !Task.isCancelled else { return }
         matches = filtered
-        for entry in items {
-            if Task.isCancelled { return }
-            guard let photo = entry.historyPhoto, index[entry.id] == nil else { continue }
-            do {
-                let preview = try await photo.thumbnail(maxEdge: 400)
-                guard !Task.isCancelled else { return }
-                let item = HistoryItem(id: entry.id, name: entry.name, date: photo.date,
-                    application: photo.sourceApp ?? "", preview: preview)
-                index[entry.id] = item
-                if item.matches(key.query, app: key.app, days: key.days) { matches.insert(entry.id) }
-            } catch { if !Task.isCancelled { failures += 1 } }
-        }
-        guard !key.query.isEmpty else { return }
         let needle = HistoryItem.normalized(key.query)
+        let cutoff = Date().addingTimeInterval(-86400 * Double(key.days))
         for entry in items {
             if Task.isCancelled { return }
-            guard let photo = entry.historyPhoto, let item = index[entry.id], item.indexedText == nil,
-                !matches.contains(entry.id), item.matches("", app: key.app, days: key.days) else { continue }
+            guard let photo = entry.historyPhoto, key.app.isEmpty || key.app == photo.sourceApp,
+                key.days == 0 || photo.date >= cutoff else { continue }
             do {
+                if index[entry.id] == nil {
+                    let preview = try await photo.thumbnail(maxEdge: 400, storage: studio.store, limits: studio.settings.output)
+                    try Task.checkCancellation()
+                    let item = HistoryItem(id: entry.id, name: entry.name, date: photo.date,
+                        application: photo.sourceApp ?? "", preview: preview)
+                    index[entry.id] = item
+                    if item.matches(key.query, app: key.app, days: key.days) { matches.insert(entry.id) }
+                }
+                guard !needle.isEmpty, index[entry.id]?.indexedText == nil, !matches.contains(entry.id) else { continue }
                 let art = try await photo.artwork()
                 guard !Task.isCancelled else { return }
                 let text = try await HistoryScan.shared.read(art)

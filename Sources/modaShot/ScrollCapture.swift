@@ -181,6 +181,23 @@ actor ScrollMosaic {
         return length
     }
     func finish(maxEdge: Int? = nil) throws -> CGImage {
+        try compose(maxEdge: maxEdge, consuming: false)
+    }
+
+    // 用户确认后只合成一次。释放撤销帧，并在写入每块像素后立即释放该块。
+    func takeImage() throws -> CGImage {
+        defer {
+            pieces.removeAll()
+            previous = nil
+            last = nil
+            start = 0
+            offset = 0
+        }
+        steps.removeAll()
+        return try compose(maxEdge: nil, consuming: true)
+    }
+
+    private func compose(maxEdge: Int?, consuming: Bool) throws -> CGImage {
         guard let last, let previous else { throw ShotError(tr("没有可用的截图。")) }
         if pieces.isEmpty && maxEdge == nil { return last }
         let width = cross(last)
@@ -193,16 +210,20 @@ actor ScrollMosaic {
         else { throw ShotError(tr("无法分配长图内存。")) }
         g.translateBy(x: 0, y: CGFloat(targetHeight))
         g.scaleBy(x: CGFloat(targetWidth) / bounds.width, y: -CGFloat(targetHeight) / bounds.height)
-        var position = 0
-        // 预览复用缩略图，位置和长度始终按原图像素计算。
-        let preview = (maxEdge ?? Int.max) <= 240
-        for piece in pieces {
-            let image = preview ? piece.thumbnail : piece.image
-            let size = horizontal ? piece.image.width : piece.image.height
-            g.drawUpright(image, in: rect(position, size, extent: length, cross: width))
-            position += size
-        }
+        var position = length - (previous.length - start)
         g.drawUpright(tail, in: rect(position, length - position, extent: length, cross: width))
+        let preview = (maxEdge ?? Int.max) <= 240
+        // 按下标倒序访问，避免迭代器持有整份数组，导致移除时复制。
+        for index in pieces.indices.reversed() {
+            try Task.checkCancellation()
+            autoreleasepool {
+                let piece = consuming ? pieces.removeLast() : pieces[index]
+                let image = preview ? piece.thumbnail : piece.image
+                let size = horizontal ? piece.image.width : piece.image.height
+                position -= size
+                g.drawUpright(image, in: rect(position, size, extent: length, cross: width))
+            }
+        }
         guard let image = g.makeImage() else { throw ShotError(tr("长图生成失败。")) }
         return image
     }
@@ -287,7 +308,7 @@ final class ScrollCapture: ObservableObject {
         }
         try Task.checkCancellation()
         if cancelled { throw CancellationError() }
-        return try await mosaic.finish()
+        return try await mosaic.takeImage()
     }
     private func update(_ length: Int, mosaic: ScrollMosaic) async throws {
         if length != lastLength {
