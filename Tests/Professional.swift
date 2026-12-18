@@ -92,12 +92,25 @@ extension Smoke {
         session.request(.undo)
         for _ in 0..<60 where session.edit != nil { try await Task.sleep(for: .milliseconds(30)) }
         try check(session.status == "1582 px", "暂停后撤销的位置错误。")
+        try await Task.sleep(for: .milliseconds(100))
+        try check(session.paused && session.status == "1582 px", "暂停后仍在采样。")
         session.paused = false
         for _ in 0..<60 where session.status != "1800 px" { try await Task.sleep(for: .milliseconds(50)) }
         session.done = true
         let image = try await run.value
         try check(image.width == page.width && image.height == page.height, "实机拼接尺寸错误。")
         try Artwork.write(image, to: url("live-\(axis).png"))
+        if axis == .down {
+            let cancelled = ScrollCapture(.down)
+            cancelled.paused = true
+            let waiting = Task { try await cancelled.run(source: source, screen: screen) }
+            try await Task.sleep(for: .milliseconds(80))
+            waiting.cancel()
+            do {
+                _ = try await waiting.value
+                throw ShotError("暂停时取消长图仍生成了输出。")
+            } catch is CancellationError {}
+        }
         print("ScreenCaptureKit 连续采样通过", axis.rawValue, image.width, image.height)
     }
     @MainActor static func professionalChecks(live: Bool = true) async throws {

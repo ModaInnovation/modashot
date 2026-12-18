@@ -84,10 +84,28 @@ actor ScrollMosaic {
         let start: Int
         var shift: Int
     }
+    private struct Piece {
+        let image: CGImage
+        let thumbnail: CGImage
+
+        init(_ image: CGImage) {
+            self.image = image
+            let scale = CGFloat(240) / CGFloat(max(image.width, image.height))
+            guard scale < 1,
+                let bitmap = Artwork.bitmap(max(1, Int(ceil(CGFloat(image.width) * scale))),
+                    max(1, Int(ceil(CGFloat(image.height) * scale)))) else {
+                thumbnail = image
+                return
+            }
+            bitmap.interpolationQuality = .low
+            bitmap.draw(image, in: CGRect(x: 0, y: 0, width: bitmap.width, height: bitmap.height))
+            thumbnail = bitmap.makeImage() ?? image
+        }
+    }
     let axis: ScrollAxis
     private var previous: StripSamples?
     private var last: CGImage?
-    private var pieces: [CGImage] = []
+    private var pieces: [Piece] = []
     private var steps: [Step] = []
     private var offset = 0
     private var start = 0
@@ -127,7 +145,7 @@ actor ScrollMosaic {
             try validate(length + shift, image: image)
             let step = Step(image: last, start: start, shift: shift)
             let (copy, nextStart) = try slice(step, extent: sample.length)
-            pieces.append(copy)
+            pieces.append(Piece(copy))
             steps.append(step)
             let bytes = max(1, last.bytesPerRow * last.height)
             let capacity = max(1, min(8, 32_000_000 / bytes))
@@ -157,7 +175,7 @@ actor ScrollMosaic {
         try validate(length + delta, image: step.image)
         let (copy, nextStart) = try slice(step, extent: previous.length)
         steps[steps.count - 1] = step
-        pieces[pieces.count - 1] = copy
+        pieces[pieces.count - 1] = Piece(copy)
         offset += delta
         start = nextStart
         return length
@@ -176,11 +194,15 @@ actor ScrollMosaic {
         g.translateBy(x: 0, y: CGFloat(targetHeight))
         g.scaleBy(x: CGFloat(targetWidth) / bounds.width, y: -CGFloat(targetHeight) / bounds.height)
         var position = 0
-        for image in pieces + [tail] {
-            let size = horizontal ? image.width : image.height
+        // 预览复用缩略图，位置和长度始终按原图像素计算。
+        let preview = (maxEdge ?? Int.max) <= 240
+        for piece in pieces {
+            let image = preview ? piece.thumbnail : piece.image
+            let size = horizontal ? piece.image.width : piece.image.height
             g.drawUpright(image, in: rect(position, size, extent: length, cross: width))
             position += size
         }
+        g.drawUpright(tail, in: rect(position, length - position, extent: length, cross: width))
         guard let image = g.makeImage() else { throw ShotError(tr("长图生成失败。")) }
         return image
     }
@@ -191,15 +213,39 @@ final class ScrollCapture: ObservableObject {
     enum Edit { case undo, adjust(Int) }
     @Published var status = tr("准备中…")
     @Published var ready = false
-    @Published var paused = false
+    @Published var paused = false { didSet { wake() } }
     @Published var preview: CGImage?
     @Published var canUndo = false
     @Published private(set) var edit: Edit?
     let axis: ScrollAxis
-    var done = false
+    var done = false { didSet { wake() } }
     var cancelled = false
     private var lastLength = 0
+    private var delay: Task<Void, Never>?
+    private var waiting: CheckedContinuation<Void, Never>?
     init(_ axis: ScrollAxis) { self.axis = axis }
+
+    private func wake() {
+        delay?.cancel()
+        waiting?.resume()
+        waiting = nil
+    }
+
+    private func waitForNextFrame() async {
+        guard !done, edit == nil, !Task.isCancelled else { return }
+        await withTaskCancellationHandler {
+            if paused {
+                await withCheckedContinuation { waiting = $0 }
+            } else {
+                let timer = Task<Void, Never> { try? await Task.sleep(for: .milliseconds(220)) }
+                delay = timer
+                await timer.value
+                delay = nil
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.wake() }
+        }
+    }
 
     func request(_ action: Edit) {
         guard edit == nil, canUndo else { return }
@@ -237,18 +283,21 @@ final class ScrollCapture: ObservableObject {
                 paused = true
                 status = tr("已暂停，可继续或完成")
             }
-            try await Task.sleep(for: .milliseconds(paused ? 65 : 220))
+            await waitForNextFrame()
         }
+        try Task.checkCancellation()
         if cancelled { throw CancellationError() }
         return try await mosaic.finish()
     }
     private func update(_ length: Int, mosaic: ScrollMosaic) async throws {
-        status = "\(length) px"
-        guard length != lastLength else { return }
-        preview = try await mosaic.finish(maxEdge: 240)
-        canUndo = await mosaic.canUndo
-        lastLength = length
-        ready = true
+        if length != lastLength {
+            preview = try await mosaic.finish(maxEdge: 240)
+            canUndo = await mosaic.canUndo
+            lastLength = length
+            ready = true
+        }
+        let label = "\(length) px"
+        if status != label { status = label }
     }
 }
 

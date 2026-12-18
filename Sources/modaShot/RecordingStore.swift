@@ -35,11 +35,11 @@ final class RecordingStore: ObservableObject {
     init(root: URL = RecordingStore.directory) {
         self.root = root
     }
-    static func available(_ directory: URL) -> Int64? {
+    nonisolated static func available(_ directory: URL) -> Int64? {
         let attributes = try? FileManager.default.attributesOfFileSystem(forPath: directory.path)
         return (attributes?[.systemFreeSize] as? NSNumber)?.int64Value
     }
-    static func requireSpace(_ directory: URL) throws {
+    nonisolated static func requireSpace(_ directory: URL) throws {
         if let free = available(directory), free < 128_000_000 { throw ShotError(tr("磁盘空间不足，录制已停止。")) }
     }
     func create(name: String, mode: Mode, fps: Int) throws -> URL {

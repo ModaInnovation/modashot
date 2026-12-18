@@ -72,6 +72,18 @@ struct RecordingSignal {
 }
 
 enum AudioDevices {
+    struct Snapshot {
+        let inputs: [AVCaptureDevice]
+        let defaultName: String?
+        let outputName: String?
+        let space: Int64?
+    }
+    static func snapshot(for options: RecordingOptions, directory: URL) async -> Snapshot {
+        Snapshot(inputs: options.mic ? microphones : [],
+            defaultName: options.mic ? AVCaptureDevice.default(for: .audio)?.localizedName : nil,
+            outputName: options.systemAudio ? currentOutput() : nil, space: RecordingStore.available(directory))
+    }
+
     static var microphones: [AVCaptureDevice] {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio,
             position: .unspecified).devices

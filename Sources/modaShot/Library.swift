@@ -11,7 +11,18 @@ final class PhotoEntry {
     let date: Date
     let sourceApp: String?
     let storedID: UUID?
-    var edits: Edits
+    private static let thumbnails: NSCache<NSUUID, CGImage> = {
+        let cache = NSCache<NSUUID, CGImage>()
+        cache.totalCostLimit = 16 * 1024 * 1024
+        cache.countLimit = 48
+        return cache
+    }()
+    private let cache = PhotoEntry.thumbnails
+    private let thumbnailKey = NSUUID()
+    var edits: Edits {
+        didSet { cache.removeObject(forKey: thumbnailKey) }
+    }
+    deinit { cache.removeObject(forKey: thumbnailKey) }
     private var loaded: CGImage?
     var scale: CGFloat = 1
     init(saved: SavedShot, url: URL) {
@@ -38,7 +49,7 @@ final class PhotoEntry {
         edits = Artwork(source, sample: example).edits
     }
     // 历史仅保留原图文件和矢量标注。写盘完成前仍可直接打开刚截的图片。
-    func archive(completion: @escaping (Bool) -> Void = { _ in }) {
+    func archive(png: Task<Data, Error>? = nil, completion: @escaping (Bool) -> Void = { _ in }) {
         guard let loaded else { return }
         if isExample {
             self.loaded = nil
@@ -47,9 +58,22 @@ final class PhotoEntry {
         }
         let file = self.file
         Task { [weak self] in
-            let task = Task.detached(priority: .utility) { try Artwork.write(loaded, to: file) }
+            let preparePreview = self?.isCapture == true
+            let task = Task.detached(priority: .utility) { () throws -> CGImage? in
+                if let png {
+                    let data = try await png.value
+                    try data.write(to: file, options: .atomic)
+                } else {
+                    try Artwork.write(loaded, to: file)
+                }
+                guard preparePreview else { return nil }
+                return try? Self.scaledPreview(Artwork(loaded), maxEdge: 400)
+            }
             do {
-                try await task.value
+                let thumbnail = try await task.value
+                if let self, let thumbnail, self.edits == Artwork(loaded).edits {
+                    self.storeThumbnail(thumbnail)
+                }
                 self?.loaded = nil
                 completion(true)
             } catch {
@@ -69,6 +93,46 @@ final class PhotoEntry {
         var art = Artwork(image)
         art.edits = edits
         return art
+    }
+
+    private nonisolated static func scaledPreview(_ art: Artwork, maxEdge: Int) throws -> CGImage {
+        let size = art.edits.output.size
+        return try art.render(scale: max(1, max(size.width, size.height) / CGFloat(maxEdge)))
+    }
+
+    private func storeThumbnail(_ image: CGImage) {
+        cache.setObject(image, forKey: thumbnailKey, cost: image.bytesPerRow * image.height)
+    }
+
+    func thumbnail(maxEdge: Int) async throws -> CGImage {
+        if maxEdge == 400, let cached = cache.object(forKey: thumbnailKey) { return cached }
+        let original = loaded
+        let file = file
+        let snapshot = edits
+        let result = try await Task.detached(priority: .utility) {
+            // 只有未编辑的完整截图才能直接从磁盘缩略，裁剪和遮挡必须按成图绘制。
+            if original == nil, snapshot.marks.isEmpty, snapshot.border.index == 0,
+                let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+                let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                let width = info[kCGImagePropertyPixelWidth] as? Int,
+                let height = info[kCGImagePropertyPixelHeight] as? Int,
+                snapshot.crop == CGRect(x: 0, y: 0, width: width, height: height),
+                let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxEdge,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                ] as CFDictionary) {
+                return image
+            }
+            var art = Artwork(try original ?? Artwork.load(file))
+            art.edits = snapshot
+            return try Self.scaledPreview(art, maxEdge: maxEdge)
+        }.value
+        try Task.checkCancellation()
+        guard snapshot == edits else { throw CancellationError() }
+        if maxEdge == 400 { storeThumbnail(result) }
+        return result
     }
 }
 
@@ -113,7 +177,8 @@ enum ImageActions {
             try ExportSize.writeImage(art, to: temp, type: type, scale: scale, limit: destination.byteLimit)
         }
     }
-    static func autoSave(_ image: CGImage, name: String, folder: URL, type: UTType, scale: CGFloat = 1) async throws
+    static func autoSave(_ image: CGImage, name: String, folder: URL, type: UTType, scale: CGFloat = 1,
+        png: Task<Data, Error>? = nil) async throws
     {
         try await Task.detached(priority: .utility) {
             let manager = FileManager.default
@@ -121,7 +186,12 @@ enum ImageActions {
             let staging = folder.appendingPathComponent(".modaShot-" + UUID().uuidString).appendingPathExtension(
                 ext)
             defer { try? manager.removeItem(at: staging) }
-            try Artwork.write(try Artwork(image).render(scale: scale), to: staging, type: type)
+            if let png, type == .png, scale == 1 {
+                let data = try await png.value
+                try data.write(to: staging)
+            } else {
+                try Artwork.write(try Artwork(image).render(scale: scale), to: staging, type: type)
+            }
             var number = 1
             while true {
                 let path = number == 1 ? name : "\(name) (\(number))"
@@ -135,10 +205,8 @@ enum ImageActions {
             }
         }.value
     }
-    static func copy(_ art: Artwork, to pasteboard: NSPasteboard? = nil, scale: CGFloat = 1,
-        request: ClipboardRequest? = nil) async throws {
-        let request = request ?? ClipboardRequest(pasteboard ?? .general)
-        let data: Data = try await Task.detached(priority: .userInitiated) {
+    static func encodePNG(_ art: Artwork, scale: CGFloat = 1) -> Task<Data, Error> {
+        Task.detached(priority: .userInitiated) {
             let image = try art.render(scale: scale)
             let data = NSMutableData()
             guard
@@ -147,7 +215,13 @@ enum ImageActions {
             CGImageDestinationAddImage(destination, image, nil)
             guard CGImageDestinationFinalize(destination) else { throw ShotError(tr("无法编码图片。")) }
             return data as Data
-        }.value
+        }
+    }
+    static func copy(_ art: Artwork, to pasteboard: NSPasteboard? = nil, scale: CGFloat = 1,
+        request: ClipboardRequest? = nil, png: Task<Data, Error>? = nil) async throws {
+        let request = request ?? ClipboardRequest(pasteboard ?? .general)
+        let encoding = scale == 1 ? png : nil
+        let data = try await (encoding ?? encodePNG(art, scale: scale)).value
         let item = NSPasteboardItem()
         guard item.setData(data, forType: .png) else { throw ShotError(tr("无法编码图片。")) }
         try request.write([item])

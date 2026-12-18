@@ -606,8 +606,13 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                 recall.keep(frame, region: region, for: entry.id)
             }
         }
+        var png: Task<Data, Error>?
         if let (screen, shot) = capture {
-            presentScreenshot(entry, image: image, screen: screen, action: shot.action, folder: shot.folder)
+            // 原始分辨率的 PNG 在剪贴板、自动保存和历史之间只编码一次。
+            let nativeCopy = shot.action.copies && (!settings.output.copyAtOne || scale == 1)
+            let nativeSave = shot.action.saves && settings.format.type == .png && (!settings.output.saveAtOne || scale == 1)
+            if nativeCopy || nativeSave { png = ImageActions.encodePNG(Artwork(image)) }
+            presentScreenshot(entry, image: image, screen: screen, action: shot.action, folder: shot.folder, png: png)
         } else {
             reopen(entry)
         }
@@ -615,7 +620,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         let keep = capture != nil && settings.output.days > 0
         if keep { savingScreenshots += 1 }
         let size = CGSize(width: image.width, height: image.height)
-        photo.archive { [self] success in
+        photo.archive(png: png) { [self] success in
             guard keep else { return }
             defer { savingScreenshots -= 1 }
             guard success, settings.output.days > 0 else { return }
@@ -630,7 +635,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     func presentScreenshot(
         _ entry: Recent, image: CGImage, screen: NSScreen, action: ScreenshotAction, folder: URL? = nil,
-        pasteboard: NSPasteboard? = nil
+        pasteboard: NSPasteboard? = nil, png: Task<Data, Error>? = nil
     ) {
         if !settings.output.stack { closePreviews() }
         let output = settings.output
@@ -643,7 +648,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                 do {
                     try await ImageActions.autoSave(
                         image, name: entry.name, folder: folder, type: type,
-                        scale: output.saveAtOne ? entry.scale : 1)
+                        scale: output.saveAtOne ? entry.scale : 1, png: png)
                 } catch {
                     self.error(ShotError(tr("自动保存失败，截图可从「最近捕捉」重新打开。\n") + error.localizedDescription))
                 }
@@ -668,7 +673,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             Task {
                 do {
                     try await ImageActions.copy(
-                        Artwork(image), scale: output.copyAtOne ? entry.scale : 1, request: request)
+                        Artwork(image), scale: output.copyAtOne ? entry.scale : 1, request: request, png: png)
                     card?.confirm(.copied)
                 } catch is CancellationError {
                     return

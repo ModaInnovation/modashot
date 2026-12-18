@@ -254,10 +254,13 @@ final class DrawingView: NSView, NSTextFieldDelegate {
     var isEditingText: Bool { editing != nil }
     private var editing: (field: NSTextField, point: CGPoint, index: Int?)?
     private var cachedTool: DrawingTool?
+    private let mosaicCache = NSCache<NSString, CGImage>()
 
     init(model: EditorModel) {
         self.model = model
         super.init(frame: .zero)
+        mosaicCache.totalCostLimit = 4 * 1024 * 1024
+        mosaicCache.countLimit = 64
         model.canvas = self
         wantsLayer = true
         registerForDraggedTypes([.fileURL, .png, .tiff])
@@ -345,7 +348,7 @@ final class DrawingView: NSView, NSTextFieldDelegate {
                 artwork.edits.marks.append(draft)
             }
         }
-        artwork.draw(in: g)
+        artwork.draw(in: g, mosaicCache: mosaicCache)
         g.restoreGState()
         if let box = model.cropping { drawSelection(toScreen(box), within: toScreen(model.edits.crop)) }
         if model.tool == .select, let mark = draft ?? model.selected {
@@ -408,6 +411,12 @@ final class DrawingView: NSView, NSTextFieldDelegate {
             refresh()
             return
         }
+        // 画笔每次追加轨迹点，保留旧草稿会触发整条轨迹的写时复制。
+        let previous: Mark?
+        switch (draft ?? original)?.tool {
+        case .pen, .marker: previous = nil
+        default: previous = draft ?? original
+        }
         var q = sourcePoint(event).bounded(model.edits.crop)
         if let boxDrag {
             let r = boxDrag.updated(q, in: model.edits.crop)
@@ -442,7 +451,14 @@ final class DrawingView: NSView, NSTextFieldDelegate {
             if [.pen, .marker].contains(model.tool) { draft?.trail.append(q) }
             draft?.b = q
         }
-        needsDisplay = true
+        if let draft, let previous {
+            let unit = model.artwork.unit
+            let margin = (draft.tool == .arrow ? draft.ink.width * 6 + 20 : draft.ink.width + 18) * unit
+            let changed = previous.bounds(unit).union(draft.bounds(unit)).insetBy(dx: -margin, dy: -margin)
+            setNeedsDisplay(toScreen(changed).insetBy(dx: -14, dy: -14))
+        } else {
+            needsDisplay = true
+        }
     }
     override func mouseUp(with event: NSEvent) {
         defer {

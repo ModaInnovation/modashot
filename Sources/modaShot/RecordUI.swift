@@ -46,6 +46,7 @@ final class Recorder: ObservableObject {
     @Published private var deviceNotice = ""
     private var noticeUntil: TimeInterval = 0
     private var nextCheck: TimeInterval = 0
+    private var deviceCheck: Task<Void, Never>?
     var warning: String {
         if !diskWarning.isEmpty { return diskWarning }
         if !deviceNotice.isEmpty { return deviceNotice }
@@ -86,15 +87,21 @@ final class Recorder: ObservableObject {
     }
     private func resume() {
         state = .starting
-        if let id = options.microphoneID, !AudioDevices.microphones.contains(where: { $0.uniqueID == id }) {
-            options.microphoneID = nil
-            announce(tr("已切换至系统默认麦克风"))
-        }
         let segment = CaptureSegment(directory: directory, index: files.count)
         current = segment
         Task {
             do {
-                try RecordingStore.requireSpace(directory)
+                let directory = directory
+                let id = options.microphoneID
+                let disconnected = try await Task.detached(priority: .userInitiated) {
+                    try RecordingStore.requireSpace(directory)
+                    guard let id else { return false }
+                    return !AudioDevices.microphones.contains { $0.uniqueID == id }
+                }.value
+                if disconnected {
+                    options.microphoneID = nil
+                    announce(tr("已切换至系统默认麦克风"))
+                }
                 try await segment.begin(source: source, options: options)
                 guard !done else { return }
                 segment.interrupted = { [weak owner = self] error in owner?.interruption(error) }
@@ -117,35 +124,47 @@ final class Recorder: ObservableObject {
             if options.mic { microphone.update(levels.microphone, elapsed: seconds) }
             if options.systemAudio { system.update(levels.system, elapsed: seconds) }
         }
-        guard seconds >= nextCheck else { return }
+        guard seconds >= nextCheck, deviceCheck == nil else { return }
         nextCheck = seconds + 2
-        checkDevices()
-        if let space = RecordingStore.available(directory) {
-            diskWarning = space < 1_000_000_000 ? tr("磁盘剩余 %@", ByteCountFormatter.string(fromByteCount: space, countStyle: .file)) : ""
-            if space < 128_000_000 { interruption(ShotError(tr("磁盘空间不足，录制已停止。"))) }
+        let directory = directory
+        let requested = options
+        deviceCheck = Task { [weak self] in
+            let snapshot = await AudioDevices.snapshot(for: requested, directory: directory)
+            guard let self, !Task.isCancelled else { return }
+            deviceCheck = nil
+            guard state == .recording else { return }
+            if let space = snapshot.space {
+                let text = space < 1_000_000_000 ? tr("磁盘剩余 %@", ByteCountFormatter.string(fromByteCount: space, countStyle: .file)) : ""
+                if diskWarning != text { diskWarning = text }
+                if space < 128_000_000 {
+                    interruption(ShotError(tr("磁盘空间不足，录制已停止。")))
+                    return
+                }
+            }
+            if requested.microphoneID == options.microphoneID { checkDevices(snapshot) }
         }
     }
     private func announce(_ text: String) {
         noticeUntil = seconds + 5
         deviceNotice = text
     }
-    private func checkDevices() {
-        if seconds >= noticeUntil { deviceNotice = "" }
+    private func checkDevices(_ snapshot: AudioDevices.Snapshot) {
+        if !deviceNotice.isEmpty && seconds >= noticeUntil { deviceNotice = "" }
         if options.mic {
-            inputs = AudioDevices.microphones
+            if inputs != snapshot.inputs { inputs = snapshot.inputs }
             let selected = inputs.first { $0.uniqueID == options.microphoneID }
             if options.microphoneID != nil && selected == nil {
                 changeMicrophone(nil)
                 return
             }
-            let name = (selected ?? AVCaptureDevice.default(for: .audio))?.localizedName ?? tr("未找到麦克风")
+            let name = selected?.localizedName ?? snapshot.defaultName ?? tr("未找到麦克风")
             if !microphoneName.isEmpty && name != microphoneName { announce(tr("麦克风已切换至 %@", name)) }
-            microphoneName = name
+            if microphoneName != name { microphoneName = name }
         }
         if options.systemAudio {
-            let name = AudioDevices.currentOutput() ?? tr("系统声音")
+            let name = snapshot.outputName ?? tr("系统声音")
             if !outputName.isEmpty && name != outputName { announce(tr("音频输出已切换至 %@", name)) }
-            outputName = name
+            if outputName != name { outputName = name }
         }
     }
     func changeMicrophone(_ id: String?) {
@@ -186,6 +205,8 @@ final class Recorder: ObservableObject {
     }
     private func endSegment(pausing: Bool, external: Error? = nil) {
         guard let current else { return }
+        deviceCheck?.cancel()
+        deviceCheck = nil
         timer?.invalidate()
         timer = nil
         seconds = previous + ProcessInfo.processInfo.systemUptime - started

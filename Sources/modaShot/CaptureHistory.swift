@@ -1,28 +1,44 @@
 import AppKit
 import SwiftUI
 
-// 索引与缩略图只存在于搜索窗口。逐张低优先级处理，关闭窗口后停止。
+// 文字索引随搜索窗口释放。按统一的大小写和 Unicode 规范形式检索。
 struct HistoryItem: Identifiable {
     let id: UUID
     let name: String
     let date: Date
     let application: String
     let preview: CGImage
-    var text: String?
+    private let labels: [Data]
+    var indexedText: Data?
+
+    static func normalized(_ value: String) -> Data {
+        let folded = value.folding(options: .caseInsensitive, locale: .current)
+        return Data(folded.precomposedStringWithCanonicalMapping.utf8)
+    }
+
+    init(id: UUID, name: String, date: Date, application: String, preview: CGImage, text: String? = nil) {
+        self.id = id
+        self.name = name
+        self.date = date
+        self.application = application
+        self.preview = preview
+        indexedText = text.map(Self.normalized)
+        labels = [name, application, date.formatted(date: .numeric, time: .omitted)].map(Self.normalized)
+    }
 
     func matches(_ query: String, app: String, days: Int, now: Date = Date()) -> Bool {
         guard app.isEmpty || app == application else { return false }
         if days > 0 && date < now.addingTimeInterval(-86400 * Double(days)) { return false }
         guard !query.isEmpty else { return true }
-        return [name, application, date.formatted(date: .numeric, time: .omitted), text ?? ""].contains {
-            $0.localizedCaseInsensitiveContains(query)
-        }
+        let needle = Self.normalized(query)
+        return labels.contains { $0.range(of: needle) != nil } || indexedText?.range(of: needle) != nil
     }
 }
 
 struct CaptureHistory: View {
     @ObservedObject var studio: Studio
     @ViewState private var index: [UUID: HistoryItem] = [:]
+    @ViewState private var matches = Set<UUID>()
     @ViewState private var query = ""
     @ViewState private var source = ""
     @ViewState private var days = 0
@@ -32,15 +48,19 @@ struct CaptureHistory: View {
 
     private struct IndexKey: Equatable {
         let ids: [UUID]
-        let needsText: Bool
+        let query: String
+        let app: String
+        let days: Int
     }
     private var entries: [Recent] { studio.history.filter { $0.historyPhoto != nil } }
     private var apps: [String] { Set(entries.compactMap { $0.historyPhoto?.sourceApp }).sorted() }
     private var search: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var results: [HistoryItem] {
-        entries.compactMap { index[$0.id] }.filter { $0.matches(search, app: source, days: days) }
+        entries.compactMap { matches.contains($0.id) ? index[$0.id] : nil }
     }
     var body: some View {
+        let visible = results
+        let key = IndexKey(ids: entries.map(\.id), query: search, app: source, days: days)
         VStack(spacing: 14) {
             HStack(spacing: 12) {
                 TextField(tr("搜索截图文字、应用或文件名"), text: $query).textFieldStyle(.roundedBorder)
@@ -57,7 +77,7 @@ struct CaptureHistory: View {
             }
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 12)], spacing: 12) {
-                    ForEach(results) { item in
+                    ForEach(visible) { item in
                         Button {
                             guard let entry = studio.history.first(where: { $0.id == item.id }) else { return }
                             studio.libraryWindow?.close()
@@ -77,10 +97,10 @@ struct CaptureHistory: View {
                     }
                 }
             }.overlay {
-                if !progress && results.isEmpty { Text(tr("没有匹配的截图")).foregroundStyle(.secondary) }
+                if !progress && visible.isEmpty { Text(tr("没有匹配的截图")).foregroundStyle(.secondary) }
             }
             HStack {
-                Text(tr("%ld 张截图", results.count))
+                Text(tr("%ld 张截图", visible.count))
                 Spacer()
                 if progress {
                     ProgressView().controlSize(.small)
@@ -89,44 +109,65 @@ struct CaptureHistory: View {
             }.font(.callout).foregroundStyle(.secondary)
         }.padding(18).frame(minWidth: 580, minHeight: 380)
             .background(Color(nsColor: Theme.workspace)).tint(Theme.accent).preferredColorScheme(.light)
-            .task(id: IndexKey(ids: entries.map(\.id), needsText: !search.isEmpty)) { await updateIndex() }
+            .task(id: key) { await updateIndex(key) }
     }
 
-    private func updateIndex() async {
+    private func updateIndex(_ key: IndexKey) async {
         let items = entries
         let ids = Set(items.map(\.id))
-        index = index.filter { ids.contains($0.key) }
+        if !index.keys.allSatisfy(ids.contains) { index = index.filter { ids.contains($0.key) } }
         if !apps.contains(source) { source = "" }
         progress = true
         failures = 0
         defer { if !Task.isCancelled { progress = false } }
+        // 一次查询只扫描一次已有文本。识别后仅计算新增条目的匹配结果。
+        if !key.query.isEmpty {
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+        }
+        let snapshot = index
+        let filtered = await Task.detached(priority: .userInitiated) {
+            Set(snapshot.values.compactMap { item in
+                item.matches(key.query, app: key.app, days: key.days) ? item.id : nil
+            })
+        }.value
+        guard !Task.isCancelled else { return }
+        matches = filtered
         for entry in items {
             if Task.isCancelled { return }
             guard let photo = entry.historyPhoto, index[entry.id] == nil else { continue }
             do {
-                let art = try await photo.artwork()
-                let preview = try await Task.detached(priority: .utility) {
-                    let size = art.edits.output.size
-                    return try art.render(scale: max(1, max(size.width, size.height) / 400))
-                }.value
+                let preview = try await photo.thumbnail(maxEdge: 400)
                 guard !Task.isCancelled else { return }
-                index[entry.id] = HistoryItem(id: entry.id, name: entry.name, date: photo.date,
+                let item = HistoryItem(id: entry.id, name: entry.name, date: photo.date,
                     application: photo.sourceApp ?? "", preview: preview)
-            } catch { failures += 1 }
+                index[entry.id] = item
+                if item.matches(key.query, app: key.app, days: key.days) { matches.insert(entry.id) }
+            } catch { if !Task.isCancelled { failures += 1 } }
         }
-        if !search.isEmpty { try? await Task.sleep(for: .milliseconds(250)) }
+        guard !key.query.isEmpty else { return }
+        let needle = HistoryItem.normalized(key.query)
         for entry in items {
-            if Task.isCancelled || search.isEmpty { return }
-            guard let photo = entry.historyPhoto, let item = index[entry.id], item.text == nil else { continue }
+            if Task.isCancelled { return }
+            guard let photo = entry.historyPhoto, let item = index[entry.id], item.indexedText == nil,
+                !matches.contains(entry.id), item.matches("", app: key.app, days: key.days) else { continue }
             do {
                 let art = try await photo.artwork()
-                let text = try await Task.detached(priority: .utility) {
-                    try TextScan.content(art.render(), qr: false)
-                }.value
                 guard !Task.isCancelled else { return }
-                index[entry.id]?.text = text
-            } catch { failures += 1 }
+                let text = try await HistoryScan.shared.read(art)
+                guard !Task.isCancelled else { return }
+                index[entry.id]?.indexedText = text
+                if text.range(of: needle) != nil { matches.insert(entry.id) }
+            } catch { if !Task.isCancelled { failures += 1 } }
         }
+    }
+}
+
+// 切换关键词时，等待当前 Vision 请求返回，防止多个旧查询并行识别整张图。
+private actor HistoryScan {
+    static let shared = HistoryScan()
+    func read(_ art: Artwork) throws -> Data {
+        try Task.checkCancellation()
+        return try autoreleasepool { try HistoryItem.normalized(TextScan.content(art.render(), qr: false)) }
     }
 }
 

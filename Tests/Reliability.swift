@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 extension Smoke {
     @MainActor static func checkReliability() async throws {
@@ -31,13 +32,28 @@ extension Smoke {
             "遮挡必须完全不透明，取消遮挡的位置应显示原图。")
         let now = Date()
         let item = HistoryItem(id: UUID(), name: "Screenshot", date: now, application: "Browser", preview: result,
-            text: "Local text 本地识别")
+            text: "Local text 本地识别 Cafe\u{301}")
         try check(item.matches("本地", app: "Browser", days: 1) && item.matches("LOCAL", app: "", days: 0)
+            && item.matches("CAFÉ", app: "", days: 0) && item.matches("", app: "Browser", days: 0)
             && !item.matches("", app: "Terminal", days: 0)
             && !item.matches("", app: "", days: 1, now: now.addingTimeInterval(90_000)), "历史筛选错误。")
         let old = SavedShot(id: UUID(), name: "older", date: now, size: area.size, scale: 2, bytes: 256)
         let upgraded = try JSONDecoder().decode(SavedShot.self, from: JSONEncoder().encode(old))
         try check(upgraded.sourceApp == nil, "旧历史格式读取失败。")
+        let file = url("thumbnail-test.png")
+        try Artwork.write(original, to: file)
+        let photo = PhotoEntry(saved: upgraded, url: file)
+        let initial = try await photo.thumbnail(maxEdge: 400)
+        var ink = Ink(.mosaic)
+        ink.fill = true
+        photo.edits.marks.append(Mark(tool: .mosaic, a: .zero, b: CGPoint(x: 100, y: 90), ink: ink))
+        let redacted = try await photo.thumbnail(maxEdge: 400)
+        let pixel = NSBitmapImageRep(cgImage: redacted).colorAt(x: 30, y: 30)!.usingColorSpace(.sRGB)!
+        try check(initial !== redacted && pixel.redComponent < 0.25, "历史缩略图仍显示遮挡前的内容。")
+        photo.edits.crop = CGRect(x: 20, y: 30, width: 100, height: 180)
+        let cropped = try await photo.thumbnail(maxEdge: 400)
+        try check(cropped.width == 100 && cropped.height == 180, "历史缩略图没有应用裁剪。")
+        try await checkSharedPNG(original)
         var format = AudioStreamBasicDescription()
         format.mFormatFlags = kAudioFormatFlagIsFloat
         format.mBitsPerChannel = 32
@@ -68,6 +84,36 @@ extension Smoke {
         } catch {}
         try check(try Data(contentsOf: previous) == Data("original".utf8), "损坏的成片覆盖了已有文件。")
         print("逐项遮挡、关键词、历史筛选、音频电平与无信号提示、导出回滚通过")
+    }
+
+    @MainActor static func checkSharedPNG(_ source: CGImage) async throws {
+        let board = NSPasteboard.withUniqueName()
+        let folder = url(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            board.releaseGlobally()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let photo = PhotoEntry(name: "photo", source: source, url: folder.appendingPathComponent("photo.png"), capture: true)
+        let png = ImageActions.encodePNG(Artwork(source))
+        let archived = await withCheckedContinuation { continuation in
+            photo.archive(png: png) { continuation.resume(returning: $0) }
+        }
+        try check(archived, "共享 PNG 归档失败。")
+        try await ImageActions.autoSave(source, name: "output", folder: folder, type: .png, png: png)
+        try await ImageActions.copy(Artwork(source), to: board, png: png)
+        let data = try Data(contentsOf: photo.file)
+        let saved = try Data(contentsOf: folder.appendingPathComponent("output.png"))
+        try check(data == saved && saved == board.data(forType: .png), "原尺寸输出与归档数据不一致。")
+        try await ImageActions.copy(Artwork(source), to: board, scale: 2, png: png)
+        guard let small = board.data(forType: .png), let scaled = NSBitmapImageRep(data: small) else {
+            throw ShotError("缺少缩放后的剪贴板数据。")
+        }
+        try check(scaled.pixelsWide == source.width / 2, "缩放复制意外复用原图。")
+        try await ImageActions.autoSave(source, name: "small", folder: folder, type: .jpeg, scale: 2, png: png)
+        let file = folder.appendingPathComponent("small").appendingPathExtension(UTType.jpeg.preferredFilenameExtension!)
+        guard let output = CGImageSourceCreateWithURL(file as CFURL, nil) else { throw ShotError("缺少 JPEG 文件。") }
+        try check(CGImageSourceGetType(output) as String? == UTType.jpeg.identifier, "保存格式被原图缓存覆盖。")
     }
 
     @MainActor static func checkRecovery(_ segments: [URL]) async throws {

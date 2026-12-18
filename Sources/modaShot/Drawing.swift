@@ -316,7 +316,7 @@ struct Artwork {
     }
 
     // 画布和导出共用左上角原点与源像素坐标，裁剪不会改写图片或已有标注。
-    func draw(in context: CGContext) {
+    func draw(in context: CGContext, mosaicCache: NSCache<NSString, CGImage>? = nil) {
         context.saveGState()
         defer { context.restoreGState() }
         let frame = edits.border
@@ -349,10 +349,10 @@ struct Artwork {
         }
         context.translateBy(x: edits.displacement.x, y: edits.displacement.y)
         context.drawUpright(source, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))
-        for mark in edits.marks { draw(mark, in: context) }
+        for mark in edits.marks { draw(mark, in: context, mosaicCache: mosaicCache) }
     }
 
-    private func draw(_ mark: Mark, in g: CGContext) {
+    private func draw(_ mark: Mark, in g: CGContext, mosaicCache: NSCache<NSString, CGImage>?) {
         g.saveGState()
         defer { g.restoreGState() }
         let ink = mark.ink
@@ -396,12 +396,22 @@ struct Artwork {
                 g.fill(r)
                 return
             }
-            guard !r.isEmpty, let fragment = source.cropping(to: r),
-                let small = Self.bitmap(max(1, Int(r.width / width)), max(1, Int(r.height / width)))
+            guard !r.isEmpty else { return }
+            let w = max(1, Int(r.width / width))
+            let h = max(1, Int(r.height / width))
+            // 缓存限定在同一原图画布中，原图像素、位置和采样尺寸共同决定马赛克。
+            let key = "\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height)),\(w),\(h)" as NSString
+            if let cached = mosaicCache?.object(forKey: key) {
+                g.interpolationQuality = .none
+                g.drawUpright(cached, in: r)
+                return
+            }
+            guard let fragment = source.cropping(to: r), let small = Self.bitmap(w, h)
             else { return }
             small.interpolationQuality = .low
             small.draw(fragment, in: CGRect(x: 0, y: 0, width: small.width, height: small.height))
             if let image = small.makeImage() {
+                mosaicCache?.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
                 g.interpolationQuality = .none
                 g.drawUpright(image, in: r)
             }

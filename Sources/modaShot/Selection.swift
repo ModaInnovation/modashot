@@ -370,7 +370,9 @@ final class SelectionView: NSView {
     }
     private func highlight() {
         let origin = display.frame.origin
-        hovered = session?.window(at: cursorPoint.offset(origin.x, origin.y))
+        let next = session?.window(at: cursorPoint.offset(origin.x, origin.y))
+        guard next?.windowID != hovered?.windowID else { return }
+        hovered = next
         selection = hovered?.frame.offsetBy(dx: -origin.x, dy: -origin.y).intersection(bounds) ?? .zero
         needsDisplay = true
     }
@@ -421,9 +423,28 @@ final class SelectionView: NSView {
     }
     override func mouseDragged(with event: NSEvent) {
         guard let drag else { return }
-        selection = drag.updated(convert(event.locationInWindow, from: nil), in: bounds).integral.intersection(
-            bounds)
-        needsDisplay = true
+        let next = drag.updated(convert(event.locationInWindow, from: nil), in: bounds).integral.intersection(bounds)
+        guard next != selection else { return }
+        let previous = selection
+        selection = next
+        guard !previous.isEmpty, !next.isEmpty, previous.intersects(next) else {
+            needsDisplay = true
+            return
+        }
+        // 重叠区域的冻结画面保持不变，只刷新改变遮罩的四条边及尺寸标签。
+        let outer = previous.union(next).insetBy(dx: -7, dy: -7)
+        let inner = previous.intersection(next).insetBy(dx: 7, dy: 7)
+        if inner.isEmpty {
+            setNeedsDisplay(outer)
+        } else {
+            setNeedsDisplay(outer.divided(atDistance: inner.minX - outer.minX, from: .minXEdge).slice)
+            setNeedsDisplay(outer.divided(atDistance: outer.maxX - inner.maxX, from: .maxXEdge).slice)
+            setNeedsDisplay(outer.divided(atDistance: inner.minY - outer.minY, from: .minYEdge).slice)
+            setNeedsDisplay(outer.divided(atDistance: outer.maxY - inner.maxY, from: .maxYEdge).slice)
+        }
+        for rect in [previous, next] {
+            setNeedsDisplay(CGRect(x: rect.midX - 200, y: labelY(rect) - 8, width: 400, height: 40))
+        }
     }
     override func mouseUp(with event: NSEvent) {
         guard let drag, let session else { return }
@@ -461,6 +482,11 @@ final class SelectionView: NSView {
         default: break
         }
     }
+    private func labelY(_ rect: CGRect) -> CGFloat {
+        rect.isEmpty || rect.minY < 65
+            ? max(50, screen.frame.maxY - screen.visibleFrame.maxY + 16) : rect.minY - 31
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let session else { return }
         if let frame = session.frame(for: display), let context = NSGraphicsContext.current?.cgContext {
@@ -498,9 +524,7 @@ final class SelectionView: NSView {
         let size = text.size()
         var x = (selection.isEmpty ? bounds.midX : selection.midX) - size.width / 2
         x = max(14, min(bounds.maxX - size.width - 14, x))
-        let y =
-            selection.isEmpty || selection.minY < 65
-            ? max(50, screen.frame.maxY - screen.visibleFrame.maxY + 16) : selection.minY - 31
+        let y = labelY(selection)
         let frame = CGRect(x: x - 10, y: y - 5, width: size.width + 20, height: size.height + 10)
         NSColor.white.withAlphaComponent(0.96).setFill()
         NSBezierPath(roundedRect: frame, xRadius: 14, yRadius: 14).fill()
