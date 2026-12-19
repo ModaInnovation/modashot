@@ -114,7 +114,7 @@ modaShot 使用 Swift、AppKit、SwiftUI、ScreenCaptureKit 和 Vision 构建。
 - `MODASHOT_KEYCHAIN_PASSWORD` 为该钥匙串的解锁密码。
 - `SPARKLE_PRIVATE_KEY` 为与应用内置公钥配对的 Base64 编码 Ed25519 种子。
 
-本地手动发版时递增两个版本字段，构建后运行 `bash Scripts/appcast.sh`。独立发行的分支需在首次构建前配置自己的 `SUFeedURL` 与 `SUPublicEDKey`。
+本地手动发版时，可调用 [`ModaInnovation/.github`](https://github.com/ModaInnovation/.github) 中的 `scripts/macos/local-release.sh`（传入版本标签与上一版 `appcast.xml` 路径，首发时传入 `--first`）。独立发行的分支需在首次构建前配置自己的 `SUFeedURL` 与 `SUPublicEDKey`。
 
 ## 权限与数据
 
