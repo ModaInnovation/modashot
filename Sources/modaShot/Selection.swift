@@ -489,17 +489,49 @@ final class SelectionSession: ObservableObject {
             return selectable && window.frame.contains(point)
         }
     }
-    // SCWindow.frame 使用屏幕合成坐标，原点在屏幕左上角。鼠标事件和 NSView
-    // 使用 Cocoa 坐标，原点在屏幕左下角。所有来自 Cocoa 的点必须经过这里转换。
+    // SCWindow.frame 使用 SCDisplay 的合成坐标，原点在显示器左上角。鼠标事件和
+    // NSView 使用 Cocoa 全局坐标，原点在显示器左下角。所有来自 Cocoa 的点必须
+    // 先还原到同一 SCDisplay 坐标系，不能把翻转视图局部点当成全局点。
     func window(atNSPoint point: CGPoint) -> SCWindow? {
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) else {
-            return window(at: point)
-        }
-        return window(at: CGPoint(x: point.x, y: screen.frame.maxY - point.y))
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }),
+            let display = content.displays.first(where: { $0.displayID == screen.displayID })
+        else { return nil }
+        return window(at: scPoint(forCocoaPoint: point, on: screen, display: display))
     }
-    func cocoaRect(for screenRect: CGRect, on screen: NSScreen) -> CGRect {
-        CGRect(x: screenRect.minX, y: screen.frame.maxY - screenRect.maxY,
-            width: screenRect.width, height: screenRect.height)
+    private func scPoint(forCocoaPoint point: CGPoint, on screen: NSScreen, display: SCDisplay) -> CGPoint {
+        CGPoint(
+            x: display.frame.minX + point.x - screen.frame.minX,
+            y: display.frame.minY + screen.frame.height - (point.y - screen.frame.minY))
+    }
+    func cocoaRect(for screenRect: CGRect, on screen: NSScreen, display: SCDisplay? = nil) -> CGRect {
+        let displayOrigin = display?.frame.origin ?? .zero
+        let localOrigin = CGPoint(x: screenRect.minX - displayOrigin.x, y: screenRect.minY - displayOrigin.y)
+        return CGRect(
+            x: screen.frame.minX + localOrigin.x,
+            y: screen.frame.minY + screen.frame.height - (localOrigin.y + screenRect.height),
+            width: screenRect.width,
+            height: screenRect.height)
+    }
+    // cursorPoint 和选框都在翻转的 SelectionView 局部坐标中。通过 AppKit 的窗口
+    // 转换链还原 Cocoa 全局坐标，保证窗口命中和选框绘制使用互逆变换。
+    func cocoaPoint(for viewPoint: CGPoint, in view: NSView) -> CGPoint {
+        guard let window = view.window else {
+            return CGPoint(x: screenOrigin(for: view).x + viewPoint.x,
+                y: screenOrigin(for: view).y + view.bounds.height - viewPoint.y)
+        }
+        return window.convertPoint(toScreen: view.convert(viewPoint, to: nil))
+    }
+    func viewRect(for screenRect: CGRect, on screen: NSScreen, display: SCDisplay, in view: NSView) -> CGRect {
+        let cocoa = cocoaRect(for: screenRect, on: screen, display: display)
+        guard let window = view.window else {
+            return CGRect(x: cocoa.minX - screen.frame.minX,
+                y: screen.frame.maxY - cocoa.maxY, width: cocoa.width, height: cocoa.height)
+        }
+        return view.convert(window.convertFromScreen(cocoa), from: nil)
+    }
+    private func screenOrigin(for view: NSView) -> CGPoint {
+        guard let selectionView = view as? SelectionView else { return .zero }
+        return selectionView.screen.frame.origin
     }
     private func clearWindowFrames() {
         for task in windowFrames.values { task.cancel() }
@@ -541,7 +573,7 @@ final class SelectionSession: ObservableObject {
         }
         let box = view.selection.integral.intersection(view.bounds)
         guard box.width >= 4, box.height >= 4 else { return }
-        let point = box.center.offset(view.screen.frame.minX, view.screen.frame.minY)
+        let point = cocoaPoint(for: box.center, in: view)
         inlineEditor?.canvas?.finishEditing()
         let region = FrozenRegion(frame: frame, display: view.display.displayID, box: box,
             scale: view.screen.backingScaleFactor, edits: inlineEditor?.annotations(in: box),
@@ -605,7 +637,7 @@ final class SelectionSession: ObservableObject {
             let filter = displayFilter(view.display)
             let box = scope == .area ? view.selection.integral.intersection(view.bounds) : nil
             if let box {
-                let point = box.center.offset(view.screen.frame.minX, view.screen.frame.minY)
+                let point = cocoaPoint(for: box.center, in: view)
                 shot.sourceApp = window(atNSPoint: point)?.owningApplication?.applicationName ?? shot.sourceApp
                 if let inlineEditor {
                     inlineEditor.canvas?.finishEditing()
@@ -755,14 +787,12 @@ final class SelectionView: NSView {
         needsDisplay = true
     }
     private func highlight() {
-        let origin = screen.frame.origin
-        let next = session?.window(atNSPoint: cursorPoint.offset(origin.x, origin.y))
+        let next = session?.window(atNSPoint: session?.cocoaPoint(for: cursorPoint, in: self) ?? .zero)
         guard next?.windowID != hovered?.windowID else { return }
         hovered = next
         if let next { session?.prepareWindowFrame(for: next) }
         if let next, let session {
-            let rect = session.cocoaRect(for: next.frame, on: screen)
-            selection = rect.offsetBy(dx: -origin.x, dy: -origin.y).intersection(bounds)
+            selection = session.viewRect(for: next.frame, on: screen, display: display, in: self).intersection(bounds)
         } else {
             selection = .zero
         }

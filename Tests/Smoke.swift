@@ -348,7 +348,89 @@ struct Smoke {
         guard let group = completedShot?.regions, group.count == 2 else { throw ShotError("连续框选交付数量错误。") }
         try check(group[0].frame.image === group[1].frame.image && group[0].edits?.marks.count == 1
             && group[1].edits == nil && !prefs.freezeScreen, "连续截图没有复用画面、标注串图或改写了冻结偏好。")
+        try await checkWindowMouseCoordinates(screen: screen, display: display)
         print("选区保留、移动、缩放、微调、编辑、回车、取消、模式切换及同帧连续框选通过")
+    }
+
+    // 使用两个上下错位的真实窗口和 NSEvent.mouseMoved，覆盖翻转视图与
+    // SCDisplay 坐标的互逆转换。事件只通过 SelectionView.mouseMoved 进入，
+    // 不直接设置 hovered 或 selection。
+    @MainActor static func checkWindowMouseCoordinates(screen: NSScreen, display: SCDisplay) async throws {
+        let topWindow = NSWindow(
+            contentRect: CGRect(x: screen.frame.minX + 80, y: screen.frame.maxY - 320, width: 300, height: 200),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let bottomWindow = NSWindow(
+            contentRect: CGRect(x: screen.frame.minX + 440, y: screen.frame.minY + 100, width: 300, height: 200),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        topWindow.title = "modaShot A"
+        bottomWindow.title = "modaShot B"
+        topWindow.isReleasedWhenClosed = false
+        bottomWindow.isReleasedWhenClosed = false
+        topWindow.hasShadow = true
+        bottomWindow.hasShadow = true
+        for (window, color) in [(topWindow, NSColor.systemRed), (bottomWindow, NSColor.systemBlue)] {
+            let content = NSView(frame: window.contentView?.bounds ?? .zero)
+            content.wantsLayer = true
+            content.layer?.backgroundColor = color.cgColor
+            content.autoresizingMask = [.width, .height]
+            window.contentView = content
+        }
+        topWindow.orderFrontRegardless()
+        bottomWindow.orderFrontRegardless()
+        defer {
+            topWindow.close()
+            bottomWindow.close()
+        }
+        try await Task.sleep(for: .milliseconds(180))
+        let content = try await SCShareableContent.currentProcess
+        guard let top = content.windows.first(where: { $0.windowID == topWindow.windowNumber }),
+            let bottom = content.windows.first(where: { $0.windowID == bottomWindow.windowNumber })
+        else { throw ShotError("没有找到真实鼠标坐标回归的受控窗口。") }
+        let suite = "modaShot.windowCoordinates." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        settings.freezeScreen = false
+        let session = SelectionSession(mode: .shot, scope: .window, content: content, settings: settings) {
+            _, _, _, _, _ in
+        }
+        defer { session.abandon() }
+        try await session.present()
+        guard let panel = NSApp.windows.compactMap({ $0 as? SelectionPanel }).first(where: {
+            $0.selectionView?.session === session && $0.selectionView?.display.displayID == display.displayID
+        }), let view = panel.selectionView else {
+            throw ShotError("没有找到真实鼠标坐标回归的选区面板。")
+        }
+        session.activate(view, onClick: true)
+        func move(to window: NSWindow, info: SCWindow) throws {
+            let screenPoint = window.frame.center
+            let localPoint = panel.convertPoint(fromScreen: screenPoint)
+            let event = NSEvent.mouseEvent(
+                with: .mouseMoved, location: localPoint, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 0, pressure: 0)!
+            view.mouseMoved(with: event)
+            let flippedLocalPoint = view.convert(localPoint, from: nil)
+            let expectedLocalPoint = CGPoint(
+                x: screenPoint.x - screen.frame.minX, y: screen.frame.maxY - screenPoint.y)
+            let expectedCocoa = CGRect(
+                x: screen.frame.minX + info.frame.minX - display.frame.minX,
+                y: screen.frame.minY + screen.frame.height
+                    - (info.frame.minY - display.frame.minY + info.frame.height),
+                width: info.frame.width, height: info.frame.height)
+            let expected = view.convert(panel.convertFromScreen(expectedCocoa), from: nil).intersection(view.bounds)
+            try check(abs(flippedLocalPoint.x - expectedLocalPoint.x) < 0.5
+                && abs(flippedLocalPoint.y - expectedLocalPoint.y) < 0.5,
+                "翻转视图局部点与 Cocoa 全局点转换不一致。")
+            try check(view.hovered?.windowID == info.windowID,
+                "真实鼠标事件未命中窗口 \(window.title)。")
+            try check(view.selection == expected, "窗口 \(window.title) 的选框未与 SCWindow 对齐。")
+            print("真实鼠标窗口命中", window.title, "SC", info.frame, "Cocoa事件", screenPoint,
+                "面板事件", localPoint, "翻转视图局部点", flippedLocalPoint, "选框", view.selection)
+        }
+        try move(to: topWindow, info: top)
+        try move(to: bottomWindow, info: bottom)
+        print("顶部和底部窗口真实 NSEvent 坐标回归通过")
     }
 
     @MainActor static func checkGeneral(_ input: CGImage, defaults: UserDefaults) throws {
