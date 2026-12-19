@@ -141,7 +141,7 @@ struct Smoke {
         let toolKeys = DrawingTool.allCases.map(\.rawValue) + AnnotationFont.allCases.map(\.rawValue)
         let styleKeys = ArrowShape.allCases.map { $0.rawValue + "箭头" }
         let deliveryKeys = ["隐私截图", "核对遮挡", "搜索截图", "录制缓存", "复制文件路径", "上一张截图", "调整截图范围", "移除中间区域", "批量处理截图…", "复制二维码内容", "文件大小上限"]
-        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色"]
+        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色", "长图", "滚动长图", "选择滚动方向", "贴图", "展开标注工具", "收起标注工具", "拖动选择滚动区域　Esc 取消", "↩ 完成 · Esc 取消", "完成　↩", "撤销上次拼接　⌘Z"]
         for key in menuKeys + toolKeys + styleKeys + deliveryKeys + selectionKeys + SettingsPage.allCases.map(\.rawValue) {
             try check(locale.string(key) != key, "缺少英文文案：" + key)
         }
@@ -160,12 +160,12 @@ struct Smoke {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let prefs = ScreenshotSettings(defaults: defaults)
-        try check(prefs.instantShot, "默认应松手截图。")
-        let plan = CapturePlan(name: "Test", freeze: false, cursor: true, hideIcons: true, instant: false)
+        try check(!prefs.instantShot && prefs.action == .copyAndPreview, "默认应保留选区并复制显示浮窗。")
+        let plan = CapturePlan(name: "Test", freeze: false, cursor: true, hideIcons: true, instant: true)
         let custom = SelectionSession(mode: .shot, scope: .area, content: content, settings: prefs, plan: plan) {
             _, _, _, _, _ in
         }
-        try check(!custom.freezes && !custom.instantShot && custom.shot.includeCursor && custom.shot.hideDesktopIcons,
+        try check(!custom.freezes && custom.instantShot && custom.shot.includeCursor && custom.shot.hideDesktopIcons,
             "方案偏好没有应用到选区。")
         prefs.instantShot = false
         prefs.action = ScreenshotAction(destination: .stay, copies: true, saves: true)
@@ -210,10 +210,20 @@ struct Smoke {
         drag(view, start, start)
         try check(!review.reviewing && results.isEmpty, "空选区不能进入编辑。")
         drag(view, start, end)
-        try check(review.reviewing && results.isEmpty, "松手后应保留选区。")
+        try check(review.reviewing && !review.annotating && results.isEmpty, "松手后应保留选区并默认收起标注工具。")
         guard let model = review.inlineEditor, let canvas = model.canvas else { throw ShotError("缺少选区标注层。") }
         try check(canvas.hitTest(view.selection.center) == nil, "空白处应可以移动选区。")
-        model.choose(.arrow)
+        try check(view.canConfirmDoubleClick(at: view.selection.center)
+            && !view.canConfirmDoubleClick(at: view.selection.origin),
+            "双击确认应仅响应选区内部非手柄区域。")
+        review.setAnnotating(true)
+        try check(review.annotating && model.tool == prefs.firstTool && !view.canConfirmDoubleClick(at: view.selection.center),
+            "展开标注工具后应切换默认工具并禁用双击确认。")
+        review.setAnnotating(false)
+        try check(!review.annotating && model.tool == .select && view.canConfirmDoubleClick(at: view.selection.center),
+            "收起标注工具后应恢复选择工具与双击确认。")
+        key(view, kVK_ANSI_A, character: "a")
+        try check(review.annotating && model.tool == .arrow, "按绘图快捷键应自动展开标注工具。")
         try check(canvas.hitTest(view.selection.center) === canvas && canvas.hitTest(start) == nil,
             "标注层抢占了选区调整点，或无法绘制。")
         drag(canvas, CGPoint(x: 60, y: 45), CGPoint(x: 180, y: 95))
@@ -251,6 +261,7 @@ struct Smoke {
         try check(model.edits.marks.count == 1, "切换全屏后无法重做。")
         key(view, kVK_Escape)
         try check(review.reviewing && results.isEmpty && model.tool == .select, "退出标注工具时意外取消了截图。")
+        review.setAnnotating(false)
         drag(view, .zero, CGPoint(x: 1, y: 1))
         try check(view.selection == firstArea, "误点选区外部清空了选区。")
         let other = SelectionView(session: review, display: display, screen: screen)
@@ -263,7 +274,11 @@ struct Smoke {
         review.activate(view, onClick: true)
         try check(view.selection == firstArea && review.inlineEditor === model, "返回原屏幕时未恢复标注。")
         let compact = NSHostingView(rootView: CaptureBar(session: review, availableWidth: 616).fixedSize())
-        try check(compact.fittingSize.width <= 616, "窄屏标注栏超出屏幕。")
+        try check(compact.fittingSize.width <= 616, "窄屏动作栏超出屏幕。")
+        review.setAnnotating(true)
+        let compactAnnotating = NSHostingView(rootView: CaptureBar(session: review, availableWidth: 616).fixedSize())
+        try check(compactAnnotating.fittingSize.width <= 616, "窄屏展开标注栏超出屏幕。")
+        review.setAnnotating(false)
         model.choose(.select)
         drag(view, CGPoint(x: 110, y: 120), CGPoint(x: 130, y: 140))
         drag(view, CGPoint(x: 320, y: 240), CGPoint(x: 350, y: 270))
@@ -325,6 +340,50 @@ struct Smoke {
             try check(session.instantShot && completedShot?.command == command && !prefs.instantShot,
                 "专用快捷键未直接交付或改变了默认操作。")
         }
+        // 验证选区后双击选区内部确认、手柄与标注态不误触发，以及带标注切入滚动长图时彻底清理标注与冻结帧。
+        func doubleClick(_ view: SelectionView, at point: CGPoint) {
+            let event = NSEvent.mouseEvent(
+                with: .leftMouseDown, location: view.convert(point, to: nil), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
+                eventNumber: 1, clickCount: 2, pressure: 1)!
+            view.mouseDown(with: event)
+        }
+        let (dblSession, dblView) = picker()
+        drag(dblView, start, end)
+        let beforeDoubleClick = results.count
+        dblSession.setAnnotating(true)
+        doubleClick(dblView, at: dblView.selection.center)
+        try check(results.count == beforeDoubleClick, "标注态双击选区内部不应直接交付。")
+        dblSession.setAnnotating(false)
+        doubleClick(dblView, at: dblView.selection.origin)
+        try check(results.count == beforeDoubleClick, "双击选区控制手柄不应直接交付。")
+        doubleClick(dblView, at: dblView.selection.center)
+        try check(results.count == beforeDoubleClick + 1 && results.last?.1 == prefs.action,
+            "非标注态双击选区内部应执行默认交付。")
+        var scrollResult: (CaptureSource?, ShotOptions)?
+        var liveCaptureTriggered = 0
+        let scrollPicker = SelectionSession(
+            mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)
+        ) { source, _, _, _, shot in
+            scrollResult = (source, shot)
+        }
+        scrollPicker.onLiveCapture = { liveCaptureTriggered += 1 }
+        let scrollView = SelectionView(session: scrollPicker, display: display, screen: screen)
+        scrollPicker.activate(scrollView)
+        drag(scrollView, start, end)
+        scrollPicker.setAnnotating(true)
+        scrollPicker.inlineEditor?.put(Mark(tool: .rect, a: start, b: end, ink: Ink(.rect)))
+        scrollPicker.startScroll(.down)
+        try check(liveCaptureTriggered > 0 && !scrollPicker.annotating && scrollPicker.inlineEditor == nil
+            && scrollResult?.1.scroll == .down && scrollResult?.1.annotations == nil
+            && scrollResult?.0?.frozen == nil && scrollResult?.0?.region == scrollView.selection.integral,
+            "选区后触发滚动长图未清理标注、隐藏窗口或解除冻结帧。")
+        let modeSession = SelectionSession(
+            mode: .shot, scope: .window, content: content, settings: ScreenshotSettings(defaults: defaults)
+        ) { _, _, _, _, _ in }
+        modeSession.selectCaptureMode(.shot, scroll: .down)
+        try check(modeSession.scope == .area && modeSession.mode == .shot && modeSession.shot.scroll == .down,
+            "切换到长图模式应自动切至区域并默认向下滚动。")
         prefs.freezeScreen = false
         prefs.instantShot = true
         let multiple = SelectionSession(mode: .shot, scope: .area, content: content, settings: prefs, multiArea: true) {
@@ -541,7 +600,8 @@ struct Smoke {
         try checkGeneral(input, defaults: defaults)
         defaults.removePersistentDomain(forName: suite)
         let original = ScreenshotSettings(defaults: defaults)
-        try check(original.action == .preview && !original.onLeft && original.duration == 10, "默认浮窗设置错误。")
+        try check(original.action == .copyAndPreview && !original.instantShot && !original.onLeft && original.duration == 10,
+            "默认截图与浮窗设置错误。")
         var workflows: Set<ScreenshotAction> = []
         for destination in [ScreenshotAction.Destination.preview, .editor, .stay] {
             for copy in [false, true] {
@@ -1355,7 +1415,7 @@ struct Smoke {
             picker.shot.includeCursor = true
             picker.shot.hideDesktopIcons = true
             try check(!prefs.hideDesktopIcons, "临时隐藏图标影响了默认值。")
-            try check(prefs.action == .preview && !prefs.includeCursor, "本次截图覆盖了默认设置。")
+            try check(prefs.action == .copyAndPreview && !prefs.includeCursor, "本次截图覆盖了默认设置。")
             try await Task.sleep(for: .milliseconds(260))
             print("截图捕捉栏", bar.frame)
             try Artwork.write(try await source.screenshot(), to: url("capture-once.png"))

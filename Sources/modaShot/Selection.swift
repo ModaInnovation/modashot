@@ -196,6 +196,8 @@ final class SelectionSession: ObservableObject {
     private let settings: ScreenshotSettings
     @Published private(set) var inlineEditor: EditorModel?
     @Published private(set) var hasArea = false
+    @Published var annotating = false
+    var hasAnnotations: Bool { !(inlineEditor?.edits.marks.isEmpty ?? true) }
     var canInspect: Bool { scope == .area && freezes && !shot.isPrivate }
     @Published var inspecting = false {
         didSet {
@@ -238,7 +240,51 @@ final class SelectionSession: ObservableObject {
         inlineEditor = model
         active.installEditor(model)
     }
+    func setAnnotating(_ active: Bool, pickDefaultTool: Bool = true) {
+        guard active != annotating else { return }
+        if active {
+            guard reviewing, !shot.isPrivate else { return }
+            annotating = true
+            if pickDefaultTool, let model = inlineEditor, model.tool == .select {
+                let initial = settings.firstTool == .crop || settings.firstTool == .select ? .arrow : settings.firstTool
+                model.choose(initial)
+            }
+        } else {
+            inlineEditor?.canvas?.finishEditing()
+            if let model = inlineEditor, model.tool != .select {
+                model.choose(.select)
+            }
+            annotating = false
+        }
+    }
+
+    func selectCaptureMode(_ newMode: Mode, scroll: ScrollAxis? = nil) {
+        if annotating { setAnnotating(false) }
+        if scroll != nil && scope != .area {
+            select(.area)
+        }
+        mode = newMode
+        shot.scroll = newMode == .shot ? scroll : nil
+    }
+
+    func startScroll(_ axis: ScrollAxis = .down) {
+        guard !closed, !multiArea, !shot.isPrivate, let view = active, scope == .area,
+            view.selection.width >= 4, view.selection.height >= 4 else { return }
+        annotating = false
+        inspecting = false
+        inlineEditor?.canvas?.finishEditing(cancel: true)
+        detachEditor()
+        view.draftEditor = nil
+        shot.annotations = nil
+        shot.command = nil
+        onLiveCapture?()
+        if mode != .shot { mode = .shot }
+        shot.scroll = axis
+        confirm()
+    }
+
     private func detachEditor() {
+        if annotating { annotating = false }
         guard let inlineEditor else { return }
         inlineEditor.canvas?.finishEditing()
         active?.installEditor(nil)
@@ -567,6 +613,7 @@ final class SelectionSession: ObservableObject {
     func cancel() { close(source: nil) }
     func abandon() {
         closed = true
+        annotating = false
         active?.installEditor(nil)
         inlineEditor = nil
         refresh?.cancel()
@@ -864,6 +911,12 @@ final class SelectionView: NSView {
             }
         }
     }
+    func canConfirmDoubleClick(at point: CGPoint) -> Bool {
+        guard let session, session.reviewing, !session.annotating, !session.multiArea, !session.shot.isPrivate,
+            selection.contains(point) else { return false }
+        return !selection.handles.contains { $0.distance(to: point) < handleRadius }
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard let session else { return }
         session.activate(self, onClick: true)
@@ -875,7 +928,11 @@ final class SelectionView: NSView {
             session.confirm()
             return
         }
-        if session.scope == .display || (event.clickCount == 2 && selection.contains(cursorPoint)) {
+        if session.scope == .display {
+            session.confirm()
+            return
+        }
+        if event.clickCount == 2, !event.modifierFlags.contains(.option), canConfirmDoubleClick(at: cursorPoint) {
             session.confirm()
             return
         }
@@ -1001,6 +1058,9 @@ final class SelectionView: NSView {
         if let model = session.inlineEditor, event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
             let tool = DrawingTool.allCases.first(where: { $0.key == event.charactersIgnoringModifiers?.lowercased() }),
             tool != .crop {
+            if !session.annotating && tool != .select {
+                session.setAnnotating(true, pickDefaultTool: false)
+            }
             model.choose(tool)
             return
         }
@@ -1016,6 +1076,8 @@ final class SelectionView: NSView {
                 needsDisplay = true
             } else if let model = session.inlineEditor, model.tool != .select || model.selected != nil {
                 model.choose(.select)
+            } else if session.annotating {
+                session.setAnnotating(false)
             } else {
                 session.cancel()
             }
@@ -1078,6 +1140,8 @@ final class SelectionView: NSView {
                 label = tr("C 复制 HEX　⇧C 复制 RGB　Esc 退出取色")
             } else if session.multiArea {
                 label = session.instantShot ? tr("拖动添加　⇧ 标注　回车完成　Esc 取消全部") : tr("框选后按 B 添加　回车完成　Esc 取消全部")
+            } else if session.shot.scroll != nil {
+                label = tr("拖动选择滚动区域　Esc 取消")
             } else if session.mode == .shot {
                 label = session.instantShot ? tr("拖动截图　⇧ 保留选区　空格切换窗口　Esc 取消") : tr("拖动选区　回车截图　空格切换窗口　Esc 取消")
                 if session.canInspect && bounds.width >= 720 { label += "　" + tr("Z 取色") }
@@ -1109,6 +1173,46 @@ final class SelectionView: NSView {
     }
 }
 
+private struct BarPillButton: View {
+    let symbol: String
+    let label: String?
+    let title: String
+    var active = false
+    var badge = false
+    let perform: () -> Void
+    @ViewState private var hover = false
+
+    var body: some View {
+        Button(action: perform) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol).font(.system(size: 13.5, weight: .medium))
+                if let label {
+                    Text(label).font(.system(size: 12.5, weight: active ? .semibold : .medium)).lineLimit(1)
+                }
+            }
+            .padding(.horizontal, label == nil ? 0 : 9)
+            .frame(minWidth: 32, minHeight: 32)
+            .foregroundStyle(active ? Theme.accent : Theme.ink)
+            .background(
+                active ? Theme.accent.opacity(0.12) : Color.black.opacity(hover ? 0.055 : 0),
+                in: Capsule())
+            .overlay(
+                Capsule().stroke(active ? Theme.accent.opacity(0.45) : .clear, lineWidth: 1))
+            .overlay(alignment: .topTrailing) {
+                if badge {
+                    Circle().fill(Theme.accent).frame(width: 5, height: 5).offset(x: -4, y: 5)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .onHover { hover = $0 }
+    }
+}
+
 struct CaptureBar: View {
     @ObservedObject var session: SelectionSession
     let availableWidth: CGFloat
@@ -1120,99 +1224,240 @@ struct CaptureBar: View {
     @AppStorage("clicks") var clicks = false
     @AppStorage("mic") var mic = false
     @AppStorage("systemAudio") var systemAudio = false
+
+    private var compactBar: Bool { availableWidth < 860 }
+
     var body: some View {
-        HStack(spacing: session.inlineEditor == nil ? 8 : 3) {
-            ToolButton(symbol: "xmark", title: tr("取消　Esc"), size: 13) { session.cancel() }
-            if let model = session.inlineEditor {
-                Separator()
-                SelectionTools(model: model, compact: availableWidth < 980)
-                Separator()
+        VStack(spacing: 6) {
+            if session.reviewing, session.annotating, let model = session.inlineEditor {
+                SelectionTools(model: model, compact: availableWidth < 600)
+                    .padding(.horizontal, 8).padding(.vertical, 6)
+                    .solidFloatingSurface(Capsule())
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
+            actionRow
+                .padding(.horizontal, 9).padding(.vertical, 7)
+                .solidFloatingSurface(Capsule())
+        }
+        .animation(.easeOut(duration: 0.14), value: session.annotating)
+        .foregroundStyle(Theme.ink)
+        .environment(\.appearsActive, true)
+        .environment(\.colorScheme, .light)
+        .preferredColorScheme(.light)
+    }
+
+    @ViewBuilder private var actionRow: some View {
+        HStack(spacing: session.reviewing ? 5 : 7) {
+            ToolButton(symbol: "xmark", title: tr("取消　Esc"), size: 13) { session.cancel() }
             if session.multiArea {
+                Separator()
                 if session.reviewing {
+                    annotateToggle
                     ToolButton(symbol: "rectangle.stack.badge.plus", title: tr("添加并继续框选　B")) { session.collect() }
                 } else {
                     Label(Shortcut.multiArea.title, systemImage: "rectangle.stack.badge.plus")
                     ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销上个选区　⌘Z")) { session.removeLastRegion() }
                         .disabled(session.collected.isEmpty)
                 }
-            } else if let quick = session.quickCommand, !session.reviewing {
-                Image(systemName: quick.symbol)
             } else if session.shot.isPrivate {
                 Label(tr("隐私截图"), systemImage: "lock.shield")
                 scopes.labelsHidden().pickerStyle(.segmented).fixedSize()
-            } else if !session.reviewing {
-                Menu {
-                    modes
-                } label: {
-                    Label(
-                        tr(session.shot.scroll?.rawValue ?? session.mode.rawValue),
-                        systemImage: session.shot.scroll?.symbol ?? session.mode.symbol)
-                }.menuStyle(.borderlessButton).fixedSize().tint(Theme.ink).help(tr("选择捕捉方式"))
+            } else if session.reviewing {
+                Separator()
+                annotateToggle
+                postScrollControl
+                BarPillButton(
+                    symbol: SelectionCommand.text.symbol,
+                    label: compactBar ? nil : tr("OCR"),
+                    title: SelectionCommand.text.title + "　" + SelectionCommand.text.key.uppercased()
+                ) { session.confirm(command: .text) }
+                BarPillButton(
+                    symbol: SelectionCommand.pin.symbol,
+                    label: compactBar ? nil : tr("贴图"),
+                    title: SelectionCommand.pin.title + "　" + SelectionCommand.pin.key.uppercased()
+                ) { session.confirm(command: .pin) }
+                overflowMenu
+                Separator()
+                ToolButton(symbol: "square.and.arrow.down", title: tr("保存图片　⌘S")) { session.confirm(action: .file) }
+                ToolButton(symbol: "square.on.square", title: tr("复制图片　⌘C")) { session.confirm(action: .clipboard) }
+            } else if let quick = session.quickCommand {
+                Image(systemName: quick.symbol)
+            } else {
+                modeSwitcher
                 Separator()
                 scopes.labelsHidden().pickerStyle(.segmented).controlSize(.large).fixedSize()
                 Separator()
-            }
-            if session.mode == .video {
-                ToolButton(symbol: mic ? "mic.fill" : "mic.slash", title: tr("麦克风"), active: mic) { mic.toggle() }
-                ToolButton(
-                    symbol: systemAudio ? "speaker.wave.2.fill" : "speaker.slash", title: tr("系统声音"),
-                    active: systemAudio
-                ) { systemAudio.toggle() }
-            }
-            if !session.multiArea && !session.shot.isPrivate && (session.quickCommand == nil || session.reviewing) {
-                Menu {
-                    if session.canCollect {
-                        Button { session.collect() } label: {
-                            Label(session.reviewing ? tr("添加并继续框选　B") : tr("连续框选　B"), systemImage: "rectangle.stack.badge.plus")
-                        }
-                    }
-                    if session.inlineEditor != nil {
-                        ForEach(SelectionCommand.allCases, id: \.self) { command in
-                            Button { session.confirm(command: command) } label: {
-                                Label(command.title + "　" + command.key.uppercased(), systemImage: command.symbol)
-                            }
-                        }
-                        Divider()
-                    }
-                    if session.canInspect {
-                        Toggle(tr("放大镜与取色　Z"), isOn: $session.inspecting)
-                    }
-                    if session.quickCommand == nil {
-                        captureOptions
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: session.reviewing ? "ellipsis.circle" : "slider.horizontal.3")
-                        if session.mode.isMovie {
-                            Text("\(session.mode == .gif ? gifFPS : videoFPS) fps")
-                        } else if !session.reviewing && availableWidth >= 660 {
-                            Text(session.shot.action.title)
-                        }
-                        if session.delay > 0 { Text(tr("%ld 秒", session.delay)) }
-                    }
-                }.menuStyle(.borderlessButton).fixedSize().tint(Theme.ink)
-                    .accessibilityLabel(optionsTitle).help(optionsTitle)
-                if session.inlineEditor != nil {
-                    if session.quickCommand != nil || session.shot.action != .file {
-                        ToolButton(symbol: "square.and.arrow.down", title: tr("保存图片　⌘S")) { session.confirm(action: .file) }
-                    }
-                    if session.quickCommand != nil || session.shot.action != .clipboard {
-                        ToolButton(symbol: "square.on.square", title: tr("复制图片　⌘C")) { session.confirm(action: .clipboard) }
-                    }
+                if session.mode == .video {
+                    ToolButton(symbol: mic ? "mic.fill" : "mic.slash", title: tr("麦克风"), active: mic) { mic.toggle() }
+                    ToolButton(
+                        symbol: systemAudio ? "speaker.wave.2.fill" : "speaker.slash", title: tr("系统声音"),
+                        active: systemAudio
+                    ) { systemAudio.toggle() }
                 }
+                overflowMenu
             }
             Button { session.confirm() } label: {
-                Text(confirmTitle).lineLimit(1).frame(minWidth: 52, maxWidth: max(64, min(200, availableWidth - 420)))
+                Text(confirmTitle).lineLimit(1).frame(minWidth: 48, maxWidth: max(64, min(160, availableWidth - 420)))
             }.primaryAction(session.mode.isMovie ? .red : Theme.accent)
+                .help(confirmHelp)
                 .disabled(session.scope == .area && !session.hasArea && session.collected.isEmpty)
-        }.padding(9)
-            .solidFloatingSurface(Capsule())
-            .foregroundStyle(Theme.ink)
-            .environment(\.appearsActive, true)
-            .environment(\.colorScheme, .light)
-            .preferredColorScheme(.light)
+        }
     }
+
+    private var annotateToggle: some View {
+        BarPillButton(
+            symbol: "pencil.tip",
+            label: compactBar ? nil : tr("标注"),
+            title: session.annotating ? tr("收起标注工具") : tr("展开标注工具"),
+            active: session.annotating,
+            badge: !session.annotating && session.hasAnnotations
+        ) {
+            session.setAnnotating(!session.annotating)
+        }
+    }
+
+    private var modeSwitcher: some View {
+        HStack(spacing: 2) {
+            modeSegment(
+                title: tr("截图"), symbol: Mode.shot.symbol,
+                active: session.mode == .shot && session.shot.scroll == nil
+            ) {
+                session.selectCaptureMode(.shot, scroll: nil)
+            }
+            HStack(spacing: 0) {
+                modeSegment(
+                    title: tr("长图"), symbol: session.shot.scroll?.symbol ?? ScrollAxis.down.symbol,
+                    active: session.mode == .shot && session.shot.scroll != nil
+                ) {
+                    session.selectCaptureMode(.shot, scroll: session.shot.scroll ?? .down)
+                }
+                .contextMenu {
+                    ForEach(ScrollAxis.allCases, id: \.self) { axis in
+                        Button {
+                            session.selectCaptureMode(.shot, scroll: axis)
+                        } label: {
+                            Label(tr(axis.rawValue), systemImage: axis.symbol)
+                        }
+                    }
+                }
+                if session.mode == .shot && session.shot.scroll != nil {
+                    Menu {
+                        ForEach(ScrollAxis.allCases, id: \.self) { axis in
+                            Button {
+                                session.selectCaptureMode(.shot, scroll: axis)
+                            } label: {
+                                Label(tr(axis.rawValue), systemImage: axis.symbol)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 18, height: 28)
+                    }
+                    .menuStyle(.borderlessButton).fixedSize()
+                    .help(tr("选择滚动方向")).accessibilityLabel(tr("选择滚动方向"))
+                }
+            }
+            modeSegment(title: tr("GIF"), symbol: Mode.gif.symbol, active: session.mode == .gif) {
+                session.selectCaptureMode(.gif)
+            }
+            modeSegment(title: tr("视频"), symbol: Mode.video.symbol, active: session.mode == .video) {
+                session.selectCaptureMode(.video)
+            }
+        }
+        .padding(2)
+        .background(Color.black.opacity(0.045), in: Capsule())
+    }
+
+    private func modeSegment(title: String, symbol: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if !compactBar {
+                    Image(systemName: symbol).font(.system(size: 11.5, weight: .medium))
+                }
+                Text(title).font(.system(size: 12.5, weight: active ? .semibold : .medium)).lineLimit(1)
+            }
+            .padding(.horizontal, compactBar ? 7 : 8)
+            .frame(height: 28)
+            .foregroundStyle(active ? Theme.accent : Theme.ink)
+            .background(active ? Theme.accent.opacity(0.12) : .clear, in: Capsule())
+            .overlay(Capsule().stroke(active ? Theme.accent.opacity(0.45) : .clear, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private var postScrollControl: some View {
+        HStack(spacing: 0) {
+            BarPillButton(
+                symbol: ScrollAxis.down.symbol,
+                label: compactBar ? nil : tr("滚动长图"),
+                title: tr("滚动截图（向下）")
+            ) {
+                session.startScroll(.down)
+            }
+            .contextMenu { scrollDirectionItems }
+            Menu {
+                scrollDirectionItems
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.ink.opacity(0.75))
+                    .frame(width: 18, height: 30)
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+            .help(tr("选择滚动方向")).accessibilityLabel(tr("选择滚动方向"))
+        }
+    }
+
+    @ViewBuilder private var scrollDirectionItems: some View {
+        ForEach(ScrollAxis.allCases, id: \.self) { axis in
+            Button { session.startScroll(axis) } label: {
+                Label(tr(axis.rawValue), systemImage: axis.symbol)
+            }
+        }
+    }
+
+    private var overflowMenu: some View {
+        Menu {
+            if session.canCollect {
+                Button { session.collect() } label: {
+                    Label(session.reviewing ? tr("添加并继续框选　B") : tr("连续框选　B"), systemImage: "rectangle.stack.badge.plus")
+                }
+            }
+            if session.reviewing {
+                ForEach([SelectionCommand.qr, .privacy], id: \.self) { command in
+                    Button { session.confirm(command: command) } label: {
+                        Label(command.title + "　" + command.key.uppercased(), systemImage: command.symbol)
+                    }
+                }
+                Divider()
+            }
+            if session.canInspect {
+                Toggle(tr("放大镜与取色　Z"), isOn: $session.inspecting)
+            }
+            if session.quickCommand == nil {
+                captureOptions
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: session.reviewing ? "ellipsis.circle" : "slider.horizontal.3")
+                if !session.reviewing {
+                    if session.mode.isMovie {
+                        Text("\(session.mode == .gif ? gifFPS : videoFPS) fps")
+                    } else if availableWidth >= 780 {
+                        Text(session.shot.action.title)
+                    }
+                }
+                if session.delay > 0 { Text(tr("%ld 秒", session.delay)) }
+            }
+        }.menuStyle(.borderlessButton).fixedSize().tint(Theme.ink)
+            .accessibilityLabel(optionsTitle).help(optionsTitle)
+    }
+
     private var optionsTitle: String { session.reviewing ? tr("更多操作") : tr("捕捉选项与倒计时") }
 
     @ViewBuilder private var captureOptions: some View {
@@ -1237,14 +1482,6 @@ struct CaptureBar: View {
             Picker(tr("仅本次截图"), selection: $session.shot.action) {
                 ForEach(session.choices, id: \.self) { action in Text(action.title).tag(action) }
             }.pickerStyle(.inline)
-            if session.scope == .area {
-                Picker(tr("滚动截图"), selection: $session.shot.scroll) {
-                    Text(tr("关闭")).tag(ScrollAxis?.none)
-                    ForEach(ScrollAxis.allCases, id: \.self) { axis in
-                        Text(tr(axis.rawValue)).tag(Optional(axis))
-                    }
-                }
-            }
             if session.scope == .window {
                 Toggle(tr("窗口阴影"), isOn: $session.shot.windowShadow)
                 Toggle(tr("透明背景"), isOn: $session.shot.windowClear)
@@ -1259,8 +1496,7 @@ struct CaptureBar: View {
     private var modes: some View {
         ForEach(Mode.allCases, id: \.self) { mode in
             Button {
-                session.mode = mode
-                session.shot.scroll = nil
+                session.selectCaptureMode(mode, scroll: nil)
             } label: {
                 Label(tr(mode.rawValue), systemImage: mode.symbol)
             }
@@ -1284,10 +1520,17 @@ struct CaptureBar: View {
         guard session.reviewing else { return tr("截图") }
         switch session.shot.action {
         case .annotate: return tr("打开编辑器")
-        case .preview: return tr("完成")
+        case .preview, .copyAndPreview: return tr("完成")
         case .clipboard: return tr("复制")
         case .file: return tr("保存")
-        default: return session.shot.action.title
+        default: return compactBar ? tr("完成") : session.shot.action.title
         }
+    }
+
+    private var confirmHelp: String {
+        guard session.reviewing, session.quickCommand == nil, !session.multiArea, !session.shot.isPrivate else {
+            return confirmTitle
+        }
+        return session.shot.action.title + "　↩"
     }
 }

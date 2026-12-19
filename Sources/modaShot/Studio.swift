@@ -1250,7 +1250,7 @@ extension Studio {
                     if let axis = shot.scroll, source.region != nil {
                         let scrolling = ScrollCapture(axis)
                         image = try await scrolling.run(
-                            source: source, screen: screen, hideDesktopIcons: shot.hideDesktopIcons)
+                            source: source, screen: screen, hideDesktopIcons: shot.hideDesktopIcons, keys: keys)
                     } else {
                         image = try await source.screenshot(
                             includeCursor: shot.includeCursor, shadow: shot.windowShadow,
