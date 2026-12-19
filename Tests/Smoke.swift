@@ -784,6 +784,8 @@ struct Smoke {
         let picker = SelectionSession(mode: .shot, scope: .window, content: content,
             settings: Studio.shared.settings) { _, _, _, _, _ in }
         try check(picker.window(at: point)?.windowID == top.windowID, "本应用弹窗被窗口截图跳过。")
+        let cocoaPoint = CGPoint(x: popup.frame.midX, y: popup.frame.midY)
+        try check(picker.window(atNSPoint: cocoaPoint)?.windowID == top.windowID, "Cocoa 鼠标坐标未命中顶层弹窗。")
         if CGPreflightScreenCaptureAccess(), let display = content.displays.first(where: { $0.frame.contains(point) }) {
             let sample = CGRect(x: point.x - display.frame.minX - 8, y: point.y - display.frame.minY - 8,
                 width: 16, height: 16)
@@ -812,6 +814,13 @@ struct Smoke {
         let shot = ShotOptions(action: .preview, includeCursor: false, hideDesktopIcons: false)
         let frame = SelectionSession.freezeWindow(top, shot: shot)
         guard let frozen = await frame.value else { throw ShotError("冻结弹窗失败。") }
+        try check(
+            frozen.width <= Int(popup.frame.width * 3) && frozen.height <= Int(popup.frame.height * 3),
+            "独立窗口冻结不应退化为整屏透明画布。")
+        source.frozen = FrozenFrame(image: frozen, size: popup.frame.size)
+        let frozenFirst = try await source.screenshot()
+        try check(frozenFirst === frozen, "窗口仍存在时确认重新采样了晚于触发的画面。")
+        source.frozen = nil
         source.windowFrame = frame
         popup.orderOut(nil)
         let result = try await source.screenshot()

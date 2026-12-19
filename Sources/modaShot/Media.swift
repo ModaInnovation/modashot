@@ -177,21 +177,31 @@ struct CaptureSource {
     func screenshot(includeCursor: Bool = false, shadow: Bool = false, transparent: Bool = true) async throws
         -> CGImage
     {
+        // 确认发生在选区面板关闭、前台应用恢复之后。只要有冻结帧，就必须先消费
+        // 触发时缓存的窗口帧或屏幕帧，避免确认时重新采样到更晚的动态内容。
+        if let image = await windowFrame?.value {
+            if let frozen, let bounds = windowBounds {
+                let expected = frozen.pixelRect(bounds)
+                // 独立窗口过滤器在系统切换空间时偶尔会错误返回整屏图，不能让
+                // 这类异步结果覆盖触发帧。正常窗口图含少量阴影边距，仍在两倍范围内。
+                if CGFloat(image.width) <= expected.width * 2 && CGFloat(image.height) <= expected.height * 2 {
+                    return image
+                }
+                return try frozen.cropped(to: bounds)
+            }
+            return image
+        }
+        if let frozen { return try frozen.cropped(to: windowBounds ?? region) }
         if let window {
             let source = CaptureSource(
                 filter: SCContentFilter(desktopIndependentWindow: window), region: region, windowBounds: windowBounds)
             do {
-                // 窗口仍在屏幕上时重新按当前选项采样，避免复用旧的阴影配置。
+                // 没有冻结帧时才按当前选项采样窗口，保持录制和非冻结入口的既有语义。
                 return try await source.screenshot(includeCursor: includeCursor, shadow: shadow, transparent: transparent)
             } catch {
-                // 窗口可能在确认后消失，继续使用框选期间缓存的窗口帧。
-                if let image = await windowFrame?.value { return image }
-                if let frozen { return try frozen.cropped(to: windowBounds ?? region) }
                 throw error
             }
         }
-        if let image = await windowFrame?.value { return image }
-        if let frozen { return try frozen.cropped(to: windowBounds ?? region) }
         if filter.style == .window && region == nil && shadow {
             return try await windowShadowScreenshot(includeCursor: includeCursor, transparent: transparent)
         }
