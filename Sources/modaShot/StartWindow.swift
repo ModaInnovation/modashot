@@ -1,9 +1,12 @@
 import AppKit
+import ModaDesign
+import ModaUpdate
 import SwiftUI
 
 struct ProductLinks: View {
     static let website = URL(string: "https://modainnovation.com/modashot?utm_source=modashot&utm_medium=app")!
     static let repository = URL(string: "https://modainnovation.com/modashot/github")!
+    static let releases = URL(string: "https://github.com/ModaInnovation/modashot/releases")!
 
     var body: some View {
         HStack(spacing: 16) {
@@ -54,7 +57,7 @@ private struct StartView: View {
             HStack(spacing: 10) {
                 Image(nsImage: NSApp.applicationIconImage).resizable().scaledToFit().frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 3) {
-                    BrandName()
+                    BrandName("Shot", size: 25)
                     ProductLinks()
                 }
                 Spacer()
@@ -95,7 +98,7 @@ private struct StartView: View {
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: symbol).font(.system(size: 17)).frame(width: 24).foregroundStyle(Theme.accent)
-                Text(shortcut.title).font(.custom("Outfit-Thin_SemiBold", size: 15)).foregroundStyle(Theme.ink)
+                Text(shortcut.title).font(.custom(ModaTheme.brandFontName, size: 15)).foregroundStyle(Theme.ink)
                 Spacer()
                 Text(keys.hint(shortcut)).foregroundStyle(.secondary)
             }.padding(.horizontal, 12).frame(height: 42).contentShape(Rectangle())

@@ -22,9 +22,41 @@ work=$(resolve_path "$2")
 sparkle=$(resolve_path "$3")
 resources="$app/Contents/Resources"
 values="$work/modaShot.swiftconstvalues"
+
+if [[ -f "$PWD/Package.swift" ]]; then
+    repo_root="$PWD"
+elif [[ -L "$PWD/Sources" ]]; then
+    sources_target=$(readlink "$PWD/Sources")
+    case "$sources_target" in
+        /*) repo_root=$(cd "$(dirname "$sources_target")" && pwd) ;;
+        *) repo_root=$(cd "$(dirname "$PWD/$sources_target")" && pwd) ;;
+    esac
+else
+    repo_root="$PWD"
+fi
+
+extra_flags=()
+if [[ -f "$repo_root/Package.swift" ]]; then
+    scratch="${MODA_SWIFTPM_SCRATCH_PATH:-$repo_root/.build/release-spm}"
+    case "$scratch" in
+        /*) ;;
+        *) scratch="$repo_root/$scratch" ;;
+    esac
+    bin_dir=$(swift build -c release --arch arm64 --package-path "$repo_root" --scratch-path "$scratch" --show-bin-path)
+    if [[ ! -e "$bin_dir/ModaDesign.swiftmodule" && ! -e "$bin_dir/Modules/ModaDesign.swiftmodule" ]]; then
+        swift build -c release --arch arm64 --package-path "$repo_root" --scratch-path "$scratch"
+        bin_dir=$(swift build -c release --arch arm64 --package-path "$repo_root" --scratch-path "$scratch" --show-bin-path)
+    fi
+    extra_flags+=(-I "$bin_dir" -F "$bin_dir")
+    if [[ -d "$bin_dir/Modules" ]]; then
+        extra_flags+=(-I "$bin_dir/Modules")
+    fi
+fi
+
 # 标签构建可复用主分支的可执行文件，单独提取同一提交的快捷指令声明。
 swiftc -typecheck -whole-module-optimization -target arm64-apple-macos15.0 -swift-version 5 \
-    -module-name modaShot -F "$sparkle" -Xfrontend -const-gather-protocols-file \
+    -module-name modaShot ${extra_flags[@]+"${extra_flags[@]}"} -F "$sparkle" \
+    -Xfrontend -const-gather-protocols-file \
     -Xfrontend Scripts/intent-protocols.json -emit-const-values-path "$values" Sources/modaShot/*.swift
 printf '%s\n' "$values" > "$work/values.list"
 printf '%s\n' "$PWD"/Sources/modaShot/*.swift > "$work/sources.list"

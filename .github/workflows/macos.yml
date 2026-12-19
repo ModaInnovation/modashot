@@ -16,22 +16,24 @@ permissions:
 jobs:
   ci:
     if: github.ref_type != 'tag' && github.event_name != 'release'
-    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@ba15abdaaaf92920cf18a5378ed4285e8c4420cc
+    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     with:
-      extra_resources: 'Lago.jpg Outfit.ttf Outfit-OFL.txt Sounds'
+      build_mode: swiftpm
+      extra_resources: 'Lago.jpg Sounds'
       test_command: 'bash Tests/run.sh --ci'
       post_bundle_script: 'Scripts/intents.sh'
       expected_feed_url: 'https://modainnovation.com/modashot/releases/latest/download/appcast.xml'
-      infra_ref: ba15abdaaaf92920cf18a5378ed4285e8c4420cc
+      infra_ref: 31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository_id == '1500125019' && vars.MODASHOT_LOCAL_SIGNING != 'true'
     permissions:
       contents: write
       actions: read
-    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@ba15abdaaaf92920cf18a5378ed4285e8c4420cc
+    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     with:
-      extra_resources: 'Lago.jpg Outfit.ttf Outfit-OFL.txt Sounds'
+      build_mode: swiftpm
+      extra_resources: 'Lago.jpg Sounds'
       test_command: 'bash Tests/run.sh --ci'
       post_bundle_script: 'Scripts/intents.sh'
       keychain_base64_secret: MODASHOT_KEYCHAIN_BASE64
@@ -39,7 +41,7 @@ jobs:
       sparkle_private_key_secret: SPARKLE_PRIVATE_KEY
       # 待在 macos-release 环境补配正式签名证书 SHA-256 指纹后改为 true
       require_signing_cert_sha256: false
-      infra_ref: ba15abdaaaf92920cf18a5378ed4285e8c4420cc
+      infra_ref: 31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     secrets: inherit
 
   verify-downloads:
@@ -48,7 +50,7 @@ jobs:
     if: ${{ !cancelled() && (needs.release.result == 'success' || github.event_name == 'release') }}
     permissions:
       contents: read
-    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@ba15abdaaaf92920cf18a5378ed4285e8c4420cc
+    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     with:
       extra_download_urls: 'https://modainnovation.com/modashot/download'
-      infra_ref: ba15abdaaaf92920cf18a5378ed4285e8c4420cc
+      infra_ref: 31deafef323ca59a3fe7a2a2fd3a37ceb20000a9

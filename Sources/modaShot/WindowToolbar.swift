@@ -110,7 +110,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         }
         let captureKeys: [NSToolbarItem.Identifier: Shortcut] = [.shot: .screenshot, .gif: .gif, .movie: .movie]
         if let key = captureKeys[id] {
-            Studio.shared.keys.$bindings.combineLatest(Studio.shared.keys.$failed)
+            Studio.shared.keys.center.$bindings.combineLatest(Studio.shared.keys.center.$failed)
                 .sink { [weak item] bindings, failed in
                     let name = failed.contains(key) ? nil : bindings[key]?.display
                     item?.toolTip = key.title + (name.map { "　" + $0 } ?? "")

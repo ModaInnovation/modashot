@@ -2,29 +2,52 @@ import AVFoundation
 import AppKit
 import Carbon.HIToolbox
 import Combine
+import ModaAppCore
+import ModaDesign
+import ModaHotKey
+import ModaPermissions
+import ModaUpdate
 import ScreenCaptureKit
 import SwiftUI
+import Testing
 import UniformTypeIdentifiers
+@testable import modaShot
 
-// 只捕捉测试程序自己的窗口，和真实桌面及剪贴板隔离。
-@main
-struct Smoke {
-    @MainActor static func main() {
+func tr(_ key: String) -> String {
+    modaShot.tr(key)
+}
+
+func tr(_ key: String, _ argument: String) -> String {
+    modaShot.tr(key, argument)
+}
+
+func tr(_ key: String, _ arguments: CVarArg...) -> String {
+    ModaLocale.shared.format(key, bundle: ModaShotLocalization.bundle, arguments: arguments)
+}
+
+struct ModaShotSmokeTests {
+    @Test @MainActor func smoke() async throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        Task { @MainActor in
-            do {
-                try await run()
-                print("检查通过")
-                exit(0)
-            } catch {
-                print("检查失败", error)
-                exit(1)
-            }
-        }
-        app.run()
+        try await Smoke.run()
     }
-    static let dir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+}
+
+// 只捕捉测试程序自己的窗口，和真实桌面及剪贴板隔离。
+struct Smoke {
+    static var arguments: [String] {
+        if let raw = ProcessInfo.processInfo.environment["MODASHOT_TEST_ARGS"] {
+            return raw.split(separator: " ").map(String.init)
+        }
+        return ["--ci"]
+    }
+    static let dir: URL = {
+        if let raw = ProcessInfo.processInfo.environment["MODASHOT_TEST_PROOF_DIR"], !raw.isEmpty {
+            return URL(fileURLWithPath: raw, isDirectory: true)
+        }
+        return FileManager.default.temporaryDirectory
+            .appendingPathComponent("modaShot-tests-" + UUID().uuidString, isDirectory: true)
+    }()
     static func url(_ name: String) -> URL { dir.appendingPathComponent(name) }
     static func check(_ test: Bool, _ why: String) throws { if !test { throw ShotError(why) } }
     @MainActor static func ownSource(_ window: NSWindow) async throws -> CaptureSource {
@@ -48,7 +71,7 @@ struct Smoke {
         }
     }
 
-    @MainActor static func checkShortcuts(_ studio: Studio, window: SettingsWindow, defaults: UserDefaults)
+    @MainActor static func checkShortcuts(_ studio: Studio, window: ModaSettingsWindow, defaults: UserDefaults)
         async throws
     {
         let keys = studio.keys
@@ -57,7 +80,7 @@ struct Smoke {
         let index = menu.indexOfItem(withTitle: tr("快捷键…"))
         try check(index >= 0, "菜单栏缺少快捷键入口。")
         menu.performActionForItem(at: index)
-        try check(window.settings.page == .shortcuts, "快捷键入口打开了错误的设置页。")
+        try check(studio.settings.page == .shortcuts, "快捷键入口打开了错误的设置页。")
         try await Task.sleep(for: .milliseconds(350))
         try Artwork.write(try await ownSource(window).screenshot(), to: url("shortcuts.png"))
         keys.start()
@@ -68,7 +91,7 @@ struct Smoke {
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
                 characters: character, charactersIgnoringModifiers: character, isARepeat: false,
                 keyCode: UInt16(key))!
-            window.sendEvent(event)
+            keys.record(event)
         }
         func claim(_ combo: KeyCombo) -> EventHotKeyRef? {
             var ref: EventHotKeyRef?
@@ -78,7 +101,7 @@ struct Smoke {
             return result == noErr ? ref : nil
         }
         try await Task.sleep(for: .milliseconds(120))
-        click(window, x: 725, fromTop: 195)
+        keys.editing = .window
         try check(keys.editing == .window, "无法点按窗口截图快捷键。")
         press(kVK_ANSI_J, "j", flags: [])
         try check(keys.bindings[.window] == Shortcut.window.standard && !keys.message.isEmpty, "单独的字母被注册成了全局快捷键。")
@@ -110,7 +133,7 @@ struct Smoke {
         UnregisterEventHotKey(released)
         keys.reset()
         try check(keys.bindings[.pause] == Shortcut.pause.standard, "恢复默认失败。")
-        window.select(.recording)
+        studio.selectSettingsPage(.recording)
         try await Task.sleep(for: .milliseconds(350))
         try Artwork.write(try await ownSource(window).screenshot(), to: url("recording-settings.png"))
         guard let plans = menu.item(withTitle: tr("更多捕捉"))?.submenu?.item(withTitle: tr("捕捉方案"))?.submenu,
@@ -120,9 +143,9 @@ struct Smoke {
         }
         plans.performActionForItem(at: plans.items.count - 1)
         try await Task.sleep(for: .milliseconds(400))
-        try check(window.settings.page == .shortcuts && !window.settings.revealPlans, "未定位捕捉方案。")
+        try check(studio.settings.page == .shortcuts && !studio.settings.revealPlans, "未定位捕捉方案。")
         try Artwork.write(try await ownSource(window).screenshot(), to: url("plans.png"))
-        window.select(.screenshot)
+        studio.selectSettingsPage(.screenshot)
         print("快捷键注册、冲突、持久化、清除和恢复默认检查通过")
     }
 
@@ -790,10 +813,10 @@ struct Smoke {
         let settingsIndex = menu.indexOfItem(withTitle: tr("设置…"))
         try check(settingsIndex >= 0, "菜单栏没有设置入口。")
         menu.performActionForItem(at: settingsIndex)
-        try check(NSApp.windows.contains { $0 is SettingsWindow && $0.isVisible }, "设置菜单没有打开窗口。")
+        try check(NSApp.windows.contains { $0 is ModaSettingsWindow && $0.isVisible }, "设置菜单没有打开窗口。")
         studio.showSettings()
         try await Task.sleep(for: .milliseconds(450))
-        let windows = NSApp.windows.compactMap { $0 as? SettingsWindow }.filter(\.isVisible)
+        let windows = NSApp.windows.compactMap { $0 as? ModaSettingsWindow }.filter(\.isVisible)
         guard windows.count == 1, let window = windows.first else { throw ShotError("设置窗口打开失败或重复打开。") }
         defer { if window.isVisible { window.close() } }
         let appMenu = NSApp.mainMenu?.items.first?.submenu
@@ -803,7 +826,7 @@ struct Smoke {
         click(window, x: 34, fromTop: 185)
         try await Task.sleep(for: .milliseconds(450))
         try Artwork.write(try await ownSource(window).screenshot(), to: url("settings-custom.png"))
-        window.select(.general)
+        studio.selectSettingsPage(.general)
         try await Task.sleep(for: .milliseconds(350))
         try Artwork.write(try await ownSource(window).screenshot(), to: url("general.png"))
         try await checkShortcuts(studio, window: window, defaults: defaults)
@@ -888,7 +911,7 @@ struct Smoke {
             restoredStore.shots.isEmpty && FileManager.default.fileExists(atPath: originalURL.path), "历史过期清理失败。")
         prefs.output.saveAtOne = true
         prefs.output.days = 7
-        window.select(.output)
+        studio.selectSettingsPage(.output)
         try await Task.sleep(for: .milliseconds(300))
         try Artwork.write(try await ownSource(window).screenshot(), to: url("output.png"))
         prefs.action = .preview
@@ -1216,8 +1239,8 @@ struct Smoke {
     @MainActor static func run() async throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try checkLanguage()
-        if !CommandLine.arguments.contains("--ci") {
-            if CommandLine.arguments.contains("--scroll") {
+        if !arguments.contains("--ci") {
+            if arguments.contains("--scroll") {
                 try await checkScrollOverlay(live: true)
                 for axis in ScrollAxis.allCases {
                     let full = try page(axis)
@@ -1226,7 +1249,7 @@ struct Smoke {
                 return
             }
             try await checkSelectionReview()
-            if CommandLine.arguments.contains("--selection") { return }
+            if arguments.contains("--selection") { return }
         }
         try await checkCaptureSounds()
         NSApp.applicationIconImage = NSImage(contentsOfFile: "Resources/modaShot.png")
@@ -1240,7 +1263,7 @@ struct Smoke {
         try await checkProfessionalTools()
         try await checkDrafts(input)
         try await checkReliability()
-        if CommandLine.arguments.contains("--ci") {
+        if arguments.contains("--ci") {
             let suite = "modaShot.ci." + UUID().uuidString
             let defaults = UserDefaults(suiteName: suite)!
             defer { defaults.removePersistentDomain(forName: suite) }

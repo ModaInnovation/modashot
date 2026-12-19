@@ -1,9 +1,7 @@
 import AppKit
-import CoreText
+import ModaDesign
 
-if let font = Bundle.main.url(forResource: "Outfit", withExtension: "ttf") {
-    CTFontManagerRegisterFontsForURL(font as CFURL, .process, nil)
-}
+ModaTheme.registerBrandFont()
 
 let application = NSApplication.shared
 application.setActivationPolicy(.accessory)

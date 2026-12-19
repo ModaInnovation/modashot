@@ -1,7 +1,9 @@
 import AppKit
 import Carbon.HIToolbox
 import CoreImage
+import ModaHotKey
 import ScreenCaptureKit
+@testable import modaShot
 
 extension Smoke {
     @MainActor static func page(_ axis: ScrollAxis) throws -> CGImage {

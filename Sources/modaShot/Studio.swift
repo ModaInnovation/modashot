@@ -2,6 +2,10 @@ import AVFoundation
 import AppKit
 import Carbon.HIToolbox
 import Combine
+import ModaAppCore
+import ModaDesign
+import ModaPermissions
+import ModaUpdate
 import ScreenCaptureKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -99,7 +103,11 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     var comparisonLoad: Task<Void, Never>?
     var batchSaves = 0
     var conversion: Task<Void, Never>?
-    private var settingsWindow: SettingsWindow?
+    let loginItem = LoginItemController(
+        isAvailable: Bundle.main.bundleIdentifier == "com.modashot.capture"
+            && Bundle.main.bundleURL.lastPathComponent == "modaShot.app"
+    )
+    private var settingsWindow: ModaSettingsWindow?
     private(set) var shortcutGuideWindow: ShortcutGuideWindow?
     private var restoreSettings = false
     let keys: GlobalKeys
@@ -147,6 +155,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let launch = AppLaunch.current()
+        guard launch.claimInstance() else { exit(0) }
         do {
             try FileManager.default.createDirectory(
                 at: sessionURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -184,7 +194,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         menu.delegate = self
         status.menu = menu
         NotificationCenter.default.addObserver(
-            self, selector: #selector(refreshLanguage), name: AppLocale.changed, object: AppLocale.shared)
+            self, selector: #selector(refreshLanguage), name: ModaLocale.changedNotification, object: ModaLocale.shared)
         NotificationCenter.default.addObserver(
             self, selector: #selector(systemLocaleChanged), name: NSLocale.currentLocaleDidChangeNotification,
             object: nil)
@@ -198,17 +208,19 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                 remember(Recent(media: .recording(clip)))
             }
         }
+        configureUpdateCenter()
         UpdateCenter.shared.start()
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification,
             object: nil)
-        let event = NSAppleEventManager.shared().currentAppleEvent
-        let launchType = event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
-        if !didOpen && launchType != keyAELaunchedAsLogInItem && launchType != keyAELaunchedAsServiceItem {
+        if !didOpen && launch == .interactive {
             showStart()
         }
     }
-    @objc private func systemLocaleChanged() { AppLocale.shared.refresh() }
+    func configureUpdateCenter(_ center: UpdateCenter? = nil) {
+        (center ?? .shared).updateBlocker = { [weak self] in self?.updateBlocker }
+    }
+    @objc private func systemLocaleChanged() { _ = ModaLocale.shared.refresh() }
 
     @objc private func refreshLanguage() {
         buildMainMenu()
@@ -443,22 +455,49 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         window.delegate = self
         presentWindow(window)
     }
+    func selectSettingsPage(_ page: SettingsPage) {
+        keys.cancel()
+        if page == .general && settings.page == .general { settings.generalPageID = UUID() }
+        settings.page = page
+    }
     func showUpdates() {
         showSettings()
-        settingsWindow?.select(.updates)
+        selectSettingsPage(.updates)
+        configureUpdateCenter()
         UpdateCenter.shared.check()
     }
     func showSettings() {
         guard recorder == nil, selection == nil, loading == nil else { return }
         startWindow?.close()
-        let window = settingsWindow ?? SettingsWindow(settings: settings, keys: keys)
+        let window = settingsWindow ?? makeSettingsWindow()
         window.delegate = self
         settingsWindow = window
         presentWindow(window)
     }
+    private func makeSettingsWindow() -> ModaSettingsWindow {
+        ModaSettingsWindow(
+            title: tr("modaShot 设置"),
+            size: SettingsLayout.defaultSize,
+            tabCount: SettingsPage.allCases.count,
+            managesActivationPolicy: false,
+            onSelectTabIndex: { [weak self] index in
+                guard let self, SettingsPage.allCases.indices.contains(index) else { return }
+                self.selectSettingsPage(SettingsPage.allCases[index])
+            },
+            onDidBecomeKey: { [weak self] in
+                self?.loginItem.refresh()
+            },
+            onWillClose: { [weak self] in
+                self?.keys.cancel()
+            }
+        ) {
+            SettingsView(settings: self.settings, keys: self.keys, loginItem: self.loginItem)
+                .appLocale()
+        }
+    }
     func showShortcuts() {
         showSettings()
-        settingsWindow?.select(.shortcuts)
+        selectSettingsPage(.shortcuts)
     }
     private func showPrivacyWindow() {
         if let privacyWindow { presentWindow(privacyWindow) }
@@ -605,7 +644,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             startWindow = nil
             return
         }
-        if let window = notification.object as? SettingsWindow, window === settingsWindow {
+        if let window = notification.object as? ModaSettingsWindow, window === settingsWindow {
             keys.cancel()
             settingsWindow = nil
             restoreSettings = false
@@ -1046,7 +1085,7 @@ extension Studio {
             NSSound.beep()
             return
         }
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+        guard ScreenCaptureAccess.preflight() || ScreenCaptureAccess.request() else {
             permission(mic: false)
             return
         }
@@ -1371,12 +1410,14 @@ extension Studio {
         a.addButton(withTitle: tr("打开系统设置"))
         a.addButton(withTitle: tr("稍后"))
         NSApp.activate(ignoringOtherApps: true)
-        if a.runModal() == .alertFirstButtonReturn,
-            let url = URL(
-                string: "x-apple.systempreferences:com.apple.preference.security?Privacy_"
-                    + (mic ? "Microphone" : "ScreenCapture"))
-        {
-            NSWorkspace.shared.open(url)
+        if a.runModal() == .alertFirstButtonReturn {
+            if mic {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                    NSWorkspace.shared.open(url)
+                }
+            } else {
+                _ = ScreenCaptureAccess.openSettings()
+            }
         }
     }
 }

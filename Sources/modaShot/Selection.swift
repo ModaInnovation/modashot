@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import ModaPermissions
 import ScreenCaptureKit
 import SwiftUI
 
@@ -93,7 +94,7 @@ final class DisplayCaptureCache {
         windows.removeAll()
     }
     func warm(settings: ScreenshotSettings) {
-        guard settings.freezeScreen, CGPreflightScreenCaptureAccess(), cached == nil,
+        guard settings.freezeScreen, ScreenCaptureAccess.preflight(), cached == nil,
             pendingContent == nil else { return }
         Task { [weak self] in
             guard let self else { return }

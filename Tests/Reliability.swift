@@ -1,8 +1,14 @@
 import AppKit
 import AVFoundation
 import Carbon.HIToolbox
+import ModaAppCore
+import ModaDesign
+import ModaHotKey
+import ModaPermissions
+import ModaUpdate
 import SwiftUI
 import UniformTypeIdentifiers
+@testable import modaShot
 
 extension Smoke {
     @MainActor static func checkReliability() async throws {
@@ -18,6 +24,7 @@ extension Smoke {
         try checkSlimMenuAndStartWindow()
         try await checkEditorToolbarPinAndLoupe()
         try await checkRecordingCancelSettingsAndGuide()
+        try checkModaKitIntegration()
         settings.privateKeywords = "internal.example\nProject Phoenix"
         let rules = ScreenshotSettings(defaults: defaults).privateKeywords
         let samples = ["hello@example.com", "182 0000 0000", "10.2.3.4", "/Users/test/Documents/",
@@ -800,7 +807,7 @@ extension Smoke {
         // 2. 截图设置动态流程摘要 + CapturePlan 折叠摘要标签 + 窗口宽度范围
         let prevLang = AppLocale.shared.preference
         defer { AppLocale.shared.preference = prevLang }
-        try check((680...860).contains(SettingsWindow.defaultSize.width)
+        try check((680...860).contains(SettingsLayout.defaultSize.width)
             && (680...860).contains(ShortcutGuideWindow.defaultSize.width), "设置或速查窗口默认宽度超出 680–860pt 规范。")
         let prefs = studio.settings
         AppLocale.shared.preference = .chinese
@@ -874,5 +881,82 @@ extension Smoke {
         try check(studio.shortcutGuideWindow?.performKeyEquivalent(with: cmdWEvent) == true && studio.shortcutGuideWindow == nil,
             "快捷键速查窗口按 ⌘W 未关闭。")
         print("录屏取消清理、设置页流程摘要与捕捉方案标签、快捷键速查窗口通过")
+    }
+
+    @MainActor static func checkModaKitIntegration() throws {
+        // 1. 验证 ModaDesign 品牌字体包加载与侧边栏分组（.general 属于 .system，不再位于顶部）
+        try check(ModaTheme.brandFontURL != nil && ModaTheme.registerBrandFont(),
+            "ModaKit_ModaDesign.bundle 字体未就绪或注册失败。")
+        let navItems = SettingsPage.navItems(updateAvailable: true)
+        let primaryIDs = navItems.filter { $0.group == .primary }.map(\.id)
+        let systemIDs = navItems.filter { $0.group == .system }.map(\.id)
+        try check(primaryIDs == [.screenshot, .output, .recording, .shortcuts]
+            && systemIDs == [.general, .updates]
+            && navItems.first(where: { $0.id == .updates })?.hasBadge == true,
+            "设置侧边栏分组或更新提示点不符合规范。")
+
+        // 2. 验证 UpdateCenter.version 动态随语言刷新，以及 updateBlocker 在录制/未导出时拦截安装
+        let prevLang = ModaLocale.shared.preference
+        defer { ModaLocale.shared.preference = prevLang }
+        let suite = "modaShot.modakit." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("modaShot-modakit-" + UUID().uuidString, isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        let devBundleURL = tempRoot.appendingPathComponent("Dev.bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: devBundleURL, withIntermediateDirectories: true)
+        guard let devBundle = Bundle(url: devBundleURL) else {
+            throw ShotError("无法创建开发版测试 Bundle。")
+        }
+        let center = UpdateCenter(bundle: devBundle)
+        ModaLocale.shared.preference = .chinese
+        let zhVersion = center.version
+        let zhFormatted = modaShot.tr("更新至 %@…", "1.0.0")
+        ModaLocale.shared.preference = .english
+        let enVersion = center.version
+        let enFormatted = modaShot.tr("更新至 %@…", "1.0.0")
+        try check(zhVersion == "开发版" && enVersion == "Development",
+            "UpdateCenter.version 未随语言切换刷新：\(zhVersion) / \(enVersion)")
+        try check(zhFormatted == "更新至 1.0.0…" && enFormatted == "Update to 1.0.0…",
+            "带单字符串参数的 tr(_:_:) 被 ModaAppCore 重载劫持：\(zhFormatted) / \(enFormatted)")
+        ModaLocale.shared.preference = .chinese
+
+        let studio = Studio(defaults: defaults, recordings: RecordingStore(root: tempRoot))
+        studio.configureUpdateCenter(center)
+        try check(center.updateBlocker?() == nil, "空闲状态不应拦截更新。")
+        let privacyReview = PrivacyReview(image: Artwork.bitmap(16, 16)!.makeImage()!, scale: 1, settings: studio.settings)
+        studio.privacy = privacyReview
+        var installChoiceInvoked = false
+        center.showReady { _ in installChoiceInvoked = true }
+        try check(!installChoiceInvoked && center.blocker != nil && center.phase == .ready,
+            "存在进行中操作时 updateBlocker 未拦截更新安装。")
+        center.cancel()
+        studio.privacy = nil
+        try check(center.updateBlocker?() == nil, "操作结束后 updateBlocker 未解除拦截。")
+
+        // 3. 验证 AppLaunch 单实例锁与交互/后台重开唤醒语义
+        let lockURL = tempRoot.appendingPathComponent("instance.lock")
+        guard let firstFD = AppLaunch.interactive.acquireLock(at: lockURL, reopen: {}) else {
+            throw ShotError("首次获取单实例锁失败。")
+        }
+        defer { AppLaunch.releaseLock(firstFD) }
+        var interactiveReopened = false
+        try check(AppLaunch.interactive.acquireLock(at: lockURL, reopen: { interactiveReopened = true }) == nil
+            && interactiveReopened, "交互式二次启动未触发单实例重开唤醒。")
+        var backgroundReopened = false
+        try check(AppLaunch.background.acquireLock(at: lockURL, reopen: { backgroundReopened = true }) == nil
+            && !backgroundReopened, "后台二次启动不应触发交互重开唤醒。")
+
+        // 4. 验证 ScreenCaptureAccess 系统设置深链与 GlobalKeys 保留 ⇧⌘C 拦截
+        try check(ScreenCaptureAccess.settingsURL.absoluteString.contains("Privacy_ScreenCapture"),
+            "ScreenCaptureAccess 系统设置深链异常。")
+        let cmdShiftC = KeyCombo(code: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey | shiftKey), name: "C")
+        try check(GlobalKeys.validationPolicy.isBlockedForEditing(cmdShiftC),
+            "GlobalKeys 未保留 ⇧⌘C 编辑快捷键拦截策略。")
+        print("ModaKit 0.2.0 字体/侧边栏/updateBlocker/单实例锁/权限与快捷键策略通过")
     }
 }
