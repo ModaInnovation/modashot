@@ -746,6 +746,56 @@ extension Smoke {
         try check(!FileManager.default.fileExists(atPath: folder.path) && store.bytes == 0
             && !studio.hasUnsavedRecordings && studio.history.isEmpty && studio.clipPreview == nil && recovered.isEmpty,
             "取消录制后残留临时目录、未导出录制状态、历史项或预览浮窗。")
+        // 1b. requestCancel() 确认弹窗期间重入拦截，以及确认期间外部中断进入 .finishing 后 cancel() 仍正确走取消清理
+        let opts = RecordingOptions(.video, defaults: defaults)
+        var reentryCompletions = 0
+        let reentryRec = Recorder(.video, source: nil, options: opts, screen: nil, directory: tempRoot, name: "reentry") { _, _ in
+            reentryCompletions += 1
+        }
+        reentryRec.setStateForTest(.paused, seconds: 6.0)
+        var confirmCalls = 0
+        var shouldConfirm = false
+        reentryRec.confirmCancel = { [weak reentryRec] _ in
+            confirmCalls += 1
+            reentryRec?.requestCancel()
+            return shouldConfirm
+        }
+        reentryRec.requestCancel()
+        try check(confirmCalls == 1 && !reentryRec.cancelled && reentryCompletions == 0,
+            "requestCancel() 重入保护失效或取消确认被误提交。")
+        shouldConfirm = true
+        reentryRec.requestCancel()
+        try check(confirmCalls == 2 && reentryRec.cancelled && reentryCompletions == 1,
+            "requestCancel() 复位 confirmingCancel 后未能再次确认取消。")
+        let raceFolder = try store.create(name: "竞态取消", mode: .video, fps: 30)
+        let racePart = raceFolder.appendingPathComponent("000000-race.mp4")
+        try Data("race-recording".utf8).write(to: racePart)
+        var raceClip: Clip?
+        var raceError: Error?
+        var raceFinished = false
+        var raceRecBox: Recorder?
+        let raceRec = Recorder(.video, source: nil, options: opts, screen: nil, directory: raceFolder, name: "竞态取消") { clip, error in
+            raceClip = clip
+            raceError = error
+            raceFinished = true
+            let wasCancelled = raceRecBox?.cancelled ?? false
+            studio.completeRecording(folder: raceFolder, clip: clip, error: error, cancelled: wasCancelled, screen: NSScreen.main)
+        }
+        raceRecBox = raceRec
+        raceRec.setStateForTest(.paused, seconds: 6.5)
+        raceRec.confirmCancel = { [weak raceRec] _ in
+            // 模拟弹窗期间发生外部中断，Recorder 进入 .finishing 后用户再点击放弃录制。
+            raceRec?.setStateForTest(.finishing, seconds: 6.5)
+            return true
+        }
+        raceRec.requestCancel()
+        try check(raceRec.cancelAfterTransition && !raceFinished, ".finishing 态调用 cancel() 未标记 cancelAfterTransition。")
+        raceRec.completeSegment(file: racePart, pausing: false, external: nil)
+        raceRecBox = nil
+        try check(raceFinished && raceRec.cancelled && raceClip == nil && raceError == nil
+            && !FileManager.default.fileExists(atPath: raceFolder.path)
+            && !studio.hasUnsavedRecordings && studio.history.isEmpty && studio.clipPreview == nil,
+            ".finishing 态取消后 endSegment 仍按正常完成写入未导出录制或历史。")
 
         // 2. 截图设置动态流程摘要 + CapturePlan 折叠摘要标签 + 窗口宽度范围
         let prevLang = AppLocale.shared.preference

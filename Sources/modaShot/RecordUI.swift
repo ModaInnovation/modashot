@@ -28,10 +28,10 @@ func floatingPanel<Content: View>(_ content: Content, size: CGSize, origin: CGPo
 @MainActor
 final class Recorder: ObservableObject {
     enum State { case starting, recording, pausing, paused, finishing }
-    let source: CaptureSource
+    let source: CaptureSource?
     @Published private(set) var options: RecordingOptions
     let mode: Mode
-    let screen: NSScreen
+    let screen: NSScreen?
     let directory: URL
     let completion: (Clip?, Error?) -> Void
     @Published private(set) var state: State = .starting
@@ -67,7 +67,8 @@ final class Recorder: ObservableObject {
     private var done = false
     private(set) var cancelled = false
     private var stopAfterTransition = false
-    private var cancelAfterTransition = false
+    private(set) var cancelAfterTransition = false
+    private var confirmingCancel = false
     var confirmCancel: ((Double) -> Bool)?
     private let name: String
     var changing: Bool { state != .recording && state != .paused }
@@ -75,7 +76,7 @@ final class Recorder: ObservableObject {
         state == .recording && started > 0 ? previous + ProcessInfo.processInfo.systemUptime - started : seconds
     }
     init(
-        _ mode: Mode, source: CaptureSource, options: RecordingOptions, screen: NSScreen, directory: URL,
+        _ mode: Mode, source: CaptureSource?, options: RecordingOptions, screen: NSScreen?, directory: URL,
         name: String, completion: @escaping (Clip?, Error?) -> Void
     ) {
         self.mode = mode
@@ -87,6 +88,7 @@ final class Recorder: ObservableObject {
         self.name = name
     }
     func start() {
+        guard let screen else { return }
         let visible = screen.visibleFrame
         let width: CGFloat = mode == .gif ? 388 : 554
         let origin = CGPoint(x: visible.midX - width / 2, y: visible.minY + 28)
@@ -94,6 +96,7 @@ final class Recorder: ObservableObject {
         resume()
     }
     private func resume() {
+        guard let source else { return }
         state = .starting
         let segment = CaptureSegment(directory: directory, index: files.count)
         current = segment
@@ -188,7 +191,7 @@ final class Recorder: ObservableObject {
             options = updated
             return
         }
-        guard state == .recording, let current else { return }
+        guard state == .recording, let current, let source else { return }
         switching = true
         Task {
             defer { switching = false }
@@ -217,9 +220,11 @@ final class Recorder: ObservableObject {
         }
     }
     func requestCancel() {
-        guard !done, !changing else { return }
+        guard !done, !changing, !confirmingCancel else { return }
         let currentElapsed = elapsed
         if Self.shouldConfirmCancel(elapsed: currentElapsed) {
+            confirmingCancel = true
+            defer { confirmingCancel = false }
             let confirmed = confirmCancel?(currentElapsed) ?? Self.presentCancelConfirmation()
             guard confirmed, !done else { return }
         }
@@ -243,10 +248,26 @@ final class Recorder: ObservableObject {
                 self.current = nil
                 self.finish(cancelled: true)
             }
-        case .starting, .pausing:
+        case .starting, .pausing, .finishing:
             cancelAfterTransition = true
-        case .finishing:
-            break
+        }
+    }
+    func setStateForTest(_ newState: State, seconds: Double = 0) {
+        state = newState
+        self.seconds = seconds
+        previous = seconds
+        started = 0
+    }
+    func completeSegment(file: URL?, pausing: Bool, external: Error?) {
+        if cancelAfterTransition {
+            finish(cancelled: true)
+            return
+        }
+        if let file { files.append(file) }
+        if pausing && !stopAfterTransition && external == nil {
+            state = .paused
+        } else {
+            finish(error: external)
         }
     }
     private static func presentCancelConfirmation() -> Bool {
@@ -284,8 +305,7 @@ final class Recorder: ObservableObject {
                 else {
                     throw ShotError(tr("这段录制时间太短，未收到有效画面。"))
                 }
-                files.append(url)
-                if pausing && !stopAfterTransition { state = .paused } else { finish(error: external) }
+                completeSegment(file: url, pausing: pausing, external: external)
             } catch {
                 if cancelAfterTransition {
                     self.current = nil
@@ -293,15 +313,17 @@ final class Recorder: ObservableObject {
                     return
                 }
                 // 中断回调与文件写完的顺序可能相反，先尝试读取磁盘上已经完整的片段。
-                if (try? await MediaExport.validateVideo(current.url)) != nil { files.append(current.url) }
-                finish(error: error)
+                let recovered = (try? await MediaExport.validateVideo(current.url)) != nil ? current.url : nil
+                self.current = nil
+                completeSegment(file: recovered, pausing: false, external: error)
             }
         }
     }
     private func finish(error: Error? = nil, cancelled: Bool = false) {
         guard !done else { return }
+        let discarded = cancelled || cancelAfterTransition
         done = true
-        self.cancelled = cancelled
+        self.cancelled = discarded
         state = .finishing
         deviceCheck?.cancel()
         deviceCheck = nil
@@ -312,9 +334,9 @@ final class Recorder: ObservableObject {
         panel?.close()
         panel?.contentView = nil
         panel = nil
-        let clip = (cancelled || files.isEmpty) ? nil : Clip(files: files, mode: mode, fps: options.fps, name: name)
-        if cancelled { files.removeAll() }
-        completion(clip, cancelled ? nil : error)
+        let clip = (discarded || files.isEmpty) ? nil : Clip(files: files, mode: mode, fps: options.fps, name: name)
+        if discarded { files.removeAll() }
+        completion(clip, discarded ? nil : error)
     }
 }
 
