@@ -18,6 +18,7 @@ struct ShotOptions {
     var scroll: ScrollAxis?
     var isPrivate = false
     var sourceApp: String?
+    var targetPID: pid_t?
     var windowShadow = false
     var windowClear = true
     var annotations: Edits?
@@ -158,7 +159,14 @@ final class DisplayCaptureCache {
 
 @MainActor
 final class SelectionSession: ObservableObject {
-    @Published var mode: Mode { didSet { if mode != oldValue { refreshFrames() } } }
+    @Published var mode: Mode {
+        didSet {
+            if mode != oldValue {
+                if mode.isMovie { onLiveCapture?() }
+                refreshFrames()
+            }
+        }
+    }
     @Published var scope: Scope
     @Published var delay = 0 {
         didSet {
@@ -171,6 +179,7 @@ final class SelectionSession: ObservableObject {
             let filterChanged = oldValue.includeCursor != shot.includeCursor || oldValue.hideDesktopIcons != shot.hideDesktopIcons
             let windowCaptureChanged = oldValue.windowShadow != shot.windowShadow || oldValue.windowClear != shot.windowClear
             if filterChanged || oldValue.scroll != shot.scroll || windowCaptureChanged {
+                if oldValue.scroll == nil && shot.scroll != nil { onLiveCapture?() }
                 clearWindowFrames()
                 if windowCaptureChanged, let hovered = active?.hovered { prepareWindowFrame(for: hovered) }
                 refreshFrames(invalidate: filterChanged)
@@ -247,6 +256,7 @@ final class SelectionSession: ObservableObject {
     private var windows: [SCWindow]?
     private weak var active: SelectionView?
     let completion: (CaptureSource?, Mode, NSScreen?, Int, ShotOptions) -> Void
+    var onLiveCapture: (() -> Void)?
     private var closed = false
 
     static func shouldPrepareDisplayFrames(scope: Scope, freezes: Bool) -> Bool {
@@ -489,6 +499,23 @@ final class SelectionSession: ObservableObject {
             return selectable && window.frame.contains(point)
         }
     }
+    func externalWindow(in box: CGRect, on display: SCDisplay) -> SCWindow? {
+        if windows == nil { windows = Self.orderedWindows(content) }
+        guard let windows else { return nil }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let global = box.offsetBy(dx: display.frame.minX, dy: display.frame.minY)
+        let external = windows.filter {
+            $0.windowLayer == 0 && $0.owningApplication?.processID != ownPID
+        }
+        if let hit = external.first(where: { $0.frame.contains(global.center) }) { return hit }
+        return external
+            .compactMap { window -> (SCWindow, CGFloat)? in
+                let overlap = window.frame.intersection(global)
+                guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { return nil }
+                return (window, overlap.width * overlap.height)
+            }
+            .max(by: { $0.1 < $1.1 })?.0
+    }
     // SCWindow.frame 使用 SCDisplay 的合成坐标，原点在显示器左上角。鼠标事件和
     // NSView 使用 Cocoa 全局坐标，原点在显示器左下角。所有来自 Cocoa 的点必须
     // 先还原到同一 SCDisplay 坐标系，不能把翻转视图局部点当成全局点。
@@ -638,7 +665,10 @@ final class SelectionSession: ObservableObject {
             let box = scope == .area ? view.selection.integral.intersection(view.bounds) : nil
             if let box {
                 let point = cocoaPoint(for: box.center, in: view)
-                shot.sourceApp = window(atNSPoint: point)?.owningApplication?.applicationName ?? shot.sourceApp
+                let target = externalWindow(in: box, on: view.display)
+                shot.targetPID = target?.owningApplication?.processID
+                shot.sourceApp = (shot.scroll != nil ? target : window(atNSPoint: point))?.owningApplication?.applicationName
+                    ?? target?.owningApplication?.applicationName ?? shot.sourceApp
                 if let inlineEditor {
                     inlineEditor.canvas?.finishEditing()
                     shot.annotations = inlineEditor.annotations(in: box)
