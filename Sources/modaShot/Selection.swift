@@ -59,7 +59,7 @@ final class DisplayCaptureCache {
         windows.removeAll()
     }
     func warm(settings: ScreenshotSettings) {
-        guard settings.freezeScreen, !settings.hideDesktopIcons, CGPreflightScreenCaptureAccess(), cached == nil,
+        guard settings.freezeScreen, CGPreflightScreenCaptureAccess(), cached == nil,
             pendingContent == nil else { return }
         Task { [weak self] in
             guard let self else { return }
@@ -79,9 +79,9 @@ final class DisplayCaptureCache {
     func content(mode: Mode, scope: Scope, shortcut: Shortcut?, scroll: ScrollAxis?,
         settings: ScreenshotSettings) async throws -> SCShareableContent {
         let plan = settings.plan(shortcut)
-        let reusable = mode == .shot && scope != .window && scroll == nil && shortcut != .repeatArea
+        let reusable = mode == .shot && scroll == nil && shortcut != .repeatArea
             && shortcut != .privateShot && (plan?.freeze ?? settings.freezeScreen)
-            && !(plan?.hideIcons ?? settings.hideDesktopIcons)
+            // 桌面图标是否排除只影响过滤器，不影响 shareable content 本身。
         let current = reusable ? snapshot() : []
         if let cached, !current.isEmpty, current == windows { return cached }
         expiry?.cancel()
@@ -133,8 +133,6 @@ final class SelectionSession: ObservableObject {
             let filterChanged = oldValue.includeCursor != shot.includeCursor || oldValue.hideDesktopIcons != shot.hideDesktopIcons
             if filterChanged || oldValue.scroll != shot.scroll {
                 refreshFrames(invalidate: filterChanged)
-            } else if oldValue.windowClear != shot.windowClear || oldValue.windowShadow != shot.windowShadow {
-                prepareWindows()
             }
         }
     }
@@ -198,7 +196,6 @@ final class SelectionSession: ObservableObject {
     }
     private let freezeScreen: Bool
     private var frames: [CGDirectDisplayID: FrozenFrame] = [:]
-    private var windowFrames: [CGWindowID: Task<CGImage?, Never>] = [:]
     private var refresh: Task<Void, Never>?
     var freezes: Bool { (freezeScreen || shot.isPrivate) && mode == .shot && delay == 0 && shot.scroll == nil }
     private var panels: [NSPanel] = []
@@ -207,6 +204,10 @@ final class SelectionSession: ObservableObject {
     private weak var active: SelectionView?
     let completion: (CaptureSource?, Mode, NSScreen?, Int, ShotOptions) -> Void
     private var closed = false
+
+    static func shouldPrepareDisplayFrames(scope: Scope, freezes: Bool) -> Bool {
+        freezes && scope != .window
+    }
 
     init(
         mode: Mode, scope: Scope, content: SCShareableContent, settings: ScreenshotSettings,
@@ -246,7 +247,13 @@ final class SelectionSession: ObservableObject {
         visibleWindows().compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
     }
     func present() async throws {
-        try await prepareFrames(preparePanels: true)
+        if Self.shouldPrepareDisplayFrames(scope: scope, freezes: freezes) {
+            try await prepareFrames(preparePanels: true)
+        } else {
+            // 窗口模式只在确认时通过 desktopIndependentWindow 重新采样。
+            // 跳过整屏冻结，避免启动时等待整屏编码并让窗口先失去原生阴影。
+            buildPanels()
+        }
         try Task.checkCancellation()
         guard !closed else { return }
         if mode.isMovie { NSApp.activate(ignoringOtherApps: true) }
@@ -254,8 +261,10 @@ final class SelectionSession: ObservableObject {
     }
 
     private func prepareFrames(preparePanels: Bool = false) async throws {
-        guard freezes else { return }
-        prepareWindows()
+        guard Self.shouldPrepareDisplayFrames(scope: scope, freezes: freezes) else {
+            if preparePanels { buildPanels() }
+            return
+        }
         let cursor = shot.includeCursor
         try await withThrowingTaskGroup(of: (CGDirectDisplayID, FrozenFrame).self) { group in
             for display in content.displays {
@@ -278,26 +287,8 @@ final class SelectionSession: ObservableObject {
                 frames = captured
             } catch {
                 if preparePanels { discardPanels() }
-                if preparePanels || !Task.isCancelled { clearWindows() }
                 throw error
             }
-        }
-    }
-    private func clearWindows() {
-        for task in windowFrames.values { task.cancel() }
-        windowFrames.removeAll()
-    }
-    private func prepareWindows() {
-        clearWindows()
-        guard freezes, scope == .window, !closed else { return }
-        // 从前到后跳过完全被遮挡的窗口，浮层消失后仍能取到它自己的透明图像。
-        let visible = panels.isEmpty ? nil : Set(Self.visibleWindowIDs())
-        var covered: [CGRect] = []
-        for window in windows {
-            guard visible?.contains(window.windowID) != false else { continue }
-            guard !covered.contains(where: { $0.contains(window.frame) }) else { continue }
-            covered.append(window.frame)
-            windowFrames[window.windowID] = Self.freezeWindow(window, shot: shot)
         }
     }
     static func freezeWindow(_ window: SCWindow, shot: ShotOptions) -> Task<CGImage?, Never> {
@@ -317,10 +308,8 @@ final class SelectionSession: ObservableObject {
         // 临时查看录制或长图选项时保留原帧，实时模式只显示并采集实时画面。
         if invalidate { frames.removeAll() }
         redraw()
-        clearWindows()
         guard freezes else { return }
         if !frames.isEmpty {
-            prepareWindows()
             return
         }
         refresh = Task {
@@ -401,14 +390,8 @@ final class SelectionSession: ObservableObject {
         inspecting = false
         detachEditor()
         active?.suspendArea()
-        let enteringWindow = scope != .window && newScope == .window
         scope = newScope
         if scope != .area { shot.scroll = nil }
-        if newScope != .window {
-            clearWindows()
-        } else if enteringWindow && refresh == nil && !frames.isEmpty {
-            prepareWindows()
-        }
         active?.reset()
     }
     func window(at point: CGPoint) -> SCWindow? {
@@ -423,7 +406,6 @@ final class SelectionSession: ObservableObject {
         closed = true
         active?.installEditor(nil)
         inlineEditor = nil
-        clearWindows()
         refresh?.cancel()
         refresh = nil
         frames.removeAll()
@@ -505,8 +487,7 @@ final class SelectionSession: ObservableObject {
             let frozen = frame(for: view.display)
             let filter = frozen == nil ? SCContentFilter(desktopIndependentWindow: window) : displayFilter(view.display)
             let source = CaptureSource(
-                filter: filter, region: nil,
-                frozen: frozen, windowFrame: windowFrames.removeValue(forKey: window.windowID),
+                filter: filter, region: nil, frozen: frozen,
                 windowBounds: view.selection, window: window)
             close(source: source)
         } else {
