@@ -3,10 +3,13 @@ import SwiftUI
 struct CapturePlan: Codable, Equatable {
     var name = ""
     var scope: Scope = .area
+    var scroll: ScrollAxis?
     var freeze: Bool?
     var cursor: Bool?
     var hideIcons: Bool?
     var instant: Bool?
+
+    var symbol: String { (scope == .area ? scroll?.symbol : nil) ?? scope.symbol }
 
     func title(for key: Shortcut) -> String {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -36,6 +39,13 @@ struct CapturePlanSettings: View {
         Picker(tr("捕捉范围"), selection: $plan.scope) {
             ForEach(Scope.allCases, id: \.self) { Text(tr($0.rawValue)).tag($0) }
         }.pickerStyle(.segmented)
+        .onChange(of: plan.scope) { if plan.scope != .area { plan.scroll = nil } }
+        if plan.scope == .area {
+            Picker(tr("滚动截图"), selection: $plan.scroll) {
+                Text(tr("关闭")).tag(ScrollAxis?.none)
+                ForEach(ScrollAxis.allCases, id: \.self) { Text(tr($0.rawValue)).tag(Optional($0)) }
+            }
+        }
         Picker(tr("截图后"), selection: Binding(
             get: { settings.workflow(key) }, set: { settings.workflows[key.rawValue] = $0 })
         ) {
@@ -56,9 +66,9 @@ struct CapturePlanSettings: View {
                 }.help(settings.saveFolder(key).path)
             }
         }
-        if plan.scope == .area { option(tr("松手截图"), $plan.instant) }
-        option(tr("截图时冻结画面"), $plan.freeze)
-        option(tr("包含鼠标指针"), $plan.cursor)
+        if plan.scope == .area && plan.scroll == nil { option(tr("松手截图"), $plan.instant) }
+        if plan.scroll == nil { option(tr("截图时冻结画面"), $plan.freeze) }
+        if plan.scroll == nil { option(tr("包含鼠标指针"), $plan.cursor) }
         if plan.scope != .window { option(tr("隐藏桌面图标"), $plan.hideIcons) }
         Button(tr("重置方案")) {
             settings.plans[key.rawValue] = nil

@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 import ScreenCaptureKit
 import SwiftUI
 
-enum ScrollAxis: String, CaseIterable {
+enum ScrollAxis: String, CaseIterable, Codable {
     case down = "向下滚动"
     case right = "向右滚动"
     case up = "向上滚动"

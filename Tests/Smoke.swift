@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import Carbon.HIToolbox
+import Combine
 import ScreenCaptureKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -80,14 +81,14 @@ struct Smoke {
         click(window, x: 725, fromTop: 195)
         try check(keys.editing == .window, "无法点按窗口截图快捷键。")
         press(kVK_ANSI_J, "j", flags: [])
-        try check(keys.bindings[.window] == nil && !keys.message.isEmpty, "单独的字母被注册成了全局快捷键。")
+        try check(keys.bindings[.window] == Shortcut.window.standard && !keys.message.isEmpty, "单独的字母被注册成了全局快捷键。")
         press(kVK_ANSI_J, "j")
         guard let assigned = keys.bindings[.window] else { throw ShotError("快捷键录入失败。" + keys.message) }
         try check(assigned.display == "⌃⌥⌘J" && claim(assigned) == nil, "自定义快捷键未生效。")
         try check(GlobalKeys(defaults: defaults).bindings[.window] == assigned, "快捷键未保存。")
         keys.editing = .display
         press(kVK_ANSI_J, "j")
-        try check(keys.bindings[.display] == nil && keys.message.contains(Shortcut.window.title), "重复快捷键未拦截。")
+        try check(keys.bindings[.display] == Shortcut.display.standard && keys.message.contains(Shortcut.window.title), "重复快捷键未拦截。")
         press(kVK_Escape, "", flags: [])
         try check(keys.editing == nil, "取消录入失败。")
         let reserved = KeyCombo(code: UInt32(kVK_ANSI_K), modifiers: assigned.modifiers, name: "K")
@@ -112,7 +113,9 @@ struct Smoke {
         window.select(.recording)
         try await Task.sleep(for: .milliseconds(350))
         try Artwork.write(try await ownSource(window).screenshot(), to: url("recording-settings.png"))
-        guard let plans = menu.item(withTitle: tr("捕捉方案"))?.submenu, plans.items.count == 5 else {
+        guard let plans = menu.item(withTitle: tr("更多捕捉"))?.submenu?.item(withTitle: tr("捕捉方案"))?.submenu,
+            plans.items.count == 5
+        else {
             throw ShotError("缺少捕捉方案菜单。")
         }
         plans.performActionForItem(at: plans.items.count - 1)
@@ -141,7 +144,7 @@ struct Smoke {
         let toolKeys = DrawingTool.allCases.map(\.rawValue) + AnnotationFont.allCases.map(\.rawValue)
         let styleKeys = ArrowShape.allCases.map { $0.rawValue + "箭头" }
         let deliveryKeys = ["隐私截图", "核对遮挡", "搜索截图", "录制缓存", "复制文件路径", "上一张截图", "调整截图范围", "移除中间区域", "批量处理截图…", "复制二维码内容", "文件大小上限"]
-        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色", "长图", "滚动长图", "选择滚动方向", "贴图", "展开标注工具", "收起标注工具", "拖动选择滚动区域　Esc 取消", "↩ 完成 · Esc 取消", "完成　↩", "撤销上次拼接　⌘Z"]
+        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色", "长图", "滚动长图", "选择滚动方向", "贴图", "展开标注工具　E", "收起标注工具　Esc", "滚动截图（向下）　L", "更多捕捉", "帮助", "E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消", "V/A/R/O/T/M 切换工具　⌘Z 撤销　Esc 收起标注　↩ 完成", "拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消", "拖动选择滚动区域　Esc 取消", "↩ 完成 · Esc 取消", "完成　↩", "撤销上次拼接　⌘Z"]
         for key in menuKeys + toolKeys + styleKeys + deliveryKeys + selectionKeys + SettingsPage.allCases.map(\.rawValue) {
             try check(locale.string(key) != key, "缺少英文文案：" + key)
         }
@@ -223,14 +226,35 @@ struct Smoke {
         try check(!review.annotating && model.tool == .select && view.canConfirmDoubleClick(at: view.selection.center),
             "收起标注工具后应恢复选择工具与双击确认。")
         key(view, kVK_ANSI_A, character: "a")
-        try check(review.annotating && model.tool == .arrow, "按绘图快捷键应自动展开标注工具。")
+        try check(!review.annotating && model.tool == .select, "动作态下绘图单键不应直接进入标注态。")
+        key(view, kVK_ANSI_E, character: "e")
+        try check(review.annotating && model.tool == prefs.firstTool, "动作态按 E 应进入内联标注态并选中默认工具。")
+        key(view, kVK_ANSI_L, character: "l")
+        try check(review.annotating && model.tool == .line && results.isEmpty, "标注态按 L 应切直线而非触发滚动长图。")
+        key(view, kVK_ANSI_O, character: "o")
+        try check(review.annotating && model.tool == .oval && results.isEmpty, "标注态按 O 应切椭圆而非触发 OCR。")
+        key(view, kVK_ANSI_P, character: "p")
+        try check(review.annotating && model.tool == .pen && results.isEmpty, "标注态按 P 应切画笔而非触发贴图。")
+        key(view, kVK_ANSI_A, character: "a")
+        try check(review.annotating && model.tool == .arrow, "标注态按 A 应切换为箭头工具。")
         try check(canvas.hitTest(view.selection.center) === canvas && canvas.hitTest(start) == nil,
             "标注层抢占了选区调整点，或无法绘制。")
         drag(canvas, CGPoint(x: 60, y: 45), CGPoint(x: 180, y: 95))
-        try check(model.edits.marks.count == 1 && results.isEmpty, "画箭头时意外结束选区。")
-        model.undo()
-        try check(model.edits.marks.isEmpty && model.canRedo, "选区内撤销失败。")
-        model.undo(true)
+        try check(model.edits.marks.count == 1 && review.hasAnnotations && results.isEmpty, "画箭头时意外结束选区。")
+        // 验证收起标注栏后按 ⌘Z 撤销最后一条标注时，hasAnnotations 与 Session 发布事件同步刷新（驱动 badge 消失）。
+        key(view, kVK_Escape)
+        try check(!review.annotating && model.tool == .select && review.reviewing && results.isEmpty,
+            "标注态首次按 Esc 应先收起标注退回动作态而非退出选区。")
+        var badgeChanges = 0
+        let badgeSub = review.objectWillChange.sink { badgeChanges += 1 }
+        key(view, kVK_ANSI_Z, flags: .command, character: "z")
+        try check(model.edits.marks.isEmpty && !review.hasAnnotations && badgeChanges > 0,
+            "收起标注栏后按 ⌘Z 撤销最后一条标注，未即时刷新 hasAnnotations 与 badge。")
+        badgeChanges = 0
+        key(view, kVK_ANSI_Z, flags: [.command, .shift], character: "z")
+        try check(model.edits.marks.count == 1 && review.hasAnnotations && badgeChanges > 0,
+            "收起标注栏后重做标注未恢复 hasAnnotations 与 badge。")
+        badgeSub.cancel()
         let firstArea = view.selection
         for code in [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow] {
             key(view, code, flags: .option)
@@ -242,6 +266,10 @@ struct Smoke {
         try check(review.inspecting, "未进入取色模式。")
         key(view, kVK_Escape)
         try check(!review.inspecting && review.reviewing && model.edits.marks.count == 1, "退出取色丢失标注。")
+        key(view, kVK_Tab)
+        try check(review.scope == .window && review.inlineEditor == nil, "Tab 未切换到窗口模式。")
+        key(view, kVK_Tab)
+        try check(review.scope == .area && view.selection == firstArea && review.inlineEditor === model, "Tab 切回区域丢失了选区或标注。")
         key(view, kVK_Space)
         try check(review.scope == .window && review.inlineEditor == nil, "窗口模式不应显示区域标注。")
         key(view, kVK_Space)
@@ -259,9 +287,9 @@ struct Smoke {
         review.select(.area)
         model.undo(true)
         try check(model.edits.marks.count == 1, "切换全屏后无法重做。")
+        review.setAnnotating(true)
         key(view, kVK_Escape)
-        try check(review.reviewing && results.isEmpty && model.tool == .select, "退出标注工具时意外取消了截图。")
-        review.setAnnotating(false)
+        try check(!review.annotating && review.reviewing && results.isEmpty && model.tool == .select, "退出标注态时意外取消了截图。")
         drag(view, .zero, CGPoint(x: 1, y: 1))
         try check(view.selection == firstArea, "误点选区外部清空了选区。")
         let other = SelectionView(session: review, display: display, screen: screen)
@@ -373,17 +401,39 @@ struct Smoke {
         drag(scrollView, start, end)
         scrollPicker.setAnnotating(true)
         scrollPicker.inlineEditor?.put(Mark(tool: .rect, a: start, b: end, ink: Ink(.rect)))
-        scrollPicker.startScroll(.down)
+        // 验证分层 Esc：标注态首次按 Esc 收起标注，动作态按 L 立即触发滚动长图。
+        key(scrollView, kVK_Escape)
+        try check(!scrollPicker.annotating && scrollResult == nil, "标注态按 Esc 应先退回动作态。")
+        key(scrollView, kVK_ANSI_L, character: "l")
         try check(liveCaptureTriggered > 0 && !scrollPicker.annotating && scrollPicker.inlineEditor == nil
             && scrollResult?.1.scroll == .down && scrollResult?.1.annotations == nil
             && scrollResult?.0?.frozen == nil && scrollResult?.0?.region == scrollView.selection.integral,
-            "选区后触发滚动长图未清理标注、隐藏窗口或解除冻结帧。")
-        let modeSession = SelectionSession(
-            mode: .shot, scope: .window, content: content, settings: ScreenshotSettings(defaults: defaults)
-        ) { _, _, _, _, _ in }
-        modeSession.selectCaptureMode(.shot, scroll: .down)
-        try check(modeSession.scope == .area && modeSession.mode == .shot && modeSession.shot.scroll == .down,
-            "切换到长图模式应自动切至区域并默认向下滚动。")
+            "动作态按 L 触发滚动长图未清理标注、隐藏窗口或解除冻结帧。")
+        // 验证二次 Esc：标注态 Esc -> 动作态，再按 Esc -> 退出选区。
+        let (escSession, escView) = picker()
+        drag(escView, start, end)
+        let beforeEsc = results.count
+        key(escView, kVK_ANSI_E, character: "e")
+        try check(escSession.annotating, "按 E 未进入标注态。")
+        key(escView, kVK_Escape)
+        try check(!escSession.annotating && results.count == beforeEsc, "标注态首次 Esc 应仅收起标注。")
+        key(escView, kVK_Escape)
+        try check(results.count == beforeEsc + 1 && results.last?.0 == nil, "动作态再次按 Esc 未退出选区。")
+        // 验证 selectCaptureMode 在录制态与滚动长图互切时不触发多余的冻结帧任务。
+        do {
+            let modeSession = SelectionSession(
+                mode: .video, scope: .window, content: content, settings: ScreenshotSettings(defaults: defaults)
+            ) { _, _, _, _, _ in }
+            try await modeSession.present()
+            defer { modeSession.abandon() }
+            modeSession.selectCaptureMode(.shot, scroll: .down)
+            try check(modeSession.scope == .area && modeSession.mode == .shot && modeSession.shot.scroll == .down
+                && modeSession.freezeTaskCount == 0,
+                "从录制态切到长图模式应自动切至区域且不创建多余冻结帧任务。")
+            modeSession.selectCaptureMode(.video)
+            try check(modeSession.mode == .video && modeSession.shot.scroll == nil && modeSession.freezeTaskCount == 0,
+                "从长图切回录制模式不应创建多余冻结帧任务。")
+        }
         prefs.freezeScreen = false
         prefs.instantShot = true
         let multiple = SelectionSession(mode: .shot, scope: .area, content: content, settings: prefs, multiArea: true) {
@@ -642,13 +692,16 @@ struct Smoke {
         studio.showStart()
         let starters = NSApp.windows.filter { $0 is StartWindow && $0.isVisible }
         try check(starters.count == 1, "启动窗口未显示或重复打开。")
-        try check(menu.item(withTitle: tr("modaShot 官网")) != nil && menu.item(withTitle: tr("GitHub 仓库")) != nil,
+        guard let helpMenu = menu.item(withTitle: tr("帮助"))?.submenu else {
+            throw ShotError("菜单栏缺少帮助子菜单。")
+        }
+        try check(helpMenu.item(withTitle: tr("modaShot 官网")) != nil && helpMenu.item(withTitle: tr("GitHub 仓库")) != nil,
                   "菜单栏缺少官网或 GitHub 入口。")
         try await Task.sleep(for: .milliseconds(250))
         try Artwork.write(try await ownSource(starters[0]).screenshot(), to: url("start.png"))
-        let updateIndex = menu.indexOfItem(withTitle: tr("检测更新"))
+        let updateIndex = helpMenu.indexOfItem(withTitle: tr("检测更新"))
         try check(updateIndex >= 0, "菜单栏缺少检测更新。")
-        menu.performActionForItem(at: updateIndex)
+        helpMenu.performActionForItem(at: updateIndex)
         try check(prefs.page == .updates && !starters[0].isVisible && NSApp.modalWindow == nil, "未进入应用内更新。")
         let center = UpdateCenter()
         var cancelled = false

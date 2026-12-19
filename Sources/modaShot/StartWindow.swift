@@ -64,9 +64,11 @@ private struct StartView: View {
             }
             VStack(spacing: 2) {
                 action(.screenshot, "rectangle.dashed")
-                action(.multiArea, "rectangle.stack.badge.plus")
                 action(.window, "macwindow")
                 action(.display, "display")
+                action(.scroll, ScrollAxis.down.symbol)
+                action(.captureText, "text.viewfinder")
+                action(.multiArea, "rectangle.stack.badge.plus")
                 action(.privateShot, "lock.shield")
                 Divider().padding(.vertical, 4)
                 action(.gif, "livephoto")

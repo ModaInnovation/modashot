@@ -250,10 +250,15 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        func item(_ name: String, _ sf: String, _ key: Shortcut? = nil, _ action: @escaping () -> Void) {
+        func add(_ target: NSMenu, _ name: String, _ sf: String, _ key: Shortcut? = nil, _ action: @escaping () -> Void) -> MenuAction {
             let binding = key.map(keys.hint) ?? ""
             let suffix = binding.isEmpty ? "" : "　　 " + binding
-            menu.addItem(MenuAction(name + suffix, sf, action: action))
+            let entry = MenuAction(name + suffix, sf, action: action)
+            target.addItem(entry)
+            return entry
+        }
+        func item(_ name: String, _ sf: String, _ key: Shortcut? = nil, _ action: @escaping () -> Void) {
+            _ = add(menu, name, sf, key, action)
         }
         if let recorder {
             item(tr("停止录制　") + durationText(recorder.seconds), "stop.circle", .stop) { recorder.stop() }
@@ -269,16 +274,26 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             return
         }
         item(tr("区域截图"), "rectangle.dashed", .screenshot) { self.begin(.shot) }
-        item(Shortcut.multiArea.title, "rectangle.stack.badge.plus", .multiArea) { self.handle(.multiArea) }
-        item(tr("隐私截图"), "lock.shield", .privateShot) { self.handle(.privateShot) }
-        item(Shortcut.captureText.title, "text.viewfinder", .captureText) { self.handle(.captureText) }
-        item(Shortcut.pinArea.title, "pin", .pinArea) { self.handle(.pinArea) }
-        for axis in ScrollAxis.allCases {
-            item(tr(axis.rawValue + "截图"), axis.symbol) { self.begin(.shot, scroll: axis) }
-        }
-        item(tr("重复上次选区"), "repeat", .repeatArea) { self.handle(.repeatArea) }
         item(tr("窗口截图"), "macwindow", .window) { self.begin(.shot, scope: .window) }
         item(tr("全屏截图"), "display", .display) { self.begin(.shot, scope: .display) }
+        let scrollItem = add(menu, Shortcut.scroll.title, ScrollAxis.down.symbol, .scroll) { self.begin(.shot, scroll: .down) }
+        let scrollMenu = NSMenu()
+        for axis in [ScrollAxis.down, .up, .left, .right] {
+            scrollMenu.addItem(MenuAction(tr(axis.rawValue), axis.symbol) { self.begin(.shot, scroll: axis) })
+        }
+        scrollItem.submenu = scrollMenu
+        item(Shortcut.captureText.title, "text.viewfinder", .captureText) { self.handle(.captureText) }
+        item(Shortcut.pinArea.title, "pin", .pinArea) { self.handle(.pinArea) }
+        menu.addItem(.separator())
+        item(tr("录 GIF"), Mode.gif.symbol, .gif) { self.begin(.gif) }
+        item(tr("录视频"), Mode.video.symbol, .movie) { self.begin(.video) }
+        menu.addItem(.separator())
+        let more = NSMenuItem(title: tr("更多捕捉"), action: nil, keyEquivalent: "")
+        more.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)
+        let moreMenu = NSMenu()
+        _ = add(moreMenu, Shortcut.multiArea.title, "rectangle.stack.badge.plus", .multiArea) { self.handle(.multiArea) }
+        _ = add(moreMenu, tr("隐私截图"), "lock.shield", .privateShot) { self.handle(.privateShot) }
+        _ = add(moreMenu, tr("重复上次选区"), "repeat", .repeatArea) { self.handle(.repeatArea) }
         let plans = NSMenuItem(title: tr("捕捉方案"), action: nil, keyEquivalent: "")
         plans.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
         let planMenu = NSMenu()
@@ -286,7 +301,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             guard let plan = settings.plan(key) else { continue }
             let hint = keys.hint(key)
             let title = plan.title(for: key) + (hint.isEmpty ? "" : "　　 " + hint)
-            planMenu.addItem(MenuAction(title, plan.scope.symbol) { self.handle(key) })
+            planMenu.addItem(MenuAction(title, plan.symbol) { self.handle(key) })
         }
         planMenu.addItem(.separator())
         planMenu.addItem(MenuAction(tr("编辑捕捉方案…"), "gearshape") {
@@ -294,15 +309,14 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             self.showShortcuts()
         })
         plans.submenu = planMenu
-        menu.addItem(plans)
-        menu.addItem(.separator())
-        item(tr("录 GIF"), Mode.gif.symbol, .gif) { self.begin(.gif) }
-        item(tr("录视频"), Mode.video.symbol, .movie) { self.begin(.video) }
-        item(tr("转换 GIF 或 MP4…"), "arrow.triangle.2.circlepath", nil, convertMovie)
-        menu.addItem(.separator())
-        item(tr("打开图片…"), "folder", nil, openFile)
-        item(tr("双图对比…"), "rectangle.split.2x1", nil, chooseComparison)
-        item(tr("标注剪贴板图片"), "clipboard", nil, paste)
+        moreMenu.addItem(plans)
+        moreMenu.addItem(.separator())
+        _ = add(moreMenu, tr("打开图片…"), "folder", nil, openFile)
+        _ = add(moreMenu, tr("标注剪贴板图片"), "clipboard", nil, paste)
+        _ = add(moreMenu, tr("双图对比…"), "rectangle.split.2x1", nil, chooseComparison)
+        _ = add(moreMenu, tr("转换 GIF 或 MP4…"), "arrow.triangle.2.circlepath", nil, convertMovie)
+        more.submenu = moreMenu
+        menu.addItem(more)
         if !previews.isEmpty || clipPreview != nil { item(tr("关闭全部浮窗"), "xmark.circle", nil, closePreviews) }
         let after = NSMenuItem(title: tr("截图后"), action: nil, keyEquivalent: "")
         after.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: nil)
@@ -346,11 +360,17 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         preferences.keyEquivalent = ","
         menu.addItem(preferences)
         item(tr("快捷键…"), "keyboard", nil, showShortcuts)
+        let help = NSMenuItem(title: tr("帮助"), action: nil, keyEquivalent: "")
+        help.image = NSImage(systemSymbolName: "questionmark.circle", accessibilityDescription: nil)
+        let helpMenu = NSMenu()
+        _ = add(helpMenu, tr("使用帮助"), "questionmark.circle", nil, shortcuts)
         let updateTitle = UpdateCenter.shared.availableVersion.map { tr("更新至 %@…", $0) } ?? tr("检测更新")
-        item(updateTitle, "arrow.triangle.2.circlepath", nil, showUpdates)
-        item(tr("使用帮助"), "questionmark.circle", nil, shortcuts)
-        item(tr("modaShot 官网"), "globe") { NSWorkspace.shared.open(ProductLinks.website) }
-        item(tr("GitHub 仓库"), "arrow.up.right.square") { NSWorkspace.shared.open(ProductLinks.repository) }
+        _ = add(helpMenu, updateTitle, "arrow.triangle.2.circlepath", nil, showUpdates)
+        helpMenu.addItem(.separator())
+        _ = add(helpMenu, tr("modaShot 官网"), "globe") { NSWorkspace.shared.open(ProductLinks.website) }
+        _ = add(helpMenu, tr("GitHub 仓库"), "arrow.up.right.square") { NSWorkspace.shared.open(ProductLinks.repository) }
+        help.submenu = helpMenu
+        menu.addItem(help)
         menu.addItem(.separator())
         item(tr("退出 modaShot"), "power") { NSApp.terminate(nil) }
     }
@@ -430,6 +450,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         case .repeatArea, .quickCopy, .quickEdit, .quickSave: begin(.shot, shortcut: key)
         case .window: begin(.shot, scope: .window)
         case .display: begin(.shot, scope: .display)
+        case .scroll: begin(.shot, scroll: .down)
         case .gif: begin(.gif)
         case .movie: begin(.video)
         case .editLast, .copyLast, .reframeLast:
@@ -463,9 +484,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             key.title + "　" + (keys.bindings[key] == nil ? tr("未设置") : keys.hint(key))
         }.joined(separator: "\n")
         let text =
-            [keySummary, selectionHelp, tr("空格切换窗口，回车确认，Esc 取消。"),
+            [keySummary, selectionHelp, tr("空格/Tab 切换窗口，回车确认，Esc 取消。"),
              tr("⌥ 方向键扩展选区，加按 ⇧ 收缩。冻结画面按 Z 取色，C 复制 HEX，⇧C 复制 RGB。"),
-             SelectionCommand.allCases.map { $0.key.uppercased() + " " + $0.title }.joined(separator: "　"),
+             ([tr("E 标注　L 滚动截图")] + SelectionCommand.allCases.map { $0.key.uppercased() + " " + $0.title })
+                .joined(separator: "　"),
              DrawingTool.allCases.map { $0.key.uppercased() + " " + tr($0.rawValue) }.joined(separator: "　")]
             .joined(separator: "\n\n")
         alert.informativeText = text
@@ -999,6 +1021,7 @@ extension Studio {
     func begin(_ mode: Mode, scope: Scope = .area, shortcut: Shortcut? = nil, scroll: ScrollAxis? = nil) {
         let plan = settings.plan(shortcut)
         let scope = plan?.scope ?? scope
+        let scroll = scroll ?? (scope == .area ? plan?.scroll : nil)
         if privacyWindow != nil { showPrivacyWindow(); return }
         guard loading == nil, selection == nil, recorder == nil, NSApp.modalWindow == nil else {
             NSSound.beep()

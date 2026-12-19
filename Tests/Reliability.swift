@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Carbon.HIToolbox
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -13,6 +14,8 @@ extension Smoke {
             && defaults.integer(forKey: ScreenshotSettings.defaultsSchemaVersionKey) == ScreenshotSettings.currentDefaultsSchemaVersion,
             "新安装默认值或迁移版本号错误。")
         try checkDefaultsMigration()
+        try checkShortcutDefaultsAndMigration()
+        try checkSlimMenuAndStartWindow()
         settings.privateKeywords = "internal.example\nProject Phoenix"
         let rules = ScreenshotSettings(defaults: defaults).privateKeywords
         let samples = ["hello@example.com", "182 0000 0000", "10.2.3.4", "/Users/test/Documents/",
@@ -123,6 +126,126 @@ extension Smoke {
         customDefaults.set(try JSONEncoder().encode(ScreenshotAction.file), forKey: "screenshotWorkflow")
         let customMigrated = ScreenshotSettings(defaults: customDefaults)
         try check(!customMigrated.instantShot && customMigrated.action == .file, "迁移误覆盖了用户自定义交付动作。")
+    }
+
+    @MainActor static func checkShortcutDefaultsAndMigration() throws {
+        // 1. 断言全部默认全局快捷键符合 ⌃⇧ 统一语义方案且两两零冲突。
+        let mods = UInt32(controlKey | shiftKey)
+        let expected: [Shortcut: (Int, String)] = [
+            .screenshot: (kVK_ANSI_A, "A"),
+            .window: (kVK_ANSI_W, "W"),
+            .display: (kVK_ANSI_F, "F"),
+            .scroll: (kVK_ANSI_L, "L"),
+            .captureText: (kVK_ANSI_O, "O"),
+            .pinArea: (kVK_ANSI_P, "P"),
+            .gif: (kVK_ANSI_G, "G"),
+            .movie: (kVK_ANSI_V, "V"),
+            .stop: (kVK_ANSI_S, "S"),
+            .pause: (kVK_Space, "空格"),
+        ]
+        var seen = Set<UInt32>()
+        for shortcut in Shortcut.allCases {
+            if let (code, name) = expected[shortcut] {
+                guard let combo = shortcut.standard else {
+                    throw ShotError("缺少默认快捷键：\(shortcut.rawValue)")
+                }
+                try check(combo.code == UInt32(code) && combo.modifiers == mods && combo.name == name,
+                    "默认快捷键不符合 ⌃⇧ 统一方案：\(shortcut.rawValue) -> \(combo.display)")
+                try check(seen.insert(combo.id).inserted, "默认快捷键存在冲突：\(combo.display)")
+            } else {
+                try check(shortcut.standard == nil, "低频槽位应默认留空：\(shortcut.rawValue)")
+            }
+        }
+        try check(seen.count == expected.count && GlobalKeys.standard.count == expected.count,
+            "默认全局快捷键数量与预期不一致。")
+
+        // 2. 验证 .scroll 编解码兼容、缺失 .scroll / 含未知键的老 JSON 安全解码，以及 CapturePlan.scroll 兼容。
+        let roundTrip = try JSONEncoder().encode(GlobalKeys.standard)
+        let decoded = GlobalKeys.decodeBindings(from: roundTrip)
+        try check(decoded?[.scroll] == Shortcut.scroll.standard && decoded?.count == expected.count,
+            ".scroll 快捷键编解码失败。")
+        let legacyArrayJSON = Data("""
+        ["screenshot",{"code":0,"modifiers":6144,"name":"A"},"removedLegacySlot",{"code":1,"modifiers":6144,"name":"S"}]
+        """.utf8)
+        let decodedLegacyArray = GlobalKeys.decodeBindings(from: legacyArrayJSON)
+        try check(decodedLegacyArray?.count == 1 && decodedLegacyArray?[.screenshot]?.name == "A"
+            && decodedLegacyArray?[.scroll] == nil, "缺失 .scroll 或含旧键名数组 JSON 解码失败。")
+        let legacyObjectJSON = Data("""
+        {"screenshot":{"code":0,"modifiers":6144,"name":"A"},"unknownKey":{"code":2,"modifiers":6144,"name":"D"}}
+        """.utf8)
+        let decodedLegacyObject = GlobalKeys.decodeBindings(from: legacyObjectJSON)
+        try check(decodedLegacyObject?.count == 1 && decodedLegacyObject?[.screenshot]?.name == "A",
+            "字典对象格式旧快捷键 JSON 解码失败。")
+        let oldPlanJSON = Data("""
+        {"name":"Quick","scope":"区域","instant":false}
+        """.utf8)
+        let decodedOldPlan = try JSONDecoder().decode(CapturePlan.self, from: oldPlanJSON)
+        try check(decodedOldPlan.name == "Quick" && decodedOldPlan.scope == .area && decodedOldPlan.scroll == nil,
+            "缺少 scroll 字段的旧 CapturePlan 解码失败。")
+        let scrollPlan = CapturePlan(name: "Long", scope: .area, scroll: .down)
+        let decodedScrollPlan = try JSONDecoder().decode(CapturePlan.self, from: JSONEncoder().encode(scrollPlan))
+        try check(decodedScrollPlan == scrollPlan && decodedScrollPlan.symbol == ScrollAxis.down.symbol,
+            "带 scroll 的 CapturePlan 编解码失败。")
+
+        // 3. 验证 defaultsSchemaVersion 1 -> 2 一次性迁移：刷新旧热键、不重跑 v0->v1，且升级后用户自定义不再被覆盖。
+        let suite = "modaShot.migration.v2." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(1, forKey: ScreenshotSettings.defaultsSchemaVersionKey)
+        defaults.set(true, forKey: "instantShot")
+        let oldBindings: [Shortcut: KeyCombo] = [
+            .screenshot: KeyCombo(code: UInt32(kVK_ANSI_A), modifiers: UInt32(controlKey | optionKey), name: "A"),
+            .pause: KeyCombo(code: UInt32(kVK_ANSI_P), modifiers: UInt32(controlKey | optionKey), name: "P"),
+        ]
+        defaults.set(try JSONEncoder().encode(oldBindings), forKey: GlobalKeys.storageKey)
+        let migratedKeys = GlobalKeys(defaults: defaults)
+        let migratedSettings = ScreenshotSettings(defaults: defaults)
+        try check(defaults.integer(forKey: ScreenshotSettings.defaultsSchemaVersionKey) == 2,
+            "迁移后 defaultsSchemaVersion 未写回 2。")
+        try check(migratedKeys.bindings == GlobalKeys.standard,
+            "version 1 -> 2 未刷新为统一 ⌃⇧ 默认热键。")
+        try check(migratedSettings.instantShot, "version 1 -> 2 迁移不应重跑 v0 -> v1 覆盖用户偏好。")
+        var custom = migratedKeys.bindings
+        let customScroll = KeyCombo(code: UInt32(kVK_ANSI_J), modifiers: UInt32(controlKey | optionKey | cmdKey), name: "J")
+        custom[.scroll] = customScroll
+        custom[.gif] = nil
+        defaults.set(try JSONEncoder().encode(custom), forKey: GlobalKeys.storageKey)
+        let reloadedKeys = GlobalKeys(defaults: defaults)
+        try check(reloadedKeys.bindings[.scroll] == customScroll && reloadedKeys.bindings[.gif] == nil,
+            "升级至 version 2 后，用户自定义热键被二次迁移覆盖。")
+        print("默认全局快捷键零冲突、.scroll 编解码兼容与 version 1 -> 2 一次性迁移通过")
+    }
+
+    @MainActor static func checkSlimMenuAndStartWindow() throws {
+        let suite = "modaShot.menu." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let studio = Studio(defaults: defaults)
+        let menu = NSMenu()
+        studio.menuNeedsUpdate(menu)
+        let topLevel = menu.items.filter { !$0.isSeparatorItem }
+        try check(topLevel.count <= 15, "一级菜单未瘦身至 15 项以内，当前 \(topLevel.count) 项。")
+        guard let scrollItem = topLevel.first(where: { $0.title.hasPrefix(Shortcut.scroll.title) }),
+            scrollItem.action != nil,
+            let scrollMenu = scrollItem.submenu,
+            scrollMenu.items.count == 4
+        else { throw ShotError("滚动截图未合并为可点主项 + 4 方向子菜单。") }
+        guard let moreMenu = topLevel.first(where: { $0.title == tr("更多捕捉") })?.submenu else {
+            throw ShotError("缺少「更多捕捉」子菜单。")
+        }
+        let moreTitles = moreMenu.items.map(\.title)
+        for required in [Shortcut.multiArea.title, tr("隐私截图"), tr("重复上次选区"), tr("捕捉方案"),
+            tr("打开图片…"), tr("标注剪贴板图片"), tr("双图对比…"), tr("转换 GIF 或 MP4…")]
+        {
+            try check(moreTitles.contains(where: { $0.hasPrefix(required) }), "「更多捕捉」缺少项：\(required)")
+        }
+        guard let helpMenu = topLevel.first(where: { $0.title == tr("帮助") })?.submenu else {
+            throw ShotError("缺少「帮助」子菜单。")
+        }
+        try check(helpMenu.item(withTitle: tr("modaShot 官网")) != nil
+            && helpMenu.item(withTitle: tr("GitHub 仓库")) != nil
+            && helpMenu.item(withTitle: tr("检测更新")) != nil, "「帮助」子菜单缺少官网、GitHub 或检测更新。")
+        print("菜单栏瘦身与滚动/更多捕捉/帮助子菜单结构通过")
     }
 
     @MainActor static func checkStoredPreviews(_ source: CGImage) async throws {

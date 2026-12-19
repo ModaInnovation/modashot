@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 import SwiftUI
 
 enum Shortcut: String, CaseIterable, Codable {
-    case screenshot, window, display, gif, movie, pause, stop, repeatArea, quickCopy, quickEdit, quickSave
+    case screenshot, window, display, scroll, gif, movie, pause, stop, repeatArea, quickCopy, quickEdit, quickSave
     case editLast, copyLast, reframeLast, privateShot, captureText, pinArea, multiArea
 
     var title: String {
@@ -11,6 +11,7 @@ enum Shortcut: String, CaseIterable, Codable {
         case .screenshot: tr("区域截图")
         case .window: tr("窗口截图")
         case .display: tr("全屏截图")
+        case .scroll: tr("滚动截图")
         case .gif: tr("录 GIF")
         case .movie: tr("录视频")
         case .pause: tr("暂停或继续")
@@ -35,14 +36,19 @@ enum Shortcut: String, CaseIterable, Codable {
         let key: (Int, String)
         switch self {
         case .screenshot: key = (kVK_ANSI_A, "A")
+        case .window: key = (kVK_ANSI_W, "W")
+        case .display: key = (kVK_ANSI_F, "F")
+        case .scroll: key = (kVK_ANSI_L, "L")
+        case .captureText: key = (kVK_ANSI_O, "O")
+        case .pinArea: key = (kVK_ANSI_P, "P")
         case .gif: key = (kVK_ANSI_G, "G")
         case .movie: key = (kVK_ANSI_V, "V")
-        case .pause: key = (kVK_ANSI_P, "P")
         case .stop: key = (kVK_ANSI_S, "S")
-        case .window, .display, .repeatArea, .quickCopy, .quickEdit, .quickSave, .editLast, .copyLast, .reframeLast,
-            .privateShot, .captureText, .pinArea, .multiArea: return nil
+        case .pause: key = (kVK_Space, "空格")
+        case .repeatArea, .quickCopy, .quickEdit, .quickSave, .editLast, .copyLast, .reframeLast,
+            .privateShot, .multiArea: return nil
         }
-        return KeyCombo(code: UInt32(key.0), modifiers: UInt32(controlKey | optionKey), name: key.1)
+        return KeyCombo(code: UInt32(key.0), modifiers: UInt32(controlKey | shiftKey), name: key.1)
     }
 }
 
@@ -143,16 +149,48 @@ final class GlobalKeys: ObservableObject {
     var activeTemporaryKeyCodes: Set<UInt32> { Set(temporaryRegistrations.values.map(\.code)) }
     var temporaryRegistrationCount: Int { temporaryRegistrations.count }
 
-    private static var standard: [Shortcut: KeyCombo] {
+    static let storageKey = "globalShortcuts"
+
+    static var standard: [Shortcut: KeyCombo] {
         var map: [Shortcut: KeyCombo] = [:]
         for shortcut in Shortcut.allCases { map[shortcut] = shortcut.standard }
         return map
     }
 
+    // 兼容旧配置缺失 .scroll 或含已移除键名，以及字典对象格式 JSON。
+    static func decodeBindings(from data: Data) -> [Shortcut: KeyCombo]? {
+        let decoder = JSONDecoder()
+        if let decoded = try? decoder.decode([Shortcut: KeyCombo].self, from: data) {
+            return decoded
+        }
+        if let object = try? decoder.decode([String: KeyCombo].self, from: data) {
+            var map: [Shortcut: KeyCombo] = [:]
+            for (raw, combo) in object {
+                if let key = Shortcut(rawValue: raw) { map[key] = combo }
+            }
+            return map
+        }
+        if let rawArray = try? JSONSerialization.jsonObject(with: data) as? [Any], rawArray.count.isMultiple(of: 2) {
+            var map: [Shortcut: KeyCombo] = [:]
+            for index in stride(from: 0, to: rawArray.count, by: 2) {
+                guard let raw = rawArray[index] as? String,
+                    let key = Shortcut(rawValue: raw),
+                    JSONSerialization.isValidJSONObject(rawArray[index + 1]),
+                    let entry = try? JSONSerialization.data(withJSONObject: rawArray[index + 1]),
+                    let combo = try? decoder.decode(KeyCombo.self, from: entry)
+                else { continue }
+                map[key] = combo
+            }
+            return map
+        }
+        return nil
+    }
+
     init(defaults: UserDefaults) {
         self.defaults = defaults
-        if let data = defaults.data(forKey: "globalShortcuts"),
-            let stored = try? JSONDecoder().decode([Shortcut: KeyCombo].self, from: data)
+        ScreenshotSettings.migrateDefaultsIfNeeded(defaults)
+        if let data = defaults.data(forKey: Self.storageKey),
+            let stored = Self.decodeBindings(from: data)
         {
             bindings = stored
         } else {
@@ -327,7 +365,7 @@ final class GlobalKeys: ObservableObject {
         }
         registrations.merge(pending) { old, _ in old }
         bindings = updated
-        defaults.set(try? JSONEncoder().encode(updated), forKey: "globalShortcuts")
+        defaults.set(try? JSONEncoder().encode(updated), forKey: Self.storageKey)
         refresh()
         cancel()
     }
@@ -364,6 +402,8 @@ struct ShortcutPreferences: View {
                 row(.window, "macwindow")
                 SettingsDivider()
                 row(.display, "display")
+                SettingsDivider()
+                row(.scroll, ScrollAxis.down.symbol)
                 SettingsDivider()
                 row(.repeatArea, "repeat")
                 SettingsDivider()
@@ -403,7 +443,7 @@ struct ShortcutPreferences: View {
                         CapturePlanSettings(settings: settings, key: key, plan: Binding(
                             get: { settings.plans[key.rawValue] ?? CapturePlan() },
                             set: { settings.plans[key.rawValue] = $0 }))
-                    } label: { row(key, settings.plan(key)?.scope.symbol ?? "rectangle.dashed") }
+                    } label: { row(key, settings.plan(key)?.symbol ?? "rectangle.dashed") }
                     .id(key)
                     if key != Shortcut.plans.last { SettingsDivider() }
                 }

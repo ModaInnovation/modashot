@@ -3,6 +3,7 @@
 "Capture Area" = "区域截图";
 "Capture Window" = "窗口截图";
 "Capture Screen" = "全屏截图";
+"Capture Scrolling Area" = "滚动截图";
 "Capture Multiple Areas" = "连续框选";
 "Private Capture" = "隐私截图";
 "Copy Text" = "框选复制文字";
