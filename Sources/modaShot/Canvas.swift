@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -92,6 +93,7 @@ final class EditorModel: ObservableObject {
     @Published var format: UTType = .png
     @Published private var presets: [String: Ink] = [:]
     let settings: ScreenshotSettings?
+    var pasteboard: NSPasteboard = .general
     var sourceScale: CGFloat = 1
     private var previous: [Edits] = [], next: [Edits] = []
     private var continuous = false
@@ -131,6 +133,7 @@ final class EditorModel: ObservableObject {
     var ink: Ink { selected?.ink ?? newInk }
     var canUndo: Bool { !previous.isEmpty }
     var canRedo: Bool { !next.isEmpty }
+    var isCropping: Bool { cropping != nil || tool == .crop }
     var scale: CGFloat { zoom > 0 ? zoom : fitted }
     func setZoom(_ factor: CGFloat) { zoom = factor == 0 ? 0 : min(6, max(0.03, factor)) }
     func notify(_ text: String) {
@@ -213,6 +216,42 @@ final class EditorModel: ObservableObject {
         }
         replace(state)
     }
+    @discardableResult
+    func adjustStyleSize(by direction: CGFloat) -> Bool {
+        let tool = activeTool
+        guard tool != .select, tool != .crop else { return false }
+        let sign: CGFloat = direction < 0 ? -1 : 1
+        var updated = ink
+        let value: CGFloat
+        let label: String
+        if [.text, .number].contains(tool) {
+            value = min(64, max(10, (updated.fontSize + sign * 2).rounded()))
+            updated.fontSize = value
+            label = tool == .number ? tr("直径") : tr("字号")
+        } else {
+            let range: ClosedRange<CGFloat> = tool == .mosaic ? 3...40 : 1...(tool == .marker ? 36 : 14)
+            let step: CGFloat = (tool == .mosaic || tool == .marker) ? 2 : 1
+            value = min(range.upperBound, max(range.lowerBound, (updated.width + sign * step).rounded()))
+            updated.width = value
+            label = tool == .mosaic ? tr("马赛克大小") : tr("粗细")
+        }
+        if updated != ink { updateInk(updated) }
+        notify("\(label) \(Int(value)) px")
+        return true
+    }
+    @discardableResult
+    func duplicateSelected() -> Bool {
+        guard let mark = selected else { return false }
+        let step = max(12, (20 * artwork.unit).rounded())
+        let bounds = edits.crop
+        var copy = mark.moved(step, step)
+        let box = copy.bounds(artwork.unit)
+        let dx = max(bounds.minX - box.minX, min(0, bounds.maxX - box.maxX))
+        let dy = max(bounds.minY - box.minY, min(0, bounds.maxY - box.maxY))
+        if dx != 0 || dy != 0 { copy = copy.moved(dx, dy) }
+        put(copy)
+        return true
+    }
     func delete() {
         if let selection, selected != nil {
             var state = edits
@@ -253,6 +292,9 @@ final class DrawingView: NSView, NSTextFieldDelegate {
     private var boxDrag: BoxDrag?
     private var originalBox: CGRect?
     var isEditingText: Bool { editing != nil }
+    var isTextInputActive: Bool {
+        isEditingText || MainWindow.isTextResponder(window?.firstResponder)
+    }
     private var editing: (field: NSTextField, point: CGPoint, index: Int?)?
     private var cachedTool: DrawingTool?
     private let mosaicCache = NSCache<NSString, CGImage>()
@@ -539,7 +581,7 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         }
         if let crop = model.cropping, crop.width < 2 || crop.height < 2 { model.cropping = nil }
     }
-    private func beginText(at point: CGPoint, index: Int?) {
+    func beginText(at point: CGPoint, index: Int?) {
         let input = NSTextField(string: index.map { model.edits.marks[$0].text } ?? "")
         let ink = index.map { model.edits.marks[$0].ink } ?? model.newInk
         input.font = ink.font.font(size: 17, bold: ink.bold)
@@ -599,6 +641,31 @@ final class DrawingView: NSView, NSTextFieldDelegate {
             refresh()
         }
     }
+    @discardableResult
+    func handleEditorKey(_ event: NSEvent) -> Bool {
+        guard capture == nil, !isTextInputActive else { return false }
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let code = Int(event.keyCode)
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        let canCopyAndClose = !model.isCropping && !model.reporting && model.rangeAction == nil && window?.attachedSheet == nil
+        if mods == .command {
+            if code == kVK_ANSI_D || key == "d" { _ = model.duplicateSelected(); return true }
+            if (code == kVK_Return || code == kVK_ANSI_KeypadEnter) && !event.isARepeat && canCopyAndClose {
+                model.copyImage(close: true); return true
+            }
+            return false
+        }
+        guard mods.isEmpty else { return false }
+        if code == kVK_ANSI_LeftBracket || key == "[" { _ = model.adjustStyleSize(by: -1); return true }
+        if code == kVK_ANSI_RightBracket || key == "]" { _ = model.adjustStyleSize(by: 1); return true }
+        if code == kVK_ANSI_I || key == "i" { if !event.isARepeat { model.inspectorVisible.toggle() }; return true }
+        if code == kVK_Return || code == kVK_ANSI_KeypadEnter {
+            guard !event.isARepeat else { return true }
+            if model.isCropping { model.applyCrop() } else if canCopyAndClose { model.copyImage(close: true) }
+            return true
+        }
+        return false
+    }
     override func keyDown(with event: NSEvent) {
         if let capture {
             if event.keyCode == 53 && (draft != nil || boxDrag != nil) {
@@ -614,14 +681,18 @@ final class DrawingView: NSView, NSTextFieldDelegate {
             default: capture.keyDown(with: event); return
             }
         }
-        if event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+        if isTextInputActive {
+            super.keyDown(with: event)
+            return
+        }
+        if handleEditorKey(event) { return }
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if mods.intersection([.command, .control, .option]).isEmpty {
             switch event.keyCode {
             case 49:
                 spaceDown = true
                 window?.invalidateCursorRects(for: self)
-                return
-            case 36:
-                model.applyCrop()
                 return
             case 53:
                 draft = nil
@@ -643,9 +714,7 @@ final class DrawingView: NSView, NSTextFieldDelegate {
                 return
             default: break
             }
-            if let tool = DrawingTool.allCases.first(where: {
-                $0.key == event.charactersIgnoringModifiers?.lowercased()
-            }) {
+            if let tool = DrawingTool.allCases.first(where: { $0.key == key }) {
                 model.choose(tool)
                 return
             }

@@ -144,7 +144,7 @@ struct Smoke {
         let toolKeys = DrawingTool.allCases.map(\.rawValue) + AnnotationFont.allCases.map(\.rawValue)
         let styleKeys = ArrowShape.allCases.map { $0.rawValue + "箭头" }
         let deliveryKeys = ["隐私截图", "核对遮挡", "搜索截图", "录制缓存", "复制文件路径", "上一张截图", "调整截图范围", "移除中间区域", "批量处理截图…", "复制二维码内容", "文件大小上限"]
-        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色", "长图", "滚动长图", "选择滚动方向", "贴图", "展开标注工具　E", "收起标注工具　Esc", "滚动截图（向下）　L", "更多捕捉", "滚动方向", "帮助", "E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消", "V/A/R/O/T/M 切换工具　⌘Z 撤销　Esc 收起标注　↩ 完成", "拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消", "拖动选择滚动区域　Esc 取消", "↩ 完成 · Esc 取消", "完成　↩", "撤销上次拼接　⌘Z"]
+        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色", "长图", "滚动长图", "选择滚动方向", "贴图", "展开标注工具　E", "收起标注工具　Esc", "滚动截图（向下）　L", "更多捕捉", "滚动方向", "帮助", "E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消", "V/A/R/O/T/M 切换工具　⌘Z 撤销　Esc 收起标注　↩ 完成", "拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消", "拖动选择滚动区域　Esc 取消", "↩ 完成 · Esc 取消", "完成　↩", "撤销上次拼接　⌘Z", "识别文字", "更多工具", "显示或隐藏样式与背景　I", "已复制 %@"]
         for key in menuKeys + toolKeys + styleKeys + deliveryKeys + selectionKeys + SettingsPage.allCases.map(\.rawValue) {
             try check(locale.string(key) != key, "缺少英文文案：" + key)
         }
@@ -264,6 +264,35 @@ struct Smoke {
         }
         key(view, kVK_ANSI_Z, character: "z")
         try check(review.inspecting, "未进入取色模式。")
+        if let bitmap = Artwork.bitmap(200, 200) {
+            bitmap.setFillColor(NSColor(hex: 0x1a75d2).cgColor)
+            bitmap.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
+            review.setFrame(FrozenFrame(image: bitmap.makeImage()!, size: view.bounds.size), for: display.displayID)
+            let colorBoard = NSPasteboard.withUniqueName()
+            defer {
+                colorBoard.releaseGlobally()
+                Studio.shared.dismissScanNotice()
+            }
+            view.colorPasteboard = colorBoard
+            view.mouseMoved(with: NSEvent.mouseEvent(
+                with: .mouseMoved, location: CGPoint(x: 20, y: 20), modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 1, clickCount: 0, pressure: 0)!)
+            key(view, kVK_ANSI_C, character: "c")
+            try check(!review.inspecting && colorBoard.string(forType: .string) == "#1A75D2"
+                && Studio.shared.scanNoticeText == tr("已复制 %@", "#1A75D2")
+                && Studio.shared.scanNotice?.isVisible == true,
+                "取色按 C 未复制 HEX 或未弹出轻提示。")
+            key(view, kVK_ANSI_Z, character: "z")
+            view.mouseMoved(with: NSEvent.mouseEvent(
+                with: .mouseMoved, location: CGPoint(x: 20, y: 20), modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 2, clickCount: 0, pressure: 0)!)
+            key(view, kVK_ANSI_C, flags: .shift, character: "C")
+            try check(!review.inspecting && colorBoard.string(forType: .string) == "rgb(26, 117, 210)"
+                && Studio.shared.scanNoticeText == tr("已复制 %@", "rgb(26, 117, 210)"),
+                "取色按 ⇧C 未复制 RGB 或轻提示文案错误。")
+            Studio.shared.dismissScanNotice()
+        }
+        key(view, kVK_ANSI_Z, character: "z")
         key(view, kVK_Escape)
         try check(!review.inspecting && review.reviewing && model.edits.marks.count == 1, "退出取色丢失标注。")
         key(view, kVK_Tab)

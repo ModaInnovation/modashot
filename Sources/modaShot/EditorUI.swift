@@ -199,7 +199,7 @@ struct EditorView: View {
                 }.padding(.horizontal, 10).frame(height: 35).contentShape(Capsule())
                     .foregroundStyle(model.inspectorVisible ? Theme.accent : .primary)
                     .background(Theme.accent.opacity(model.inspectorVisible ? 0.13 : 0), in: Capsule())
-            }.buttonStyle(.plain).accessibilityLabel(tr("样式与背景")).help(tr("显示或隐藏样式与背景"))
+            }.buttonStyle(.plain).accessibilityLabel(tr("样式与背景")).help(tr("显示或隐藏样式与背景　I"))
         }.padding(6).floatingSurface(Capsule()).fixedSize()
     }
 

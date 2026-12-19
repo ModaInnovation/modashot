@@ -16,6 +16,7 @@ extension Smoke {
         try checkDefaultsMigration()
         try checkShortcutDefaultsAndMigration()
         try checkSlimMenuAndStartWindow()
+        try await checkEditorToolbarPinAndLoupe()
         settings.privateKeywords = "internal.example\nProject Phoenix"
         let rules = ScreenshotSettings(defaults: defaults).privateKeywords
         let samples = ["hello@example.com", "182 0000 0000", "10.2.3.4", "/Users/test/Documents/",
@@ -535,5 +536,188 @@ extension Smoke {
         await studio.drafts.flush()
         try check(studio.drafts.items.count == 1, "普通截图的原位标注未进入已开启的编辑草稿。")
         print("隐私截图绕过原图输出、历史、回溯、浮窗与编辑草稿，核对和历史窗口通过")
+    }
+
+    @MainActor static func checkEditorToolbarPinAndLoupe() async throws {
+        func keyEvent(_ code: Int, _ char: String = "", flags: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+                characters: char, charactersIgnoringModifiers: char, isARepeat: false, keyCode: UInt16(code))!
+        }
+        let bitmap = Artwork.bitmap(600, 400)!
+        bitmap.setFillColor(NSColor(hex: 0x336699).cgColor)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 600, height: 400))
+        let image = bitmap.makeImage()!
+        let suite = "modaShot.pr3." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        let board = NSPasteboard.withUniqueName()
+        let generalBefore = NSPasteboard.general.changeCount
+        defer { board.releaseGlobally(); defaults.removePersistentDomain(forName: suite); Studio.shared.dismissScanNotice() }
+
+        // 1. 编辑器 [ / ] 步进限幅、I 切换检查器、⌘D 复制选中标注 + 撤销重做
+        let model = EditorModel(Artwork(image), name: "PR3测试", settings: ScreenshotSettings(defaults: defaults)) { _ in }
+        model.pasteboard = board
+        let win = MainWindow(contentRect: CGRect(x: 80, y: 80, width: 900, height: 600),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        let canvas = DrawingView(model: model)
+        canvas.frame = CGRect(x: 0, y: 0, width: 900, height: 600)
+        win.contentView = canvas; win.editor = model; win.configureToolbar(); win.makeFirstResponder(canvas)
+        defer { win.close() }
+
+        model.choose(.select)
+        try check(!model.adjustStyleSize(by: 1), "无选中标注的选择工具不应响应 [ / ]。")
+        model.choose(.arrow)
+        let arrowStart = model.ink.width
+        canvas.keyDown(with: keyEvent(kVK_ANSI_RightBracket, "]"))
+        try check(model.ink.width == arrowStart + 1, "] 未步进增大箭头线宽。")
+        for _ in 0..<25 { canvas.keyDown(with: keyEvent(kVK_ANSI_RightBracket, "]")) }
+        try check(model.ink.width == 14, "箭头线宽超出上限 14。")
+        for _ in 0..<25 { canvas.keyDown(with: keyEvent(kVK_ANSI_LeftBracket, "[")) }
+        try check(model.ink.width == 1, "箭头线宽低于下限 1。")
+        model.choose(.text)
+        for _ in 0..<40 { canvas.keyDown(with: keyEvent(kVK_ANSI_RightBracket, "]")) }
+        try check(model.ink.fontSize == 64, "文字字号超出上限 64。")
+        for _ in 0..<40 { canvas.keyDown(with: keyEvent(kVK_ANSI_LeftBracket, "[")) }
+        try check(model.ink.fontSize == 10, "文字字号低于下限 10。")
+        model.choose(.mosaic)
+        for _ in 0..<30 { canvas.keyDown(with: keyEvent(kVK_ANSI_RightBracket, "]")) }
+        try check(model.ink.width == 40, "马赛克大小超出上限 40。")
+        for _ in 0..<30 { canvas.keyDown(with: keyEvent(kVK_ANSI_LeftBracket, "[")) }
+        try check(model.ink.width == 3, "马赛克大小低于下限 3。")
+
+        let arrowMark = Mark(tool: .arrow, a: CGPoint(x: 60, y: 60), b: CGPoint(x: 180, y: 140), ink: Ink(.arrow))
+        model.put(arrowMark)
+        canvas.keyDown(with: keyEvent(kVK_ANSI_RightBracket, "]"))
+        try check(model.selected?.ink.width == arrowMark.ink.width + 1, "选中标注时 ] 未同步修改线宽。")
+        model.undo()
+        try check(model.edits.marks.last?.ink.width == arrowMark.ink.width, "撤销未恢复选中标注线宽。")
+        model.selection = 0
+        canvas.keyDown(with: keyEvent(kVK_ANSI_I, "i"))
+        try check(model.inspectorVisible, "按 I 未展开检查器。")
+        canvas.keyDown(with: keyEvent(kVK_ANSI_I, "i"))
+        try check(!model.inspectorVisible, "再次按 I 未收起检查器。")
+        try check(win.performKeyEquivalent(with: keyEvent(kVK_ANSI_D, "d", flags: .command))
+            && model.edits.marks.count == 2 && model.selection == 1
+            && model.edits.marks[1].a.x > arrowMark.a.x && model.edits.marks[1].a.y > arrowMark.a.y,
+            "⌘D 未复制选中标注、偏移或选中新副本。")
+        model.undo()
+        try check(model.edits.marks.count == 1, "⌘D 未接入撤销栈。")
+        model.undo(true)
+        try check(model.edits.marks.count == 2, "⌘D 重做失败。")
+
+        // 2. 防误触铁律：inline text / NSTextView / NSTextField 绝不拦截或关闭窗口
+        win.orderFront(nil)
+        let guardedEvents = [
+            keyEvent(kVK_ANSI_LeftBracket, "["), keyEvent(kVK_ANSI_RightBracket, "]"), keyEvent(kVK_ANSI_I, "i"),
+            keyEvent(kVK_Return, "\r"), keyEvent(kVK_ANSI_KeypadEnter, "\r"),
+            keyEvent(kVK_Return, "\r", flags: .command), keyEvent(kVK_ANSI_D, "d", flags: .command),
+        ]
+        func assertGuarded(_ label: String) async throws {
+            let marksBefore = model.edits.marks.count, widthBefore = model.ink.width
+            try check(canvas.isTextInputActive && win.isTextInputActive, label + " 守卫未生效。")
+            for event in guardedEvents { canvas.keyDown(with: event); _ = win.performKeyEquivalent(with: event); win.keyDown(with: event) }
+            try await Task.sleep(for: .milliseconds(50))
+            try check(win.isVisible && model.edits.marks.count == marksBefore && !model.inspectorVisible
+                && model.ink.width == widthBefore && board.data(forType: .png) == nil, label + " 误触发快捷键或关闭窗口。")
+        }
+        canvas.beginText(at: CGPoint(x: 200, y: 200), index: nil)
+        try await assertGuarded("行内文字编辑")
+        canvas.finishEditing(cancel: true)
+        for responderView in [NSTextView(frame: CGRect(x: 0, y: 0, width: 100, height: 24)) as NSView,
+                              NSTextField(frame: CGRect(x: 0, y: 0, width: 100, height: 24))] {
+            canvas.addSubview(responderView); win.makeFirstResponder(responderView)
+            try await assertGuarded(String(describing: type(of: responderView)))
+            responderView.removeFromSuperview()
+        }
+        win.makeFirstResponder(canvas)
+
+        // 3. 决策点 4-A：裁剪态 Return 应用裁剪；非裁剪态 Return / KeypadEnter / ⌘↩ 复制并关闭
+        model.choose(.crop)
+        model.cropping = CGRect(x: 20, y: 30, width: 320, height: 220)
+        canvas.keyDown(with: keyEvent(kVK_Return, "\r"))
+        try await Task.sleep(for: .milliseconds(60))
+        try check(win.isVisible && model.edits.crop == CGRect(x: 20, y: 30, width: 320, height: 220)
+            && !model.isCropping && board.data(forType: .png) == nil, "裁剪态 Return 应仅应用裁剪。")
+        for (label, fire) in [
+            ("Return", { canvas.keyDown(with: keyEvent(kVK_Return, "\r")) }),
+            ("KeypadEnter", { canvas.keyDown(with: keyEvent(kVK_ANSI_KeypadEnter, "\r")) }),
+            ("⌘↩", { _ = win.performKeyEquivalent(with: keyEvent(kVK_Return, "\r", flags: .command)) }),
+        ] {
+            board.clearContents(); win.orderFront(nil); win.makeFirstResponder(canvas)
+            fire()
+            for _ in 0..<80 where model.busy || win.isVisible { try await Task.sleep(for: .milliseconds(25)) }
+            try check(!win.isVisible && board.data(forType: .png) != nil, "非裁剪态 \(label) 未复制并关闭窗口。")
+        }
+
+        // 4. WindowToolbar 独立 OCR / 置顶按钮与无冲突验证
+        guard let toolbar = win.toolbar else { throw ShotError("编辑器缺少顶部工具栏。") }
+        let nonSpace = win.toolbarDefaultItemIdentifiers(toolbar).filter { $0 != .flexibleSpace && $0 != .space }
+        try check(Set(nonSpace).count == nonSpace.count && nonSpace.contains(.scanText) && nonSpace.contains(.pinImage)
+            && nonSpace.contains(.photoTools), "工具栏标识符冲突或缺少独立按钮。")
+        guard let scanItem = toolbar.items.first(where: { $0.itemIdentifier == .scanText }),
+            let pinItem = toolbar.items.first(where: { $0.itemIdentifier == .pinImage }),
+            let moreItem = toolbar.items.first(where: { $0.itemIdentifier == .photoTools }) as? NSMenuToolbarItem
+        else { throw ShotError("工具栏项类型错误。") }
+        try check(!(scanItem is NSMenuToolbarItem) && scanItem.action != nil && scanItem.label == tr("识别文字")
+            && !(pinItem is NSMenuToolbarItem) && pinItem.action != nil && pinItem.label == tr("置顶图片")
+            && moreItem.action == nil && moreItem.label == tr("更多工具"), "工具栏独立按钮或更多菜单存在冲突。")
+        let moreTitles = moreItem.menu.items.map(\.title)
+        try check(!moreTitles.contains(tr("识别并复制文字")) && !moreTitles.contains(tr("置顶图片"))
+            && moreTitles.contains(tr("遮挡手机号与邮箱")) && moreTitles.contains(tr("移除中间区域")),
+            "更多工具下拉菜单未清理高频项或缺少低频编辑项。")
+        model.busy = true; try check(!scanItem.isEnabled && !pinItem.isEnabled, "忙碌态未禁用 OCR/置顶按钮。")
+        model.busy = false; try check(scanItem.isEnabled && pinItem.isEnabled, "空闲态未恢复 OCR/置顶按钮。")
+
+        // 5. 贴图窗口键盘事件（Esc / ⌘W / ⌘C / ⌘S / + / - / 0）与缩放边界
+        let pin = PinnedImage(image: image), pinBoard = NSPasteboard.withUniqueName(), savedPinURL = url("pinned-save.png")
+        defer { pin.close(); pinBoard.releaseGlobally(); try? FileManager.default.removeItem(at: savedPinURL) }
+        pin.pasteboard = pinBoard
+        pin.chooseDestination = { _, _ in ExportDestination(url: savedPinURL, byteLimit: nil) }
+        if let screen = NSScreen.main {
+            pin.show(screen)
+            guard let panel = pin.panel else { throw ShotError("贴图面板未创建。") }
+            try check(panel.canBecomeKey && panel.level == .floating && panel.isMovableByWindowBackground && !panel.hidesOnDeactivate,
+                "贴图面板未支持 key window 或破坏悬浮拖拽属性。")
+        }
+        try check(pin.handleKeyEvent(keyEvent(kVK_ANSI_Equal, "=")) && pin.zoom > 1
+            && pin.handleKeyEvent(keyEvent(kVK_ANSI_Equal, "+", flags: .shift)), "贴图 + / = 放大失败。")
+        for _ in 0..<30 { _ = pin.handleKeyEvent(keyEvent(kVK_ANSI_Equal, "=")) }
+        try check(pin.zoom == PinnedImage.maxZoom, "贴图放大未限幅。")
+        for _ in 0..<40 { _ = pin.handleKeyEvent(keyEvent(kVK_ANSI_Minus, "-")) }
+        try check(pin.zoom == PinnedImage.minZoom, "贴图缩小未限幅。")
+        try check(pin.handleKeyEvent(keyEvent(kVK_ANSI_0, "0")) && pin.zoom == 1, "贴图按 0 未重置 100%。")
+        try check(pin.handleKeyEvent(keyEvent(kVK_ANSI_C, "c", flags: .command)), "贴图 ⌘C 未响应。")
+        for _ in 0..<80 where pin.working { try await Task.sleep(for: .milliseconds(25)) }
+        try check(pinBoard.data(forType: .png) != nil && pin.notice == tr("已复制到剪贴板"), "贴图 ⌘C 复制或轻提示失败。")
+        try check(pin.handleKeyEvent(keyEvent(kVK_ANSI_S, "s", flags: .command)), "贴图 ⌘S 未响应。")
+        for _ in 0..<80 where pin.working { try await Task.sleep(for: .milliseconds(25)) }
+        try check(FileManager.default.fileExists(atPath: savedPinURL.path)
+            && pin.notice == tr("已保存 %@", savedPinURL.lastPathComponent), "贴图 ⌘S 保存或提示失败。")
+        try check(pin.handleKeyEvent(keyEvent(kVK_Escape)) && pin.panel == nil, "贴图 Esc 未关闭。")
+        if let screen = NSScreen.main {
+            let pin2 = PinnedImage(image: image); pin2.show(screen)
+            try check(pin2.panel?.performKeyEquivalent(with: keyEvent(kVK_ANSI_W, "w", flags: .command)) == true
+                && pin2.panel == nil, "贴图 ⌘W 未关闭。")
+        }
+
+        // 6. 取色复制轻提示文案（中/英）与 showScanNotice 展示
+        let prevLang = AppLocale.shared.preference
+        defer { AppLocale.shared.preference = prevLang }
+        AppLocale.shared.preference = .chinese
+        try check(SelectionView.colorCopiedNotice("#1A75D2") == "已复制 #1A75D2"
+            && SelectionView.colorCopiedNotice("rgb(26, 117, 210)") == "已复制 rgb(26, 117, 210)", "中文取色轻提示错误。")
+        AppLocale.shared.preference = .english
+        try check(SelectionView.colorCopiedNotice("#1A75D2") == "Copied #1A75D2"
+            && SelectionView.colorCopiedNotice("rgb(26, 117, 210)") == "Copied rgb(26, 117, 210)", "英文取色轻提示错误。")
+        AppLocale.shared.preference = prevLang
+        if let screen = NSScreen.main {
+            Studio.shared.showScanNotice(SelectionView.colorCopiedNotice("#1A75D2"), on: screen)
+            try check(Studio.shared.scanNotice?.isVisible == true && Studio.shared.scanNoticeText == SelectionView.colorCopiedNotice("#1A75D2")
+                && (Studio.shared.scanNotice?.level.rawValue ?? 0) > NSWindow.Level.popUpMenu.rawValue + 1, "取色轻提示未显示或层级过低。")
+            Studio.shared.dismissScanNotice()
+        }
+        try check(NSPasteboard.general.changeCount == generalBefore, "PR 3 单测意外污染了系统剪贴板。")
+        print("编辑器快捷键、文本防误触、工具栏分层、贴图键盘操作与取色轻提示通过")
     }
 }
