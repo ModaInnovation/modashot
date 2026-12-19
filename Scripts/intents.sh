@@ -1,10 +1,27 @@
 #!/bin/bash
 set -euo pipefail
-app=$1
-work=$2
-sparkle=$3
+
+if ! xcrun --find appintentsmetadataprocessor >/dev/null 2>&1; then
+    if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+        echo "缺少快捷指令元数据工具。" >&2
+        exit 1
+    fi
+    echo "本机构建需完整 Xcode 才能注册系统快捷指令。" >&2
+    exit 0
+fi
+
+resolve_path() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s\n' "$PWD/$1" ;;
+    esac
+}
+
+app=$(resolve_path "$1")
+work=$(resolve_path "$2")
+sparkle=$(resolve_path "$3")
 resources="$app/Contents/Resources"
-values="$PWD/$work/modaShot.swiftconstvalues"
+values="$work/modaShot.swiftconstvalues"
 # 标签构建可复用主分支的可执行文件，单独提取同一提交的快捷指令声明。
 swiftc -typecheck -whole-module-optimization -target arm64-apple-macos15.0 -swift-version 5 \
     -module-name modaShot -F "$sparkle" -Xfrontend -const-gather-protocols-file \
