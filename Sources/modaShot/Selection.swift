@@ -236,7 +236,7 @@ final class SelectionSession: ObservableObject {
     var freezes: Bool { (freezeScreen || shot.isPrivate) && mode == .shot && delay == 0 && shot.scroll == nil }
     private var panels: [SelectionPanel] = []
     private let content: SCShareableContent
-    private let windows: [SCWindow]
+    private var windows: [SCWindow]?
     private weak var active: SelectionView?
     let completion: (CaptureSource?, Mode, NSScreen?, Int, ShotOptions) -> Void
     private var closed = false
@@ -264,7 +264,7 @@ final class SelectionSession: ObservableObject {
         self.scope = scope
         self.content = content
         self.completion = completion
-        windows = Self.orderedWindows(content)
+        windows = scope == .window ? Self.orderedWindows(content) : nil
     }
     static func orderedWindows(_ content: SCShareableContent) -> [SCWindow] {
         let available = content.windows.filter {
@@ -473,7 +473,8 @@ final class SelectionSession: ObservableObject {
         active?.reset()
     }
     func window(at point: CGPoint) -> SCWindow? {
-        windows.first { window in
+        if windows == nil { windows = Self.orderedWindows(content) }
+        return windows?.first { window in
             let selectable = mode == .shot || (window.windowLayer == 0
                 && window.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier)
             return selectable && window.frame.contains(point)
