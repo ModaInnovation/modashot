@@ -332,7 +332,7 @@ struct Smoke {
         }
         try await multiple.present()
         defer { multiple.abandon() }
-        guard let area = NSApp.windows.compactMap({ $0.contentView as? SelectionView }).first(where: {
+        guard let area = NSApp.windows.compactMap({ ($0 as? SelectionPanel)?.selectionView }).first(where: {
             $0.session === multiple && $0.display.displayID == display.displayID
         }) else { throw ShotError("连续框选没有创建选区面板。") }
         multiple.activate(area, onClick: true)
@@ -817,6 +817,16 @@ struct Smoke {
         try check(
             frozen.width <= Int(popup.frame.width * 3) && frozen.height <= Int(popup.frame.height * 3),
             "独立窗口冻结不应退化为整屏透明画布。")
+        var shadowShot = shot
+        shadowShot.windowShadow = true
+        guard let shadowFrame = await SelectionSession.freezeWindow(top, shot: shadowShot).value else {
+            throw ShotError("冻结窗口阴影失败。")
+        }
+        try check(shadowFrame.width > frozen.width && shadowFrame.height > frozen.height,
+            "窗口阴影开关没有改变原生阴影画布边缘。")
+        let transparentCorner = NSBitmapImageRep(cgImage: shadowFrame)
+            .colorAt(x: 0, y: 0)?.alphaComponent ?? 1
+        try check(transparentCorner < 1, "透明窗口阴影导出丢失边缘 alpha。")
         source.frozen = FrozenFrame(image: frozen, size: popup.frame.size)
         let frozenFirst = try await source.screenshot()
         try check(frozenFirst === frozen, "窗口仍存在时确认重新采样了晚于触发的画面。")

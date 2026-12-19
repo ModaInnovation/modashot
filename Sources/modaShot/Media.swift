@@ -207,10 +207,6 @@ struct CaptureSource {
         }
         let config = configuration(shadow: shadow, transparent: transparent)
         config.showsCursor = includeCursor
-        if filter.style == .window {
-            config.ignoreShadowsSingleWindow = true
-            config.shouldBeOpaque = !transparent
-        }
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 
