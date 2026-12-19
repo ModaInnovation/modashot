@@ -376,6 +376,23 @@ struct Smoke {
         let color = NSBitmapImageRep(cgImage: crop).colorAt(x: 0, y: 0)?.usingColorSpace(.sRGB)
         try check(crop.width == 20 && crop.height == 16 && color?.redComponent == 1 && color?.alphaComponent == 1,
                   "冻结画面的裁切方向或倍率错误。")
+        try check(!prefs.windowShadow && prefs.windowClear, "窗口阴影或透明背景默认值错误。")
+        prefs.windowShadow = true
+        prefs.windowClear = false
+        let windowPrefs = ScreenshotSettings(defaults: defaults)
+        try check(windowPrefs.windowShadow && !windowPrefs.windowClear, "窗口阴影或透明背景偏好未持久化。")
+        guard let shadowCanvas = Artwork.bitmap(60, 50) else { throw ShotError("阴影测试画布创建失败。") }
+        shadowCanvas.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.4))
+        shadowCanvas.fill(CGRect(x: 4, y: 14, width: 32, height: 24))
+        shadowCanvas.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        shadowCanvas.fill(CGRect(x: 10, y: 20, width: 20, height: 12))
+        let trimmed = CaptureSource.trimTransparent(shadowCanvas.makeImage()!)
+        try check(trimmed.width == 32 && trimmed.height == 24, "窗口阴影透明边距裁切尺寸错误。")
+        let flattened = CaptureSource.flattenOpaque(trimmed)
+        let flatRep = NSBitmapImageRep(cgImage: flattened)
+        let flatCorner = flatRep.colorAt(x: 0, y: 0)?.usingColorSpace(.sRGB)
+        try check(flattened.width == trimmed.width && flattened.height == trimmed.height && flatCorner?.alphaComponent == 1
+            && (flatCorner?.redComponent ?? 1) < 0.8, "不透明窗口阴影合成白底失败。")
         prefs.hideDesktopIcons = true
         prefs.nameTemplate = "../测试:{类型}_{日期}_{时间}_{毫秒}"
         let name = prefs.fileName("动图", date: date)
@@ -1012,6 +1029,34 @@ struct Smoke {
         let plainData = plain.dataProvider?.data as Data?
         let shadowData = screenshot.dataProvider?.data as Data?
         try check(plainData != shadowData, "窗口阴影设置没有改变截图内容。")
+        try check(screenshot.width > plain.width && screenshot.height > plain.height,
+            "开启窗口阴影后应扩展画布尺寸，而非压缩窗口内容。")
+        try check(opaque.width == screenshot.width && opaque.height == screenshot.height,
+            "不透明窗口阴影尺寸与透明背景不一致。")
+        let opaqueRep = NSBitmapImageRep(cgImage: opaque)
+        let opaqueRight = opaqueRep.colorAt(x: opaque.width - 1, y: opaque.height / 2)?.usingColorSpace(.sRGB)
+        let opaqueBottom = opaqueRep.colorAt(x: opaque.width / 2, y: opaque.height - 1)?.usingColorSpace(.sRGB)
+        try check(opaqueRight?.alphaComponent == 1 && opaqueBottom?.alphaComponent == 1,
+            "不透明窗口阴影边缘出现透明留白。")
+        let legacyShadow = try await source.legacyWindowShadowScreenshot(includeCursor: false)
+        try check(legacyShadow.width > plain.width && legacyShadow.height > plain.height,
+            "兼容模式窗口阴影未正确保留阴影区域。")
+        if #available(macOS 26.0, *) {
+            guard let nativeShadow = try await source.nativeWindowShadowScreenshot(includeCursor: false) else {
+                throw ShotError("macOS 26+ 动态调用窗口阴影接口失败。")
+            }
+            try check(nativeShadow.width == screenshot.width && nativeShadow.height == screenshot.height,
+                "macOS 26+ 动态窗口阴影尺寸与预期不一致。")
+        }
+        let ownShareable = try await SCShareableContent.currentProcess
+        if let ownWindow = ownShareable.windows.first(where: { $0.windowID == win.windowNumber }) {
+            let selectionSource = CaptureSource(
+                filter: source.filter, region: nil,
+                windowFrame: Task { plain }, windowBounds: win.frame, window: ownWindow)
+            let fromSelection = try await selectionSource.screenshot(shadow: true, transparent: true)
+            try check(fromSelection.width == screenshot.width && fromSelection.height == screenshot.height,
+                "选区窗口入口未按最新阴影选项重新采样。")
+        }
         try Artwork.write(screenshot, to: url("editor.png"))
         print("窗口截图", screenshot.width, screenshot.height, "窗口有焦点", win.isKeyWindow)
         let menus = win.toolbar?.items.compactMap { ($0 as? NSMenuToolbarItem)?.menu } ?? []
