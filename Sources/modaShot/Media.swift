@@ -143,12 +143,22 @@ struct CaptureSource {
         return (edge(size.width), edge(size.height))
     }
 
-    func configuration(_ options: RecordingOptions? = nil) -> SCStreamConfiguration {
+    static func screenshotFlags(shadow: Bool, transparent: Bool)
+        -> (ignoreShadowsSingleWindow: Bool, shouldBeOpaque: Bool)
+    {
+        (!shadow, !transparent)
+    }
+
+    func configuration(
+        _ options: RecordingOptions? = nil, shadow: Bool = false, transparent: Bool = true
+    ) -> SCStreamConfiguration {
         let c = SCStreamConfiguration()
         (c.width, c.height) = Self.pixels(points, scale: CGFloat(filter.pointPixelScale), limit: options?.maxEdge)
         if let region { c.sourceRect = region }
         c.showsCursor = options?.cursor ?? false
-        c.ignoreShadowsSingleWindow = true
+        let flags = Self.screenshotFlags(shadow: shadow, transparent: transparent)
+        c.ignoreShadowsSingleWindow = flags.ignoreShadowsSingleWindow
+        c.shouldBeOpaque = flags.shouldBeOpaque
         c.captureResolution = .best
         c.colorSpaceName = CGColorSpace.sRGB
         if let options {
@@ -167,30 +177,38 @@ struct CaptureSource {
     func screenshot(includeCursor: Bool = false, shadow: Bool = false, transparent: Bool = true) async throws
         -> CGImage
     {
+        // 确认发生在选区面板关闭、前台应用恢复之后。只要有冻结帧，就必须先消费
+        // 触发时缓存的窗口帧或屏幕帧，避免确认时重新采样到更晚的动态内容。
+        if let image = await windowFrame?.value {
+            if let frozen, let bounds = windowBounds {
+                let expected = frozen.pixelRect(bounds)
+                // 独立窗口过滤器在系统切换空间时偶尔会错误返回整屏图，不能让
+                // 这类异步结果覆盖触发帧。正常窗口图含少量阴影边距，仍在两倍范围内。
+                if CGFloat(image.width) <= expected.width * 2 && CGFloat(image.height) <= expected.height * 2 {
+                    return image
+                }
+                // 有明确窗口对象时不能把整屏冻结矩形当作单窗口结果，继续走
+                // 独立窗口过滤器，失败则报错，避免背景窗口泄露到导出图。
+            } else {
+                return image
+            }
+        }
         if let window {
             let source = CaptureSource(
-                filter: SCContentFilter(desktopIndependentWindow: window), region: region, windowBounds: windowBounds)
+                filter: SCContentFilter(desktopIndependentWindow: window), region: nil)
             do {
-                // 窗口仍在屏幕上时重新按当前选项采样，避免复用旧的阴影配置。
+                // 没有冻结帧时才按当前选项采样窗口，保持录制和非冻结入口的既有语义。
                 return try await source.screenshot(includeCursor: includeCursor, shadow: shadow, transparent: transparent)
             } catch {
-                // 窗口可能在确认后消失，继续使用框选期间缓存的窗口帧。
-                if let image = await windowFrame?.value { return image }
-                if let frozen { return try frozen.cropped(to: windowBounds ?? region) }
                 throw error
             }
         }
-        if let image = await windowFrame?.value { return image }
         if let frozen { return try frozen.cropped(to: windowBounds ?? region) }
         if filter.style == .window && region == nil && shadow {
             return try await windowShadowScreenshot(includeCursor: includeCursor, transparent: transparent)
         }
-        let config = configuration()
+        let config = configuration(shadow: shadow, transparent: transparent)
         config.showsCursor = includeCursor
-        if filter.style == .window {
-            config.ignoreShadowsSingleWindow = true
-            config.shouldBeOpaque = !transparent
-        }
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 

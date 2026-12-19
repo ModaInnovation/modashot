@@ -332,7 +332,7 @@ struct Smoke {
         }
         try await multiple.present()
         defer { multiple.abandon() }
-        guard let area = NSApp.windows.compactMap({ $0.contentView as? SelectionView }).first(where: {
+        guard let area = NSApp.windows.compactMap({ ($0 as? SelectionPanel)?.selectionView }).first(where: {
             $0.session === multiple && $0.display.displayID == display.displayID
         }) else { throw ShotError("连续框选没有创建选区面板。") }
         multiple.activate(area, onClick: true)
@@ -348,7 +348,89 @@ struct Smoke {
         guard let group = completedShot?.regions, group.count == 2 else { throw ShotError("连续框选交付数量错误。") }
         try check(group[0].frame.image === group[1].frame.image && group[0].edits?.marks.count == 1
             && group[1].edits == nil && !prefs.freezeScreen, "连续截图没有复用画面、标注串图或改写了冻结偏好。")
+        try await checkWindowMouseCoordinates(screen: screen, display: display)
         print("选区保留、移动、缩放、微调、编辑、回车、取消、模式切换及同帧连续框选通过")
+    }
+
+    // 使用两个上下错位的真实窗口和 NSEvent.mouseMoved，覆盖翻转视图与
+    // SCDisplay 坐标的互逆转换。事件只通过 SelectionView.mouseMoved 进入，
+    // 不直接设置 hovered 或 selection。
+    @MainActor static func checkWindowMouseCoordinates(screen: NSScreen, display: SCDisplay) async throws {
+        let topWindow = NSWindow(
+            contentRect: CGRect(x: screen.frame.minX + 80, y: screen.frame.maxY - 320, width: 300, height: 200),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let bottomWindow = NSWindow(
+            contentRect: CGRect(x: screen.frame.minX + 440, y: screen.frame.minY + 100, width: 300, height: 200),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        topWindow.title = "modaShot A"
+        bottomWindow.title = "modaShot B"
+        topWindow.isReleasedWhenClosed = false
+        bottomWindow.isReleasedWhenClosed = false
+        topWindow.hasShadow = true
+        bottomWindow.hasShadow = true
+        for (window, color) in [(topWindow, NSColor.systemRed), (bottomWindow, NSColor.systemBlue)] {
+            let content = NSView(frame: window.contentView?.bounds ?? .zero)
+            content.wantsLayer = true
+            content.layer?.backgroundColor = color.cgColor
+            content.autoresizingMask = [.width, .height]
+            window.contentView = content
+        }
+        topWindow.orderFrontRegardless()
+        bottomWindow.orderFrontRegardless()
+        defer {
+            topWindow.close()
+            bottomWindow.close()
+        }
+        try await Task.sleep(for: .milliseconds(180))
+        let content = try await SCShareableContent.currentProcess
+        guard let top = content.windows.first(where: { $0.windowID == topWindow.windowNumber }),
+            let bottom = content.windows.first(where: { $0.windowID == bottomWindow.windowNumber })
+        else { throw ShotError("没有找到真实鼠标坐标回归的受控窗口。") }
+        let suite = "modaShot.windowCoordinates." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        settings.freezeScreen = false
+        let session = SelectionSession(mode: .shot, scope: .window, content: content, settings: settings) {
+            _, _, _, _, _ in
+        }
+        defer { session.abandon() }
+        try await session.present()
+        guard let panel = NSApp.windows.compactMap({ $0 as? SelectionPanel }).first(where: {
+            $0.selectionView?.session === session && $0.selectionView?.display.displayID == display.displayID
+        }), let view = panel.selectionView else {
+            throw ShotError("没有找到真实鼠标坐标回归的选区面板。")
+        }
+        session.activate(view, onClick: true)
+        func move(to window: NSWindow, info: SCWindow) throws {
+            let screenPoint = window.frame.center
+            let localPoint = panel.convertPoint(fromScreen: screenPoint)
+            let event = NSEvent.mouseEvent(
+                with: .mouseMoved, location: localPoint, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 0, pressure: 0)!
+            view.mouseMoved(with: event)
+            let flippedLocalPoint = view.convert(localPoint, from: nil)
+            let expectedLocalPoint = CGPoint(
+                x: screenPoint.x - screen.frame.minX, y: screen.frame.maxY - screenPoint.y)
+            let expectedCocoa = CGRect(
+                x: screen.frame.minX + info.frame.minX - display.frame.minX,
+                y: screen.frame.minY + screen.frame.height
+                    - (info.frame.minY - display.frame.minY + info.frame.height),
+                width: info.frame.width, height: info.frame.height)
+            let expected = view.convert(panel.convertFromScreen(expectedCocoa), from: nil).intersection(view.bounds)
+            try check(abs(flippedLocalPoint.x - expectedLocalPoint.x) < 0.5
+                && abs(flippedLocalPoint.y - expectedLocalPoint.y) < 0.5,
+                "翻转视图局部点与 Cocoa 全局点转换不一致。")
+            try check(view.hovered?.windowID == info.windowID,
+                "真实鼠标事件未命中窗口 \(window.title)。")
+            try check(view.selection == expected, "窗口 \(window.title) 的选框未与 SCWindow 对齐。")
+            print("真实鼠标窗口命中", window.title, "SC", info.frame, "Cocoa事件", screenPoint,
+                "面板事件", localPoint, "翻转视图局部点", flippedLocalPoint, "选框", view.selection)
+        }
+        try move(to: topWindow, info: top)
+        try move(to: bottomWindow, info: bottom)
+        print("顶部和底部窗口真实 NSEvent 坐标回归通过")
     }
 
     @MainActor static func checkGeneral(_ input: CGImage, defaults: UserDefaults) throws {
@@ -376,6 +458,13 @@ struct Smoke {
         let color = NSBitmapImageRep(cgImage: crop).colorAt(x: 0, y: 0)?.usingColorSpace(.sRGB)
         try check(crop.width == 20 && crop.height == 16 && color?.redComponent == 1 && color?.alphaComponent == 1,
                   "冻结画面的裁切方向或倍率错误。")
+        try check(SelectionSession.shouldPrepareDisplayFrames(scope: .area, freezes: true), "区域截图应准备冻结画面。")
+        try check(SelectionSession.shouldPrepareDisplayFrames(scope: .window, freezes: true)
+            && !SelectionSession.shouldPrepareDisplayFrames(scope: .window, freezes: false),
+            "窗口截图应在交互面板出现前冻结整屏画面。")
+        let freezeFlags = CaptureSource.screenshotFlags(shadow: true, transparent: false)
+        try check(!freezeFlags.ignoreShadowsSingleWindow && freezeFlags.shouldBeOpaque,
+                  "冻结屏幕必须保留阴影并输出不透明合成帧。")
         try check(!prefs.windowShadow && prefs.windowClear, "窗口阴影或透明背景默认值错误。")
         prefs.windowShadow = true
         prefs.windowClear = false
@@ -777,6 +866,8 @@ struct Smoke {
         let picker = SelectionSession(mode: .shot, scope: .window, content: content,
             settings: Studio.shared.settings) { _, _, _, _, _ in }
         try check(picker.window(at: point)?.windowID == top.windowID, "本应用弹窗被窗口截图跳过。")
+        let cocoaPoint = CGPoint(x: popup.frame.midX, y: popup.frame.midY)
+        try check(picker.window(atNSPoint: cocoaPoint)?.windowID == top.windowID, "Cocoa 鼠标坐标未命中顶层弹窗。")
         if CGPreflightScreenCaptureAccess(), let display = content.displays.first(where: { $0.frame.contains(point) }) {
             let sample = CGRect(x: point.x - display.frame.minX - 8, y: point.y - display.frame.minY - 8,
                 width: 16, height: 16)
@@ -805,6 +896,23 @@ struct Smoke {
         let shot = ShotOptions(action: .preview, includeCursor: false, hideDesktopIcons: false)
         let frame = SelectionSession.freezeWindow(top, shot: shot)
         guard let frozen = await frame.value else { throw ShotError("冻结弹窗失败。") }
+        try check(
+            frozen.width <= Int(popup.frame.width * 3) && frozen.height <= Int(popup.frame.height * 3),
+            "独立窗口冻结不应退化为整屏透明画布。")
+        var shadowShot = shot
+        shadowShot.windowShadow = true
+        guard let shadowFrame = await SelectionSession.freezeWindow(top, shot: shadowShot).value else {
+            throw ShotError("冻结窗口阴影失败。")
+        }
+        try check(shadowFrame.width > frozen.width && shadowFrame.height > frozen.height,
+            "窗口阴影开关没有改变原生阴影画布边缘。")
+        let transparentCorner = NSBitmapImageRep(cgImage: shadowFrame)
+            .colorAt(x: 0, y: 0)?.alphaComponent ?? 1
+        try check(transparentCorner < 1, "透明窗口阴影导出丢失边缘 alpha。")
+        source.frozen = FrozenFrame(image: frozen, size: popup.frame.size)
+        let frozenFirst = try await source.screenshot()
+        try check(frozenFirst === frozen, "窗口仍存在时确认重新采样了晚于触发的画面。")
+        source.frozen = nil
         source.windowFrame = frame
         popup.orderOut(nil)
         let result = try await source.screenshot()
