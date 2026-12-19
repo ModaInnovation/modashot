@@ -188,6 +188,35 @@ extension Smoke {
         try check(Studio.activationTargetPID(targetPID: nil, previousPID: 50, ownPID: 50, preferTarget: true) == nil,
             "没有外部应用时不应错误激活自身。")
 
+        // 2b. 验证非正 windowNumber 过滤、全部 overlayIDs 匹配与 excludeOwnApp 决策。
+        try check(ScrollCapture.validOverlayIDs([nil, -1, 0, 42, 99]) == Set<CGWindowID>([42, 99]),
+            "应过滤非正 windowNumber 避免 CGWindowID 溢出。")
+        try check(ScrollCapture.validOverlayIDs([nil, -1, 0]).isEmpty, "全部非正 windowNumber 时应返回空集合。")
+        let bothOverlays = Set<CGWindowID>([101, 202])
+        try check(
+            ScrollCapture.overlayExclusionDecision(
+                overlayIDs: bothOverlays, foundWindowIDs: [101], hasOwnApp: true, excludeOwnApp: true) == .excludeApp,
+            "生产路径找到本进程应用时应优先按应用排除全部自有窗口。")
+        try check(
+            ScrollCapture.overlayExclusionDecision(
+                overlayIDs: bothOverlays, foundWindowIDs: bothOverlays, hasOwnApp: false, excludeOwnApp: true)
+                == .partialWindows(bothOverlays),
+            "生产路径暂未同步到本进程应用时应保留窗口级兜底并继续重试。")
+        try check(
+            ScrollCapture.overlayExclusionDecision(
+                overlayIDs: bothOverlays, foundWindowIDs: [101], hasOwnApp: true, excludeOwnApp: false)
+                == .partialWindows([101]),
+            "仅命中部分浮层窗口时不应提前返回，应保留局部兜底继续重试。")
+        try check(
+            ScrollCapture.overlayExclusionDecision(
+                overlayIDs: bothOverlays, foundWindowIDs: [101, 202, 303], hasOwnApp: true, excludeOwnApp: false)
+                == .excludeAllWindows(bothOverlays),
+            "全部浮层窗口就绪时应完成窗口级排除。")
+        try check(
+            ScrollCapture.overlayExclusionDecision(
+                overlayIDs: bothOverlays, foundWindowIDs: [999], hasOwnApp: false, excludeOwnApp: false) == .none,
+            "未命中任何浮层窗口时应返回 none。")
+
         guard live, let screen = NSScreen.main else { return }
 
         // 3. 验证普通冻结截图切换到滚动模式时立即解除冻结并触发隐藏自有窗口回调。
@@ -235,7 +264,7 @@ extension Smoke {
         let regionSource = CaptureSource(
             filter: SCContentFilter(display: display, excludingWindows: []), region: regionTopLeft)
         let capture = ScrollCapture(.down)
-        let task = Task { try await capture.run(source: regionSource, screen: screen) }
+        let task = Task { try await capture.run(source: regionSource, screen: screen, excludeOwnApp: false) }
         defer { task.cancel() }
 
         for _ in 0..<60 where capture.borderPanel == nil || capture.controlPanel == nil || !capture.ready {
@@ -254,6 +283,52 @@ extension Smoke {
             bar.isVisible && bar.styleMask.contains(.nonactivatingPanel)
                 && !bar.frame.intersects(targetScreenRect) && targetWindow.isVisible,
             "悬浮控制条不应遮挡目标滚动区域，且目标窗口必须持续可见。")
+        let extraOwnPanel = NSPanel(
+            contentRect: CGRect(
+                x: targetScreenRect.midX - 24, y: targetScreenRect.midY - 24, width: 48, height: 48),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        extraOwnPanel.isReleasedWhenClosed = false
+        extraOwnPanel.hidesOnDeactivate = false
+        extraOwnPanel.hasShadow = false
+        extraOwnPanel.level = .floating
+        extraOwnPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        extraOwnPanel.backgroundColor = NSColor(srgbRed: 1, green: 0, blue: 1, alpha: 1)
+        extraOwnPanel.ignoresMouseEvents = true
+        extraOwnPanel.orderFrontRegardless()
+        extraOwnPanel.displayIfNeeded()
+        defer { extraOwnPanel.close() }
+        try await Task.sleep(for: .milliseconds(120))
+
+        func centerColor(of image: CGImage) throws -> NSColor {
+            guard let color = NSBitmapImageRep(cgImage: image)
+                .colorAt(x: image.width / 2, y: image.height / 2)?.usingColorSpace(.sRGB)
+            else { throw ShotError("无法采样实时滚动帧像素。") }
+            return color
+        }
+        func isMagenta(_ color: NSColor) -> Bool {
+            color.redComponent > 0.8 && color.greenComponent < 0.45 && color.blueComponent > 0.8
+        }
+
+        let liveOverlayIDs = ScrollCapture.validOverlayIDs([border.windowNumber, bar.windowNumber])
+        let windowOnlyExcluded = await ScrollCapture.excludingOwnOverlays(
+            from: regionSource, displayID: display.displayID, overlayIDs: liveOverlayIDs,
+            hideDesktopIcons: false, excludeOwnApp: false)
+        let withExtraColor = try centerColor(of: try await windowOnlyExcluded.screenshot())
+        try check(isMagenta(withExtraColor), "excludeOwnApp 为 false 时应保留不在 overlayIDs 内的同进程窗口。")
+
+        let allOverlayIDs = ScrollCapture.validOverlayIDs([border.windowNumber, bar.windowNumber, extraOwnPanel.windowNumber])
+        let allWindowsExcluded = await ScrollCapture.excludingOwnOverlays(
+            from: regionSource, displayID: display.displayID, overlayIDs: allOverlayIDs,
+            hideDesktopIcons: false, excludeOwnApp: false)
+        let withoutExtraColor = try centerColor(of: try await allWindowsExcluded.screenshot())
+        try check(!isMagenta(withoutExtraColor), "窗口级排除应同步排除全部指定的 overlayIDs。")
+
+        let appExcluded = await ScrollCapture.excludingOwnOverlays(
+            from: regionSource, displayID: display.displayID, overlayIDs: liveOverlayIDs,
+            hideDesktopIcons: false, excludeOwnApp: true)
+        let appExcludedColor = try centerColor(of: try await appExcluded.screenshot())
+        try check(!isMagenta(appExcludedColor), "excludeOwnApp 为 true 时应排除全部本进程窗口（含其他未隐藏浮窗）。")
+        extraOwnPanel.orderOut(nil)
         capture.paused = true
         try await Task.sleep(for: .milliseconds(60))
         try check(border.isVisible && bar.isVisible && targetWindow.isVisible, "暂停滚动时窗口或边框异常消失。")
@@ -265,7 +340,7 @@ extension Smoke {
             "滚动截图完成后未清理边框或控制条。")
 
         let cancelled = ScrollCapture(.down)
-        let cancelTask = Task { try await cancelled.run(source: regionSource, screen: screen) }
+        let cancelTask = Task { try await cancelled.run(source: regionSource, screen: screen, excludeOwnApp: false) }
         for _ in 0..<60 where cancelled.borderPanel == nil || cancelled.controlPanel == nil {
             try await Task.sleep(for: .milliseconds(30))
         }

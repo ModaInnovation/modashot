@@ -406,31 +406,81 @@ final class ScrollCapture: ObservableObject {
         return panel
     }
 
-    // 滚动截图启动前可能已隐藏全部自有窗口，需在浮条与边框上屏后刷新过滤器以排除边框与悬浮控制条。
-    private static func excludingOwnOverlays(
+    enum OverlayExclusionDecision: Equatable {
+        case excludeApp
+        case excludeAllWindows(Set<CGWindowID>)
+        case partialWindows(Set<CGWindowID>)
+        case none
+    }
+
+    static func validOverlayIDs(_ windowNumbers: [Int?]) -> Set<CGWindowID> {
+        Set(windowNumbers.compactMap { number -> CGWindowID? in
+            guard let number, number > 0 else { return nil }
+            return CGWindowID(number)
+        })
+    }
+
+    static func overlayExclusionDecision(
+        overlayIDs: Set<CGWindowID>, foundWindowIDs: Set<CGWindowID>, hasOwnApp: Bool, excludeOwnApp: Bool
+    ) -> OverlayExclusionDecision {
+        if excludeOwnApp && hasOwnApp { return .excludeApp }
+        let matched = overlayIDs.intersection(foundWindowIDs)
+        if !overlayIDs.isEmpty && overlayIDs.isSubset(of: matched) {
+            return excludeOwnApp ? .partialWindows(matched) : .excludeAllWindows(matched)
+        }
+        return matched.isEmpty ? .none : .partialWindows(matched)
+    }
+
+    // 滚动截图启动前可能已隐藏全部自有窗口，需在浮条与边框上屏后刷新过滤器以排除本进程窗口或指定浮层。
+    static func excludingOwnOverlays(
         from source: CaptureSource, displayID: CGDirectDisplayID, overlayIDs: Set<CGWindowID>,
-        hideDesktopIcons: Bool
+        hideDesktopIcons: Bool, excludeOwnApp: Bool = true
     ) async -> CaptureSource {
-        guard source.filter.style == .display, !overlayIDs.isEmpty else { return source }
-        for attempt in 0..<2 {
+        guard source.filter.style == .display, excludeOwnApp || !overlayIDs.isEmpty else { return source }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        var bestMatchCount = 0
+        var bestFallback: CaptureSource?
+        for attempt in 0..<4 {
             if attempt > 0 { try? await Task.sleep(for: .milliseconds(50)) }
             guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
                 let display = content.displays.first(where: { $0.displayID == displayID })
             else { continue }
-            let excluded = content.windows.filter { window in
-                if overlayIDs.contains(window.windowID) { return true }
-                return hideDesktopIcons && window.windowLayer == CGWindowLevelForKey(.desktopIconWindow)
+            let finderDesktop = hideDesktopIcons ? content.windows.filter { window in
+                window.windowLayer == CGWindowLevelForKey(.desktopIconWindow)
                     && window.owningApplication?.bundleIdentifier == "com.apple.finder"
+            } : []
+            let own = excludeOwnApp ? content.applications.filter { $0.processID == pid } : []
+            let foundOverlays = content.windows.filter { overlayIDs.contains($0.windowID) }
+            let foundIDs = Set(foundOverlays.map(\.windowID))
+            switch overlayExclusionDecision(
+                overlayIDs: overlayIDs, foundWindowIDs: foundIDs,
+                hasOwnApp: !own.isEmpty, excludeOwnApp: excludeOwnApp
+            ) {
+            case .excludeApp:
+                let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: finderDesktop)
+                filter.includeMenuBar = true
+                return CaptureSource(filter: filter, region: source.region)
+            case .excludeAllWindows:
+                let filter = SCContentFilter(display: display, excludingWindows: foundOverlays + finderDesktop)
+                filter.includeMenuBar = true
+                return CaptureSource(filter: filter, region: source.region)
+            case .partialWindows(let matched):
+                if matched.count > bestMatchCount {
+                    bestMatchCount = matched.count
+                    let filter = SCContentFilter(display: display, excludingWindows: foundOverlays + finderDesktop)
+                    filter.includeMenuBar = true
+                    bestFallback = CaptureSource(filter: filter, region: source.region)
+                }
+            case .none:
+                break
             }
-            guard excluded.contains(where: { overlayIDs.contains($0.windowID) }) else { continue }
-            let filter = SCContentFilter(display: display, excludingWindows: excluded)
-            filter.includeMenuBar = true
-            return CaptureSource(filter: filter, region: source.region)
         }
-        return source
+        return bestFallback ?? source
     }
 
-    func run(source: CaptureSource, screen: NSScreen, hideDesktopIcons: Bool = false) async throws -> CGImage {
+    func run(
+        source: CaptureSource, screen: NSScreen, hideDesktopIcons: Bool = false, excludeOwnApp: Bool = true
+    ) async throws -> CGImage {
         let mosaic = ScrollMosaic(axis)
         let size = CGSize(width: 584, height: 78)
         if let region = source.region {
@@ -452,11 +502,12 @@ final class ScrollCapture: ObservableObject {
             bar.close()
             controlPanel = nil
         }
-        let overlayIDs = Set([borderPanel?.windowNumber, bar.windowNumber].compactMap { $0 }.map { CGWindowID($0) })
+        let overlayIDs = Self.validOverlayIDs([borderPanel?.windowNumber, bar.windowNumber])
         let captureSource: CaptureSource
         if source.filter.style == .display, let displayID = screen.displayID {
             captureSource = await Self.excludingOwnOverlays(
-                from: source, displayID: displayID, overlayIDs: overlayIDs, hideDesktopIcons: hideDesktopIcons)
+                from: source, displayID: displayID, overlayIDs: overlayIDs,
+                hideDesktopIcons: hideDesktopIcons, excludeOwnApp: excludeOwnApp)
         } else {
             captureSource = source
         }
