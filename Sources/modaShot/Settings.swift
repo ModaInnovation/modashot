@@ -79,7 +79,32 @@ final class ScreenshotSettings: ObservableObject {
     @Published var generalPageID = UUID()
     static let durations = [3, 5, 10, 15, 30, 0]
     static let defaultsSchemaVersionKey = "defaultsSchemaVersion"
-    static let currentDefaultsSchemaVersion = 1
+    static let currentDefaultsSchemaVersion = 2
+
+    static func migrateDefaultsIfNeeded(_ defaults: UserDefaults) {
+        let version = defaults.integer(forKey: defaultsSchemaVersionKey)
+        guard version < currentDefaultsSchemaVersion else { return }
+        // v0 -> v1：将旧默认值迁移为「保留选区 + 复制并显示浮窗」。
+        if version < 1 {
+            if defaults.object(forKey: "instantShot") as? Bool == true {
+                defaults.set(false, forKey: "instantShot")
+            }
+            if let data = defaults.data(forKey: "screenshotWorkflow"),
+                let saved = try? JSONDecoder().decode(ScreenshotAction.self, from: data),
+                saved.valid, saved == .preview
+            {
+                defaults.set(try? JSONEncoder().encode(ScreenshotAction.copyAndPreview), forKey: "screenshotWorkflow")
+            }
+            if defaults.string(forKey: "screenshotAction") == "preview" {
+                defaults.removeObject(forKey: "screenshotAction")
+            }
+        }
+        // v1 -> v2：一次性将默认全局快捷键刷新为统一 ⌃⇧ 方案，升级后保留用户自定义。
+        if version < 2 {
+            defaults.set(try? JSONEncoder().encode(GlobalKeys.standard), forKey: GlobalKeys.storageKey)
+        }
+        defaults.set(currentDefaultsSchemaVersion, forKey: defaultsSchemaVersionKey)
+    }
     let defaults: UserDefaults
     @Published var drafts: DraftLimits {
         didSet { defaults.set(try? JSONEncoder().encode(drafts), forKey: "draftLimits") }
@@ -255,19 +280,7 @@ final class ScreenshotSettings: ObservableObject {
             else { return nil }
             return value
         }
-        // 仅在 defaultsSchemaVersion 从 0 升至 1 时执行一次：将旧默认值迁移为「保留选区 + 复制并显示浮窗」。
-        if defaults.integer(forKey: Self.defaultsSchemaVersionKey) < Self.currentDefaultsSchemaVersion {
-            if defaults.object(forKey: "instantShot") as? Bool == true {
-                defaults.set(false, forKey: "instantShot")
-            }
-            if load("screenshotWorkflow") == .preview {
-                defaults.set(try? JSONEncoder().encode(ScreenshotAction.copyAndPreview), forKey: "screenshotWorkflow")
-            }
-            if defaults.string(forKey: "screenshotAction") == "preview" {
-                defaults.removeObject(forKey: "screenshotAction")
-            }
-            defaults.set(Self.currentDefaultsSchemaVersion, forKey: Self.defaultsSchemaVersionKey)
-        }
+        Self.migrateDefaultsIfNeeded(defaults)
         let previous: [String: ScreenshotAction] = [
             "preview": .preview, "clipboard": .clipboard,
             "copyAndPreview": .copyAndPreview, "annotate": .annotate,

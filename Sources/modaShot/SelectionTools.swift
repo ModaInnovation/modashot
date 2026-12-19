@@ -13,9 +13,9 @@ enum SelectionCommand: CaseIterable {
     }
     var key: String {
         switch self {
-        case .text: "e"
+        case .text: "o"
         case .qr: "q"
-        case .pin: "i"
+        case .pin: "p"
         case .privacy: "d"
         }
     }

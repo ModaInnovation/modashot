@@ -506,7 +506,8 @@ extension Smoke {
         let restored = ScreenshotSettings(defaults: defaults)
         try check(restored.plan(CaptureTask.first.shortcut) == plan && restored.workflow(.quickCopy) == .copyAndPreview
             && restored.freezeScreen && !restored.includeCursor && !restored.hideDesktopIcons, "捕捉方案未持久化或意外改变全局设置。")
-        try check(Set(CaptureTask.allCases.map(\.shortcut)).count == 10 && CaptureTask.privacy.shortcut == .privateShot,
+        try check(Set(CaptureTask.allCases.map(\.shortcut)).count == CaptureTask.allCases.count
+            && CaptureTask.privacy.shortcut == .privateShot && CaptureTask.scroll.shortcut == .scroll,
             "快捷指令捕捉方式重复或隐私入口错误。")
         let ruler = Mark(tool: .measure, a: CGPoint(x: 120, y: 70), b: CGPoint(x: 30, y: 70), ink: Ink(.measure))
         var area = ruler

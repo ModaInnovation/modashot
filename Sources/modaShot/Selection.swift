@@ -194,10 +194,14 @@ final class SelectionSession: ObservableObject {
     var canCollect: Bool { canInspect && quickCommand == nil && collected.count < FrozenRegion.limit }
     var batchCount: Int { collected.count + (hasArea ? 1 : 0) }
     private let settings: ScreenshotSettings
-    @Published private(set) var inlineEditor: EditorModel?
+    @Published private(set) var inlineEditor: EditorModel? {
+        didSet { observeInlineEditor() }
+    }
     @Published private(set) var hasArea = false
     @Published var annotating = false
-    var hasAnnotations: Bool { !(inlineEditor?.edits.marks.isEmpty ?? true) }
+    @Published private(set) var hasAnnotations = false
+    private var editorEdits: AnyCancellable?
+    private(set) var freezeTaskCount = 0
     var canInspect: Bool { scope == .area && freezes && !shot.isPrivate }
     @Published var inspecting = false {
         didSet {
@@ -240,6 +244,22 @@ final class SelectionSession: ObservableObject {
         inlineEditor = model
         active.installEditor(model)
     }
+    private func observeInlineEditor() {
+        editorEdits = nil
+        guard let inlineEditor else {
+            if hasAnnotations { hasAnnotations = false }
+            return
+        }
+        hasAnnotations = !inlineEditor.edits.marks.isEmpty
+        editorEdits = inlineEditor.$edits
+            .map { !$0.marks.isEmpty }
+            .removeDuplicates()
+            .sink { [weak self] hasMarks in
+                guard let self, self.hasAnnotations != hasMarks else { return }
+                self.hasAnnotations = hasMarks
+            }
+    }
+
     func setAnnotating(_ active: Bool, pickDefaultTool: Bool = true) {
         guard active != annotating else { return }
         if active {
@@ -251,7 +271,7 @@ final class SelectionSession: ObservableObject {
             }
         } else {
             inlineEditor?.canvas?.finishEditing()
-            if let model = inlineEditor, model.tool != .select {
+            if let model = inlineEditor, model.tool != .select || model.selection != nil {
                 model.choose(.select)
             }
             annotating = false
@@ -263,8 +283,14 @@ final class SelectionSession: ObservableObject {
         if scroll != nil && scope != .area {
             select(.area)
         }
-        mode = newMode
-        shot.scroll = newMode == .shot ? scroll : nil
+        // 先写目标实时/长图状态再切 mode，避免录制与长图互切时多余创建并取消冻结帧任务。
+        if newMode == .shot {
+            shot.scroll = scroll
+            mode = newMode
+        } else {
+            mode = newMode
+            shot.scroll = nil
+        }
     }
 
     func startScroll(_ axis: ScrollAxis = .down) {
@@ -278,8 +304,8 @@ final class SelectionSession: ObservableObject {
         shot.annotations = nil
         shot.command = nil
         onLiveCapture?()
-        if mode != .shot { mode = .shot }
         shot.scroll = axis
+        if mode != .shot { mode = .shot }
         confirm()
     }
 
@@ -323,8 +349,9 @@ final class SelectionSession: ObservableObject {
         choices = settings.choices
         shot = ShotOptions(
             action: settings.action, includeCursor: plan?.cursor ?? settings.includeCursor,
-            hideDesktopIcons: plan?.hideIcons ?? settings.hideDesktopIcons, windowShadow: settings.windowShadow,
-            windowClear: settings.windowClear)
+            hideDesktopIcons: plan?.hideIcons ?? settings.hideDesktopIcons,
+            scroll: scope == .area ? plan?.scroll : nil,
+            windowShadow: settings.windowShadow, windowClear: settings.windowClear)
         self.scope = scope
         self.content = content
         self.completion = completion
@@ -449,6 +476,7 @@ final class SelectionSession: ObservableObject {
         if !frames.isEmpty {
             return
         }
+        freezeTaskCount += 1
         refresh = Task {
             do {
                 try await prepareFrames()
@@ -1030,12 +1058,9 @@ final class SelectionView: NSView {
     override func keyDown(with event: NSEvent) {
         guard let session else { return }
         if handleCommand(event) { return }
+        if session.inlineEditor?.canvas?.isEditingText == true { return }
         let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
         let key = event.charactersIgnoringModifiers?.lowercased()
-        if session.canInspect, flags.isEmpty, key == "z", !event.isARepeat {
-            session.inspecting.toggle()
-            return
-        }
         if key == "c", session.inspecting, flags.isEmpty || flags == .shift,
             let loupe, !loupe.isHidden, let sample = loupe.sample {
             do {
@@ -1046,23 +1071,38 @@ final class SelectionView: NSView {
             } catch { NSSound.beep() }
             return
         }
-        if key == "b", session.canCollect, drag == nil, flags.isEmpty, !event.isARepeat {
-            session.collect()
-            return
-        }
-        if !session.multiArea, session.inlineEditor != nil, drag == nil, !event.isARepeat,
-            flags.isEmpty, let command = SelectionCommand.allCases.first(where: { $0.key == key }) {
-            session.confirm(command: command)
-            return
-        }
-        if let model = session.inlineEditor, event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
-            let tool = DrawingTool.allCases.first(where: { $0.key == event.charactersIgnoringModifiers?.lowercased() }),
-            tool != .crop {
-            if !session.annotating && tool != .select {
-                session.setAnnotating(true, pickDefaultTool: false)
+        if session.annotating {
+            if let model = session.inlineEditor, drag == nil, !event.isARepeat,
+                flags.intersection([.command, .control, .option]).isEmpty,
+                let tool = DrawingTool.allCases.first(where: { $0.key == key }), tool != .crop {
+                model.choose(tool)
+                return
             }
-            model.choose(tool)
-            return
+        } else {
+            if session.canInspect, flags.isEmpty, key == "z", !event.isARepeat {
+                session.inspecting.toggle()
+                return
+            }
+            if key == "b", session.canCollect, drag == nil, flags.isEmpty, !event.isARepeat {
+                session.collect()
+                return
+            }
+            if session.reviewing, !session.shot.isPrivate, drag == nil, flags.isEmpty, !event.isARepeat {
+                if key == "e" {
+                    session.setAnnotating(true)
+                    return
+                }
+                if !session.multiArea {
+                    if key == "l" {
+                        session.startScroll(.down)
+                        return
+                    }
+                    if let command = SelectionCommand.allCases.first(where: { $0.key == key }) {
+                        session.confirm(command: command)
+                        return
+                    }
+                }
+            }
         }
         switch event.keyCode {
         case 53:
@@ -1074,8 +1114,6 @@ final class SelectionView: NSView {
                 canvas?.frame = selection
                 bar?.isHidden = false
                 needsDisplay = true
-            } else if let model = session.inlineEditor, model.tool != .select || model.selected != nil {
-                model.choose(.select)
             } else if session.annotating {
                 session.setAnnotating(false)
             } else {
@@ -1083,8 +1121,10 @@ final class SelectionView: NSView {
             }
         case 36, 76:
             if drag == nil && !event.isARepeat { session.confirm() }
-        case 49:
-            if drag == nil && !event.isARepeat { session.select(session.scope == .window ? .area : .window) }
+        case 48, 49:
+            if flags.isEmpty && drag == nil && !event.isARepeat {
+                session.select(session.scope == .window ? .area : .window)
+            }
         case 123...126:
             guard session.scope == .area, !selection.isEmpty, drag == nil, flags.intersection([.command, .control]).isEmpty else { return }
             let resize = flags.contains(.option)
@@ -1143,10 +1183,10 @@ final class SelectionView: NSView {
             } else if session.shot.scroll != nil {
                 label = tr("拖动选择滚动区域　Esc 取消")
             } else if session.mode == .shot {
-                label = session.instantShot ? tr("拖动截图　⇧ 保留选区　空格切换窗口　Esc 取消") : tr("拖动选区　回车截图　空格切换窗口　Esc 取消")
+                label = session.instantShot ? tr("拖动截图　⇧ 保留选区　空格/Tab 切换窗口　Esc 取消") : tr("拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消")
                 if session.canInspect && bounds.width >= 720 { label += "　" + tr("Z 取色") }
             } else {
-                label = tr("拖动选择录制范围　空格切换窗口　Esc 取消")
+                label = tr("拖动选择录制范围　空格/Tab 切换窗口　Esc 取消")
             }
         } else if session.scope == .window {
             label = hovered?.owningApplication?.applicationName ?? tr("点选一个窗口")
@@ -1238,6 +1278,15 @@ struct CaptureBar: View {
             actionRow
                 .padding(.horizontal, 9).padding(.vertical, 7)
                 .solidFloatingSurface(Capsule())
+            if session.reviewing && !session.shot.isPrivate && !session.multiArea {
+                Text(shortcutHint)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.ink.opacity(0.68))
+                    .lineLimit(1)
+                    .padding(.horizontal, 10).padding(.vertical, 3)
+                    .background(.white.opacity(0.9), in: Capsule())
+                    .overlay(Capsule().stroke(Theme.rule, lineWidth: 0.5))
+            }
         }
         .animation(.easeOut(duration: 0.14), value: session.annotating)
         .foregroundStyle(Theme.ink)
@@ -1304,11 +1353,22 @@ struct CaptureBar: View {
         }
     }
 
+    private var shortcutHint: String {
+        if session.annotating {
+            return compactBar
+                ? tr("V/A/R/O/T 切换工具　Esc 收起标注")
+                : tr("V/A/R/O/T/M 切换工具　⌘Z 撤销　Esc 收起标注　↩ 完成")
+        }
+        return compactBar
+            ? tr("E 标注　L 长图　O 文字　P 贴图　↩ 完成")
+            : tr("E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消")
+    }
+
     private var annotateToggle: some View {
         BarPillButton(
             symbol: "pencil.tip",
             label: compactBar ? nil : tr("标注"),
-            title: session.annotating ? tr("收起标注工具") : tr("展开标注工具"),
+            title: session.annotating ? tr("收起标注工具　Esc") : tr("展开标注工具　E"),
             active: session.annotating,
             badge: !session.annotating && session.hasAnnotations
         ) {
@@ -1395,7 +1455,7 @@ struct CaptureBar: View {
             BarPillButton(
                 symbol: ScrollAxis.down.symbol,
                 label: compactBar ? nil : tr("滚动长图"),
-                title: tr("滚动截图（向下）")
+                title: tr("滚动截图（向下）　L")
             ) {
                 session.startScroll(.down)
             }
