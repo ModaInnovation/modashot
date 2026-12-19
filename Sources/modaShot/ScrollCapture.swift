@@ -1,4 +1,5 @@
 import AppKit
+import ScreenCaptureKit
 import SwiftUI
 
 enum ScrollAxis: String, CaseIterable {
@@ -229,18 +230,124 @@ actor ScrollMosaic {
     }
 }
 
+enum ScrollOverlayLayout {
+    static let borderOutset: CGFloat = 4
+    static let barGap: CGFloat = 14
+    static let screenInset: CGFloat = 14
+
+    // 将显示器左上角坐标系的选区矩形转换为 AppKit 全局屏幕坐标（左下角原点）。
+    static func screenRect(for region: CGRect, on screenFrame: CGRect) -> CGRect {
+        CGRect(
+            x: screenFrame.minX + region.minX,
+            y: screenFrame.maxY - region.maxY,
+            width: region.width,
+            height: region.height)
+    }
+
+    static func borderPanelFrame(for region: CGRect, on screenFrame: CGRect, outset: CGFloat = borderOutset) -> CGRect {
+        screenRect(for: region, on: screenFrame)
+            .insetBy(dx: -outset, dy: -outset)
+            .intersection(screenFrame)
+            .integral
+    }
+
+    // 优先将悬浮控制条摆放在选区外侧；贴边占满屏幕时避开新内容进入的滚动边缘。
+    static func controlOrigin(
+        barSize: CGSize, region: CGRect?, axis: ScrollAxis, screenFrame: CGRect, visibleFrame: CGRect
+    ) -> CGPoint {
+        func clampX(_ preferred: CGFloat) -> CGFloat {
+            let low = visibleFrame.minX + screenInset
+            let high = max(low, visibleFrame.maxX - barSize.width - screenInset)
+            return min(max(preferred, low), high).rounded()
+        }
+        func clampY(_ preferred: CGFloat) -> CGFloat {
+            let low = visibleFrame.minY + screenInset
+            let high = max(low, visibleFrame.maxY - barSize.height - screenInset)
+            return min(max(preferred, low), high).rounded()
+        }
+        guard let region else {
+            return CGPoint(x: clampX(visibleFrame.midX - barSize.width / 2), y: clampY(visibleFrame.minY + 22))
+        }
+        let target = screenRect(for: region, on: screenFrame)
+        let belowY = target.minY - barGap - barSize.height
+        if belowY >= visibleFrame.minY + screenInset {
+            return CGPoint(x: clampX(target.midX - barSize.width / 2), y: belowY.rounded())
+        }
+        let aboveY = target.maxY + barGap
+        if aboveY + barSize.height <= visibleFrame.maxY - screenInset {
+            return CGPoint(x: clampX(target.midX - barSize.width / 2), y: aboveY.rounded())
+        }
+        let rightX = target.maxX + barGap
+        if rightX + barSize.width <= visibleFrame.maxX - screenInset {
+            return CGPoint(x: rightX.rounded(), y: clampY(target.midY - barSize.height / 2))
+        }
+        let leftX = target.minX - barGap - barSize.width
+        if leftX >= visibleFrame.minX + screenInset {
+            return CGPoint(x: leftX.rounded(), y: clampY(target.midY - barSize.height / 2))
+        }
+        switch axis {
+        case .down:
+            return CGPoint(x: clampX(target.midX - barSize.width / 2), y: clampY(visibleFrame.maxY - barSize.height - screenInset))
+        case .up:
+            return CGPoint(x: clampX(target.midX - barSize.width / 2), y: clampY(visibleFrame.minY + screenInset))
+        case .right:
+            return CGPoint(x: clampX(visibleFrame.minX + screenInset), y: clampY(visibleFrame.minY + screenInset))
+        case .left:
+            return CGPoint(x: clampX(visibleFrame.maxX - barSize.width - screenInset), y: clampY(visibleFrame.minY + screenInset))
+        }
+    }
+}
+
+@MainActor
+private final class ScrollRegionBorderView: NSView {
+    let targetRect: CGRect
+    var paused = false { didSet { if paused != oldValue { needsDisplay = true } } }
+
+    init(frame: CGRect, targetRect: CGRect) {
+        self.targetRect = targetRect
+        super.init(frame: frame)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.clear.setFill()
+        bounds.fill(using: .copy)
+        let strokeRect = targetRect.insetBy(dx: -2, dy: -2).intersection(bounds.insetBy(dx: 1.5, dy: 1.5))
+        guard strokeRect.width > 1, strokeRect.height > 1 else { return }
+        let path = NSBezierPath(roundedRect: strokeRect, xRadius: 3, yRadius: 3)
+        NSColor.white.withAlphaComponent(0.9).setStroke()
+        path.lineWidth = 3.2
+        path.stroke()
+        let borderColor = paused ? NSColor.systemOrange : Theme.tint
+        borderColor.setStroke()
+        path.lineWidth = 2
+        if paused {
+            let dash: [CGFloat] = [6, 4]
+            path.setLineDash(dash, count: dash.count, phase: 0)
+        }
+        path.stroke()
+    }
+}
+
 @MainActor
 final class ScrollCapture: ObservableObject {
     enum Edit { case undo, adjust(Int) }
     @Published var status = tr("准备中…")
     @Published var ready = false
-    @Published var paused = false { didSet { wake() } }
+    @Published var paused = false {
+        didSet {
+            (borderPanel?.contentView as? ScrollRegionBorderView)?.paused = paused
+            wake()
+        }
+    }
     @Published var preview: CGImage?
     @Published var canUndo = false
     @Published private(set) var edit: Edit?
     let axis: ScrollAxis
     var done = false { didSet { wake() } }
     var cancelled = false
+    private(set) var borderPanel: NSPanel?
+    private(set) var controlPanel: NSPanel?
     private var lastLength = 0
     private var delay: Task<Void, Never>?
     private var waiting: CheckedContinuation<Void, Never>?
@@ -273,14 +380,85 @@ final class ScrollCapture: ObservableObject {
         paused = true
         edit = action
     }
-    func run(source: CaptureSource, screen: NSScreen) async throws -> CGImage {
+
+    private func makeBorderPanel(for region: CGRect, on screen: NSScreen) -> NSPanel {
+        let frame = ScrollOverlayLayout.borderPanelFrame(for: region, on: screen.frame)
+        let target = ScrollOverlayLayout.screenRect(for: region, on: screen.frame)
+        let panel = NSPanel(
+            contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.hasShadow = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.ignoresMouseEvents = true
+        panel.animationBehavior = .none
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        let view = ScrollRegionBorderView(
+            frame: CGRect(origin: .zero, size: frame.size),
+            targetRect: target.offsetBy(dx: -frame.minX, dy: -frame.minY))
+        view.paused = paused
+        panel.contentView = view
+        panel.setFrame(frame, display: true)
+        panel.orderFrontRegardless()
+        return panel
+    }
+
+    // 滚动截图启动前可能已隐藏全部自有窗口，需在浮条与边框上屏后刷新过滤器以排除边框与悬浮控制条。
+    private static func excludingOwnOverlays(
+        from source: CaptureSource, displayID: CGDirectDisplayID, overlayIDs: Set<CGWindowID>,
+        hideDesktopIcons: Bool
+    ) async -> CaptureSource {
+        guard source.filter.style == .display, !overlayIDs.isEmpty else { return source }
+        for attempt in 0..<2 {
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                let display = content.displays.first(where: { $0.displayID == displayID })
+            else { continue }
+            let excluded = content.windows.filter { window in
+                if overlayIDs.contains(window.windowID) { return true }
+                return hideDesktopIcons && window.windowLayer == CGWindowLevelForKey(.desktopIconWindow)
+                    && window.owningApplication?.bundleIdentifier == "com.apple.finder"
+            }
+            guard excluded.contains(where: { overlayIDs.contains($0.windowID) }) else { continue }
+            let filter = SCContentFilter(display: display, excludingWindows: excluded)
+            filter.includeMenuBar = true
+            return CaptureSource(filter: filter, region: source.region)
+        }
+        return source
+    }
+
+    func run(source: CaptureSource, screen: NSScreen, hideDesktopIcons: Bool = false) async throws -> CGImage {
         let mosaic = ScrollMosaic(axis)
-        let size = CGSize(width: 584, height: 82)
-        let bar = floatingPanel(ScrollControls(session: self), size: size,
-            origin: CGPoint(x: screen.visibleFrame.midX - size.width / 2, y: screen.visibleFrame.minY + 22))
+        let size = CGSize(width: 584, height: 78)
+        if let region = source.region {
+            borderPanel = makeBorderPanel(for: region, on: screen)
+        }
+        let origin = ScrollOverlayLayout.controlOrigin(
+            barSize: size, region: source.region, axis: axis, screenFrame: screen.frame, visibleFrame: screen.visibleFrame)
+        let bar = floatingPanel(ScrollControls(session: self), size: size, origin: origin)
+        bar.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        bar.animationBehavior = .none
+        controlPanel = bar
         defer {
-            bar.close()
+            borderPanel?.orderOut(nil)
+            borderPanel?.contentView = nil
+            borderPanel?.close()
+            borderPanel = nil
+            bar.orderOut(nil)
             bar.contentView = nil
+            bar.close()
+            controlPanel = nil
+        }
+        let overlayIDs = Set([borderPanel?.windowNumber, bar.windowNumber].compactMap { $0 }.map { CGWindowID($0) })
+        let captureSource: CaptureSource
+        if source.filter.style == .display, let displayID = screen.displayID {
+            captureSource = await Self.excludingOwnOverlays(
+                from: source, displayID: displayID, overlayIDs: overlayIDs, hideDesktopIcons: hideDesktopIcons)
+        } else {
+            captureSource = source
         }
         while !done {
             try Task.checkCancellation()
@@ -292,7 +470,7 @@ final class ScrollCapture: ObservableObject {
                     case .adjust(let delta): try await update(mosaic.adjust(delta), mosaic: mosaic)
                     }
                 } else if !paused {
-                    let frame = try await source.screenshot()
+                    let frame = try await captureSource.screenshot()
                     if !paused && !done {
                         if let length = try await mosaic.append(frame) {
                             try await update(length, mosaic: mosaic)
@@ -324,6 +502,14 @@ final class ScrollCapture: ObservableObject {
 
 struct ScrollControls: View {
     @ObservedObject var session: ScrollCapture
+    private var previewAlignment: Alignment {
+        switch session.axis {
+        case .down: .bottom
+        case .up: .top
+        case .right: .trailing
+        case .left: .leading
+        }
+    }
     var body: some View {
         HStack(spacing: 7) {
             ToolButton(symbol: "xmark", title: tr("取消")) {
@@ -331,12 +517,21 @@ struct ScrollControls: View {
                 session.done = true
             }
             if let preview = session.preview {
-                Image(decorative: preview, scale: 1).resizable().scaledToFit().frame(width: 64, height: 60)
+                Image(decorative: preview, scale: 1)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 52, height: 52, alignment: previewAlignment)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.rule, lineWidth: 0.75))
             }
             VStack(alignment: .leading, spacing: 3) {
-                Label(tr(session.axis.rawValue), systemImage: session.axis.symbol).fontWeight(.medium)
+                HStack(spacing: 5) {
+                    Circle().fill(session.paused ? Color.orange : Theme.accent).frame(width: 7, height: 7)
+                    Label(tr(session.axis.rawValue), systemImage: session.axis.symbol).fontWeight(.medium)
+                }
                 Text(session.status).font(.callout).monospacedDigit().foregroundStyle(.secondary).lineLimit(2)
             }.frame(maxWidth: .infinity, alignment: .leading)
+            Separator()
             Group {
                 ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销上次拼接")) { session.request(.undo) }
                 ToolButton(symbol: "minus", title: tr("接缝缩短 1 像素")) { session.request(.adjust(-1)) }
@@ -346,6 +541,10 @@ struct ScrollControls: View {
                 session.paused.toggle()
             }.disabled(!session.ready || session.edit != nil)
             Button(tr("完成")) { session.done = true }.primaryAction(Theme.accent).disabled(!session.ready || session.edit != nil)
-        }.padding(10).floatingSurface(RoundedRectangle(cornerRadius: 22)).preferredColorScheme(.light)
+        }.padding(.horizontal, 10).padding(.vertical, 8)
+            .solidFloatingSurface(RoundedRectangle(cornerRadius: 20))
+            .foregroundStyle(Theme.ink)
+            .environment(\.appearsActive, true)
+            .preferredColorScheme(.light)
     }
 }

@@ -921,6 +921,14 @@ struct Smoke {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try checkLanguage()
         if !CommandLine.arguments.contains("--ci") {
+            if CommandLine.arguments.contains("--scroll") {
+                try await checkScrollOverlay(live: true)
+                for axis in ScrollAxis.allCases {
+                    let full = try page(axis)
+                    try await liveScroll(axis, page: full)
+                }
+                return
+            }
             try await checkSelectionReview()
             if CommandLine.arguments.contains("--selection") { return }
         }
