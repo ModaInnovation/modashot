@@ -182,13 +182,97 @@ struct CaptureSource {
         }
         if let image = await windowFrame?.value { return image }
         if let frozen { return try frozen.cropped(to: windowBounds ?? region) }
+        if filter.style == .window && region == nil && shadow {
+            return try await windowShadowScreenshot(includeCursor: includeCursor, transparent: transparent)
+        }
         let config = configuration()
         config.showsCursor = includeCursor
         if filter.style == .window {
-            config.ignoreShadowsSingleWindow = !shadow
+            config.ignoreShadowsSingleWindow = true
             config.shouldBeOpaque = !transparent
         }
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    }
+
+    private func windowShadowScreenshot(includeCursor: Bool, transparent: Bool) async throws -> CGImage {
+        let image: CGImage
+        if #available(macOS 26.0, *) {
+            let config = SCScreenshotConfiguration()
+            config.showsCursor = includeCursor
+            config.ignoreShadows = false
+            let output = try await SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: config)
+            if let sdr = output.sdrImage {
+                image = sdr
+            } else {
+                image = try await legacyWindowShadowScreenshot(includeCursor: includeCursor)
+            }
+        } else {
+            image = try await legacyWindowShadowScreenshot(includeCursor: includeCursor)
+        }
+        return transparent ? image : Self.flattenOpaque(image)
+    }
+
+    func legacyWindowShadowScreenshot(includeCursor: Bool) async throws -> CGImage {
+        let scale = CGFloat(filter.pointPixelScale)
+        let pad: CGFloat = 200
+        let config = configuration()
+        (config.width, config.height) = Self.pixels(
+            CGSize(width: points.width + pad, height: points.height + pad), scale: scale, limit: nil)
+        config.scalesToFit = false
+        config.showsCursor = includeCursor
+        config.ignoreShadowsSingleWindow = false
+        config.shouldBeOpaque = false
+        let raw = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        return Self.trimTransparent(raw)
+    }
+
+    static func flattenOpaque(_ image: CGImage) -> CGImage {
+        let rect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let space = image.colorSpace ?? srgb
+        let context = CGContext(
+            data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+            ?? CGContext(
+                data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+                space: srgb, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        guard let context else { return image }
+        context.setFillColor(NSColor.white.cgColor)
+        context.fill(rect)
+        context.draw(image, in: rect)
+        return context.makeImage() ?? image
+    }
+
+    static func trimTransparent(_ image: CGImage) -> CGImage {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return image }
+        let bytesPerRow = width * 4
+        var buffer = [UInt8](repeating: 0, count: height * bytesPerRow)
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: &buffer, width: width, height: height, bitsPerComponent: 8, bytesPerRow: bytesPerRow,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return image }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var minX = width
+        var maxX = -1
+        var minY = height
+        var maxY = -1
+        for y in 0..<height {
+            let row = y * bytesPerRow
+            for x in 0..<width {
+                if buffer[row + x * 4 + 3] != 0 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return image }
+        let crop = CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+        return image.cropping(to: crop) ?? image
     }
 }
 
