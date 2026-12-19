@@ -100,6 +100,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     var batchSaves = 0
     var conversion: Task<Void, Never>?
     private var settingsWindow: SettingsWindow?
+    private(set) var shortcutGuideWindow: ShortcutGuideWindow?
     private var restoreSettings = false
     let keys: GlobalKeys
     private var status: NSStatusItem?
@@ -111,7 +112,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private(set) var scanNoticeText: String?
     private var cancelKey: Any?
     private var recorder: Recorder?
-    let recordings = RecordingStore()
+    let recordings: RecordingStore
     let drafts: DraftLibrary
     private var discardOnQuit = false
     private(set) var previews: [PreviewCard] = []
@@ -131,12 +132,14 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private var didOpen = false
     private var previousApp: NSRunningApplication?
     private var unsaved = Set<URL>()
+    var hasUnsavedRecordings: Bool { !unsaved.isEmpty }
     private var savingScreenshots = 0
     private var openRequests = Set<UUID>()
     private var icon: NSImage?
 
-    init(defaults: UserDefaults = .standard, drafts: DraftLibrary? = nil) {
+    init(defaults: UserDefaults = .standard, drafts: DraftLibrary? = nil, recordings: RecordingStore? = nil) {
         self.drafts = drafts ?? DraftLibrary()
+        self.recordings = recordings ?? RecordingStore()
         settings = ScreenshotSettings(defaults: defaults)
         recall = CaptureRecall(settings: settings)
         keys = GlobalKeys(defaults: defaults)
@@ -211,6 +214,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         buildMainMenu()
         updateStatus()
         settingsWindow?.title = tr("modaShot 设置")
+        shortcutGuideWindow?.title = tr("快捷键速查")
         libraryWindow?.title = tr("搜索截图")
         comparisonWindow?.title = tr("双图对比")
         privacyWindow?.title = tr("核对遮挡")
@@ -284,6 +288,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         if let recorder {
             item(tr("停止录制　") + durationText(recorder.seconds), "stop.circle", .stop) { recorder.stop() }
             item(recorder.state == .paused ? tr("继续录制") : tr("暂停录制"), "pause.circle", .pause) { recorder.toggle() }
+            item(tr("放弃录制"), "xmark.circle") { recorder.requestCancel() }
             return
         }
         if loading != nil || selection != nil {
@@ -501,24 +506,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }
     }
     func shortcuts() {
-        let alert = NSAlert()
-        alert.messageText = tr("modaShot　快捷键")
-        let selectionHelp = settings.instantShot ? tr("截图时松手即可完成，按住 ⇧ 松手可微调。") : tr("可直接在选区内标注，按回车完成。")
-        let keySummary = Shortcut.allCases.map { key in
-            key.title + "　" + (keys.bindings[key] == nil ? tr("未设置") : keys.hint(key))
-        }.joined(separator: "\n")
-        let text =
-            [keySummary, selectionHelp, tr("空格/Tab 切换窗口，回车确认，Esc 取消。"),
-             tr("⌥ 方向键扩展选区，加按 ⇧ 收缩。冻结画面按 Z 取色，C 复制 HEX，⇧C 复制 RGB。"),
-             ([tr("E 标注　L 滚动截图")] + SelectionCommand.allCases.map { $0.key.uppercased() + " " + $0.title })
-                .joined(separator: "　"),
-             DrawingTool.allCases.map { $0.key.uppercased() + " " + tr($0.rawValue) }.joined(separator: "　")]
-            .joined(separator: "\n\n")
-        alert.informativeText = text
-        alert.addButton(withTitle: tr("完成"))
-        alert.addButton(withTitle: tr("打开示例"))
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertSecondButtonReturn { example() }
+        let window = shortcutGuideWindow ?? ShortcutGuideWindow(keys: keys, settings: settings, studio: self)
+        window.delegate = self
+        shortcutGuideWindow = window
+        presentWindow(window)
     }
     func error(_ error: Error) {
         let a = NSAlert()
@@ -618,6 +609,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             keys.cancel()
             settingsWindow = nil
             restoreSettings = false
+            return
+        }
+        if let window = notification.object as? ShortcutGuideWindow, window === shortcutGuideWindow {
+            shortcutGuideWindow = nil
             return
         }
         guard let win = notification.object as? MainWindow else { return }
@@ -1132,12 +1127,13 @@ extension Studio {
     }
     private func syncAccessoryPolicyIfIdle() {
         guard loading == nil, selection == nil, recorder == nil,
-            startWindow == nil, settingsWindow == nil, windows.isEmpty,
+            startWindow == nil, settingsWindow == nil, shortcutGuideWindow == nil, windows.isEmpty,
             libraryWindow == nil, batchWindow == nil, comparisonWindow == nil, privacyWindow == nil else { return }
         if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
     }
     func hideOwnWindowsForLiveCapture() {
         startWindow?.close()
+        shortcutGuideWindow?.close()
         libraryWindow?.close()
         batchWindow?.close()
         clipPreview?.model.pause()
@@ -1325,20 +1321,11 @@ extension Studio {
                     let folder = try recordings.create(name: name, mode: mode, fps: options.fps)
                     let rec = Recorder(
                         mode, source: source, options: options, screen: screen, directory: folder, name: name
-                    ) { clip, error in
-                        self.recorder = nil
-                        if clip == nil { try? self.recordings.removeEmpty(folder) }
-                        self.recordings.refreshSize()
-                        self.updateStatus()
-                        self.keys.setRecording(false)
-                        self.restoreWindows()
-                        if let clip {
-                            self.unsaved.formUnion(clip.files)
-                            let entry = Recent(media: .recording(clip))
-                            self.remember(entry)
-                            self.presentRecording(entry, screen: screen)
-                        }
-                        if let error { self.error(error) }
+                    ) { [weak studio = self] clip, error in
+                        guard let studio else { return }
+                        let cancelled = studio.recorder?.cancelled ?? false
+                        studio.completeRecording(
+                            folder: folder, clip: clip, error: error, cancelled: cancelled, screen: screen)
                     }
                     recorder = rec
                     loading = nil
@@ -1354,6 +1341,25 @@ extension Studio {
                 }
             }
         }
+    }
+    func completeRecording(folder: URL, clip: Clip?, error: Error?, cancelled: Bool, screen: NSScreen?) {
+        recorder = nil
+        if cancelled {
+            try? recordings.remove(folder)
+        } else if clip == nil {
+            try? recordings.removeEmpty(folder)
+        }
+        recordings.refreshSize()
+        updateStatus()
+        keys.setRecording(false)
+        restoreWindows()
+        if !cancelled, let clip {
+            unsaved.formUnion(clip.files)
+            let entry = Recent(media: .recording(clip))
+            remember(entry)
+            if let screen { presentRecording(entry, screen: screen) }
+        }
+        if !cancelled, let error { self.error(error) }
     }
     private func permission(mic: Bool) {
         let a = NSAlert()

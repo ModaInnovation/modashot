@@ -10,6 +10,10 @@ struct CapturePlan: Codable, Equatable {
     var instant: Bool?
 
     var symbol: String { (scope == .area ? scroll?.symbol : nil) ?? scope.symbol }
+    var scopeSummary: String {
+        if scope == .area, let scroll { return tr(scroll.rawValue) }
+        return tr(scope.rawValue)
+    }
 
     func title(for key: Shortcut) -> String {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -25,6 +29,11 @@ extension ScreenshotSettings {
     func plan(_ shortcut: Shortcut?) -> CapturePlan? {
         guard let shortcut, Shortcut.plans.contains(shortcut) else { return nil }
         return plans[shortcut.rawValue] ?? CapturePlan()
+    }
+
+    func planSummary(_ shortcut: Shortcut) -> (scope: String, workflow: String)? {
+        guard let plan = plan(shortcut) else { return nil }
+        return (plan.scopeSummary, workflow(shortcut).title)
     }
 }
 

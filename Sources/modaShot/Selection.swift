@@ -198,6 +198,7 @@ final class SelectionSession: ObservableObject {
         didSet { observeInlineEditor() }
     }
     @Published private(set) var hasArea = false
+    @Published private(set) var hasHoveredWindow = false
     @Published var annotating = false
     @Published private(set) var hasAnnotations = false
     private var editorEdits: AnyCancellable?
@@ -211,6 +212,14 @@ final class SelectionSession: ObservableObject {
         }
     }
     var reviewing: Bool { hasArea && scope == .area && mode == .shot && shot.scroll == nil }
+    var canQuickWindowAction: Bool {
+        scope == .window && mode == .shot && shot.scroll == nil && !shot.isPrivate && !multiArea
+            && quickCommand == nil && active?.hovered != nil
+    }
+    func syncHoveredWindow() {
+        let next = active?.hovered != nil
+        if next != hasHoveredWindow { hasHoveredWindow = next }
+    }
 
     func updateArea(_ rect: CGRect) {
         let valid = rect.width >= 4 && rect.height >= 4
@@ -558,6 +567,7 @@ final class SelectionSession: ObservableObject {
         view.window?.makeFirstResponder(view)
         view.bar?.isHidden = false
         view.reset()
+        syncHoveredWindow()
     }
     func select(_ newScope: Scope) {
         guard !multiArea, newScope != scope else { return }
@@ -704,8 +714,9 @@ final class SelectionSession: ObservableObject {
     }
 
     func confirm(action: ScreenshotAction? = nil, command: SelectionCommand? = nil) {
+        let allowsOverride = (reviewing && !shot.isPrivate) || canQuickWindowAction
         guard let view = active, !closed,
-            (action == nil && command == nil) || (reviewing && !shot.isPrivate) else { return }
+            (action == nil && command == nil) || allowsOverride else { return }
         if let refresh {
             Task { [weak self] in
                 await refresh.value
@@ -725,7 +736,13 @@ final class SelectionSession: ObservableObject {
                 return
             }
             shot.sourceApp = window.owningApplication?.applicationName
-            shot.command = quickCommand
+            if let action { shot.action = action }
+            if !shot.isPrivate && action == nil && mode == .shot && shot.scroll == nil {
+                shot.command = command ?? quickCommand
+                if shot.command == .privacy { shot.isPrivate = true }
+            } else {
+                shot.command = quickCommand
+            }
             let frozen = frame(for: view.display)
             let filter = frozen == nil ? SCContentFilter(desktopIndependentWindow: window) : displayFilter(view.display)
             let triggerWindowFrame = windowFrames[window.windowID]
@@ -787,7 +804,9 @@ final class SelectionView: NSView {
     fileprivate var draftEditor: EditorModel?
     private var savedArea: CGRect = .zero
     var handleRadius: CGFloat { max(1, min(9, min(selection.width, selection.height) / 5)) }
-    var hovered: SCWindow?
+    var hovered: SCWindow? {
+        didSet { session?.syncHoveredWindow() }
+    }
     private var drag: BoxDrag?
     private var editorChanges: AnyCancellable?
     private weak var canvas: DrawingView?
@@ -1044,14 +1063,18 @@ final class SelectionView: NSView {
     }
     func handleCommand(_ event: NSEvent) -> Bool {
         guard let session, session.inlineEditor?.canvas?.isEditingText != true else { return false }
-        if session.multiArea && !session.hasArea && event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command,
-            event.charactersIgnoringModifiers == "z" {
+        let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if session.multiArea && !session.hasArea && flags == .command && key == "z" {
             session.removeLastRegion()
             return true
         }
+        if session.canQuickWindowAction, hovered != nil, !event.isARepeat, flags == .command, key == "c" {
+            session.confirm(action: .clipboard)
+            return true
+        }
         guard let model = session.inlineEditor else { return false }
-        let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
-        switch (flags, event.charactersIgnoringModifiers?.lowercased()) {
+        switch (flags, key) {
         case (.command, "c"): session.confirm(action: .clipboard)
         case (.command, "s"): session.confirm(action: .file)
         case (.command, "z"): model.undo()
@@ -1085,6 +1108,16 @@ final class SelectionView: NSView {
                 return
             }
         } else {
+            if session.canQuickWindowAction, hovered != nil, drag == nil, flags.isEmpty, !event.isARepeat {
+                if key == "p" {
+                    session.confirm(command: .pin)
+                    return
+                }
+                if key == "o" {
+                    session.confirm(command: .text)
+                    return
+                }
+            }
             if session.canInspect, flags.isEmpty, key == "z", !event.isARepeat {
                 session.inspecting.toggle()
                 return
@@ -1270,8 +1303,13 @@ struct CaptureBar: View {
     @AppStorage("clicks") var clicks = false
     @AppStorage("mic") var mic = false
     @AppStorage("systemAudio") var systemAudio = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var compactBar: Bool { availableWidth < 860 }
+    private var showShortcutHint: Bool {
+        (session.reviewing && !session.shot.isPrivate && !session.multiArea)
+            || (session.hasHoveredWindow && session.canQuickWindowAction)
+    }
 
     var body: some View {
         VStack(spacing: 6) {
@@ -1284,7 +1322,7 @@ struct CaptureBar: View {
             actionRow
                 .padding(.horizontal, 9).padding(.vertical, 7)
                 .solidFloatingSurface(Capsule())
-            if session.reviewing && !session.shot.isPrivate && !session.multiArea {
+            if showShortcutHint {
                 Text(shortcutHint)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Theme.ink.opacity(0.68))
@@ -1294,7 +1332,7 @@ struct CaptureBar: View {
                     .overlay(Capsule().stroke(Theme.rule, lineWidth: 0.5))
             }
         }
-        .animation(.easeOut(duration: 0.14), value: session.annotating)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: session.annotating)
         .foregroundStyle(Theme.ink)
         .environment(\.appearsActive, true)
         .environment(\.colorScheme, .light)
@@ -1359,7 +1397,12 @@ struct CaptureBar: View {
         }
     }
 
-    private var shortcutHint: String {
+    var shortcutHint: String {
+        if session.hasHoveredWindow && session.canQuickWindowAction {
+            return compactBar
+                ? tr("⌘C 复制　O 文字　P 贴图　↩ 截图")
+                : tr("单击/↩ 截图　⌘C 复制　O 文字　P 贴图　空格 区域　Esc 取消")
+        }
         if session.annotating {
             return compactBar
                 ? tr("V/A/R/O/T 切换工具　Esc 收起标注")

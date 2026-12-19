@@ -17,6 +17,7 @@ extension Smoke {
         try checkShortcutDefaultsAndMigration()
         try checkSlimMenuAndStartWindow()
         try await checkEditorToolbarPinAndLoupe()
+        try await checkRecordingCancelSettingsAndGuide()
         settings.privateKeywords = "internal.example\nProject Phoenix"
         let rules = ScreenshotSettings(defaults: defaults).privateKeywords
         let samples = ["hello@example.com", "182 0000 0000", "10.2.3.4", "/Users/test/Documents/",
@@ -719,5 +720,159 @@ extension Smoke {
         }
         try check(NSPasteboard.general.changeCount == generalBefore, "PR 3 单测意外污染了系统剪贴板。")
         print("编辑器快捷键、文本防误触、工具栏分层、贴图键盘操作与取色轻提示通过")
+    }
+
+    @MainActor static func checkRecordingCancelSettingsAndGuide() async throws {
+        // 1. 录屏取消 >5s 确认阈值与取消后彻底清理临时目录、无历史/无未导出状态
+        try check(!Recorder.shouldConfirmCancel(elapsed: 0) && !Recorder.shouldConfirmCancel(elapsed: 5.0)
+            && Recorder.shouldConfirmCancel(elapsed: 5.01) && Recorder.shouldConfirmCancel(elapsed: 12),
+            "录屏取消 5 秒防误触阈值判断错误。")
+        let suite = "modaShot.pr4." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("modaShot-pr4-" + UUID().uuidString, isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+        let store = RecordingStore(root: tempRoot)
+        let studio = Studio(defaults: defaults, recordings: store)
+        let folder = try store.create(name: "取消测试", mode: .video, fps: 30)
+        let part = folder.appendingPathComponent("000000-temp.mp4")
+        try Data("partial-recording".utf8).write(to: part)
+        store.refreshSize()
+        try check(FileManager.default.fileExists(atPath: folder.path) && store.bytes > 0, "录制临时片段未创建。")
+        studio.completeRecording(folder: folder, clip: nil, error: nil, cancelled: true, screen: NSScreen.main)
+        let recovered = await store.recover()
+        try check(!FileManager.default.fileExists(atPath: folder.path) && store.bytes == 0
+            && !studio.hasUnsavedRecordings && studio.history.isEmpty && studio.clipPreview == nil && recovered.isEmpty,
+            "取消录制后残留临时目录、未导出录制状态、历史项或预览浮窗。")
+        // 1b. requestCancel() 确认弹窗期间重入拦截，以及确认期间外部中断进入 .finishing 后 cancel() 仍正确走取消清理
+        let opts = RecordingOptions(.video, defaults: defaults)
+        var reentryCompletions = 0
+        let reentryRec = Recorder(.video, source: nil, options: opts, screen: nil, directory: tempRoot, name: "reentry") { _, _ in
+            reentryCompletions += 1
+        }
+        reentryRec.setStateForTest(.paused, seconds: 6.0)
+        var confirmCalls = 0
+        var shouldConfirm = false
+        reentryRec.confirmCancel = { [weak reentryRec] _ in
+            confirmCalls += 1
+            reentryRec?.requestCancel()
+            return shouldConfirm
+        }
+        reentryRec.requestCancel()
+        try check(confirmCalls == 1 && !reentryRec.cancelled && reentryCompletions == 0,
+            "requestCancel() 重入保护失效或取消确认被误提交。")
+        shouldConfirm = true
+        reentryRec.requestCancel()
+        try check(confirmCalls == 2 && reentryRec.cancelled && reentryCompletions == 1,
+            "requestCancel() 复位 confirmingCancel 后未能再次确认取消。")
+        let raceFolder = try store.create(name: "竞态取消", mode: .video, fps: 30)
+        let racePart = raceFolder.appendingPathComponent("000000-race.mp4")
+        try Data("race-recording".utf8).write(to: racePart)
+        var raceClip: Clip?
+        var raceError: Error?
+        var raceFinished = false
+        var raceRecBox: Recorder?
+        let raceRec = Recorder(.video, source: nil, options: opts, screen: nil, directory: raceFolder, name: "竞态取消") { clip, error in
+            raceClip = clip
+            raceError = error
+            raceFinished = true
+            let wasCancelled = raceRecBox?.cancelled ?? false
+            studio.completeRecording(folder: raceFolder, clip: clip, error: error, cancelled: wasCancelled, screen: NSScreen.main)
+        }
+        raceRecBox = raceRec
+        raceRec.setStateForTest(.paused, seconds: 6.5)
+        raceRec.confirmCancel = { [weak raceRec] _ in
+            // 模拟弹窗期间发生外部中断，Recorder 进入 .finishing 后用户再点击放弃录制。
+            raceRec?.setStateForTest(.finishing, seconds: 6.5)
+            return true
+        }
+        raceRec.requestCancel()
+        try check(raceRec.cancelAfterTransition && !raceFinished, ".finishing 态调用 cancel() 未标记 cancelAfterTransition。")
+        raceRec.completeSegment(file: racePart, pausing: false, external: nil)
+        raceRecBox = nil
+        try check(raceFinished && raceRec.cancelled && raceClip == nil && raceError == nil
+            && !FileManager.default.fileExists(atPath: raceFolder.path)
+            && !studio.hasUnsavedRecordings && studio.history.isEmpty && studio.clipPreview == nil,
+            ".finishing 态取消后 endSegment 仍按正常完成写入未导出录制或历史。")
+
+        // 2. 截图设置动态流程摘要 + CapturePlan 折叠摘要标签 + 窗口宽度范围
+        let prevLang = AppLocale.shared.preference
+        defer { AppLocale.shared.preference = prevLang }
+        try check((680...860).contains(SettingsWindow.defaultSize.width)
+            && (680...860).contains(ShortcutGuideWindow.defaultSize.width), "设置或速查窗口默认宽度超出 680–860pt 规范。")
+        let prefs = studio.settings
+        AppLocale.shared.preference = .chinese
+        try check(prefs.flowSummary == "当前流程：框选松手 → 保留选区动作栏 → 复制并显示浮窗", "默认中文流程摘要错误。")
+        prefs.instantShot = true
+        prefs.action = .clipboard
+        try check(prefs.flowSummary == "当前流程：框选松手 → 立即截图 → 仅复制到剪贴板", "切换即时截图后流程摘要未更新。")
+        prefs.instantShot = false
+        prefs.action = .annotate
+        AppLocale.shared.preference = .english
+        try check(prefs.flowSummary == "Flow: Drag & release → Selection Action Bar → Open in Editor", "英文流程摘要错误。")
+        AppLocale.shared.preference = .chinese
+        let defaultPlan = prefs.planSummary(.quickCopy)
+        try check(defaultPlan?.scope == "区域" && defaultPlan?.workflow == "仅复制到剪贴板", "捕捉方案默认折叠摘要错误。")
+        prefs.plans[Shortcut.quickCopy.rawValue] = CapturePlan(name: "长图存档", scope: .area, scroll: .down)
+        prefs.workflows[Shortcut.quickCopy.rawValue] = .copyAndPreview
+        let customPlan = prefs.planSummary(.quickCopy)
+        try check(customPlan?.scope == "向下滚动" && customPlan?.workflow == "复制并显示浮窗", "捕捉方案修改后折叠摘要未同步。")
+        prefs.plans[Shortcut.quickCopy.rawValue] = CapturePlan(scope: .window)
+        try check(prefs.planSummary(.quickCopy)?.scope == "窗口", "窗口捕捉方案折叠摘要错误。")
+
+        // 3. 快捷键速查分组数据、自定义热键同步、双语校验与单实例 Esc / ⌘W 关闭
+        let customDefaults = UserDefaults(suiteName: suite + ".keys")!
+        defer { customDefaults.removePersistentDomain(forName: suite + ".keys") }
+        var editedBindings = GlobalKeys.standard
+        editedBindings[.screenshot] = KeyCombo(code: UInt32(kVK_ANSI_K), modifiers: UInt32(optionKey | cmdKey), name: "K")
+        editedBindings[.editLast] = KeyCombo(code: UInt32(kVK_ANSI_E), modifiers: UInt32(controlKey | shiftKey), name: "E")
+        editedBindings[.scroll] = nil
+        customDefaults.set(ScreenshotSettings.currentDefaultsSchemaVersion, forKey: ScreenshotSettings.defaultsSchemaVersionKey)
+        customDefaults.set(try JSONEncoder().encode(editedBindings), forKey: GlobalKeys.storageKey)
+        let customKeys = GlobalKeys(defaults: customDefaults)
+        let zhGroups = ShortcutGuide.groups(keys: customKeys, settings: prefs)
+        try check(zhGroups.map(\.id) == ["global", "selection", "inlineAnnotate", "scroll", "editor", "pinned"],
+            "快捷键速查分组不完整。")
+        let globalMap = Dictionary(uniqueKeysWithValues: zhGroups[0].items.map { ($0.id, $0.keys) })
+        try check(globalMap[Shortcut.screenshot.rawValue] == ["⌥⌘K"]
+            && globalMap[Shortcut.editLast.rawValue] == ["⌃⇧E"]
+            && globalMap[Shortcut.scroll.rawValue]?.isEmpty == true,
+            "快捷键速查未动态反映用户自定义或清除的热键。")
+        let allSelectionKeys = Set(zhGroups[1].items.flatMap(\.keys))
+        for required in ["E", "L", "O", "P", "Q", "D", "B", "Z", "Tab", "↩", "⌘C", "⌘S", "Esc"] {
+            try check(allSelectionKeys.contains(required), "选区与悬停分组缺少键位：" + required)
+        }
+        try check(zhGroups[3].items.flatMap(\.keys).contains("↩") && zhGroups[3].items.flatMap(\.keys).contains("⌘Z")
+            && zhGroups[4].items.flatMap(\.keys).contains("[") && zhGroups[4].items.flatMap(\.keys).contains("I")
+            && zhGroups[4].items.flatMap(\.keys).contains("⌘D") && zhGroups[4].items.flatMap(\.keys).contains("⌘↩")
+            && zhGroups[5].items.flatMap(\.keys).contains("⌘W") && zhGroups[5].items.flatMap(\.keys).contains("0"),
+            "滚动、编辑器或贴图分组键位不完整。")
+        AppLocale.shared.preference = .english
+        let enGroups = ShortcutGuide.groups(keys: customKeys, settings: prefs)
+        for (zhGroup, enGroup) in zip(zhGroups, enGroups) {
+            try check(zhGroup.title != enGroup.title, "速查分组缺少英文翻译：" + zhGroup.title)
+            for (zhItem, enItem) in zip(zhGroup.items, enGroup.items) {
+                try check(zhItem.title != enItem.title, "速查项缺少英文翻译：" + zhItem.title)
+            }
+        }
+        AppLocale.shared.preference = prevLang
+        studio.shortcuts()
+        let firstGuide = studio.shortcutGuideWindow
+        studio.shortcuts()
+        try check(firstGuide != nil && studio.shortcutGuideWindow === firstGuide, "快捷键速查窗口未复用单实例。")
+        let escEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false,
+            keyCode: UInt16(kVK_Escape))!
+        let cmdWEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+            windowNumber: 0, context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false,
+            keyCode: UInt16(kVK_ANSI_W))!
+        try check(firstGuide?.performKeyEquivalent(with: escEvent) == true && studio.shortcutGuideWindow == nil,
+            "快捷键速查窗口按 Esc 未关闭。")
+        studio.shortcuts()
+        try check(studio.shortcutGuideWindow?.performKeyEquivalent(with: cmdWEvent) == true && studio.shortcutGuideWindow == nil,
+            "快捷键速查窗口按 ⌘W 未关闭。")
+        print("录屏取消清理、设置页流程摘要与捕捉方案标签、快捷键速查窗口通过")
     }
 }
