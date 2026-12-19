@@ -78,6 +78,8 @@ final class ScreenshotSettings: ObservableObject {
     @Published var revealPlans = false
     @Published var generalPageID = UUID()
     static let durations = [3, 5, 10, 15, 30, 0]
+    static let defaultsSchemaVersionKey = "defaultsSchemaVersion"
+    static let currentDefaultsSchemaVersion = 1
     let defaults: UserDefaults
     @Published var drafts: DraftLimits {
         didSet { defaults.set(try? JSONEncoder().encode(drafts), forKey: "draftLimits") }
@@ -247,20 +249,31 @@ final class ScreenshotSettings: ObservableObject {
         let remember = defaults.object(forKey: "rememberStyles") as? Bool ?? true
         rememberStyles = remember
         inks = remember ? Self.savedInks(defaults) : [:]
-        // 旧版自动复制时也显示预览，首次升级沿用该行为。
-        let legacy: ScreenshotAction = defaults.bool(forKey: "copyOnCapture") ? .copyAndPreview : .preview
         func load(_ key: String) -> ScreenshotAction? {
             guard let data = defaults.data(forKey: key),
                 let value = try? JSONDecoder().decode(ScreenshotAction.self, from: data), value.valid
             else { return nil }
             return value
         }
+        // 仅在 defaultsSchemaVersion 从 0 升至 1 时执行一次：将旧默认值迁移为「保留选区 + 复制并显示浮窗」。
+        if defaults.integer(forKey: Self.defaultsSchemaVersionKey) < Self.currentDefaultsSchemaVersion {
+            if defaults.object(forKey: "instantShot") as? Bool == true {
+                defaults.set(false, forKey: "instantShot")
+            }
+            if load("screenshotWorkflow") == .preview {
+                defaults.set(try? JSONEncoder().encode(ScreenshotAction.copyAndPreview), forKey: "screenshotWorkflow")
+            }
+            if defaults.string(forKey: "screenshotAction") == "preview" {
+                defaults.removeObject(forKey: "screenshotAction")
+            }
+            defaults.set(Self.currentDefaultsSchemaVersion, forKey: Self.defaultsSchemaVersionKey)
+        }
         let previous: [String: ScreenshotAction] = [
             "preview": .preview, "clipboard": .clipboard,
             "copyAndPreview": .copyAndPreview, "annotate": .annotate,
         ]
         let saved =
-            load("screenshotWorkflow") ?? previous[defaults.string(forKey: "screenshotAction") ?? ""] ?? legacy
+            load("screenshotWorkflow") ?? previous[defaults.string(forKey: "screenshotAction") ?? ""] ?? .copyAndPreview
         action = saved
         custom = ScreenshotAction.presets.contains(saved) ? load("customWorkflow") : saved
         folder = defaults.url(forKey: "screenshotFolder") ?? URL.picturesDirectory
@@ -270,7 +283,7 @@ final class ScreenshotSettings: ObservableObject {
         duration = Self.durations.contains(seconds) ? seconds : 10
         alwaysShowTools = defaults.bool(forKey: "previewTools")
         dismissAfterAction = defaults.bool(forKey: "previewDismiss")
-        instantShot = defaults.object(forKey: "instantShot") as? Bool ?? true
+        instantShot = defaults.object(forKey: "instantShot") as? Bool ?? false
         freezeScreen = defaults.object(forKey: "freezeScreen") as? Bool ?? true
         privateKeywords = defaults.string(forKey: "privateKeywords") ?? ""
         allowReframe = defaults.object(forKey: "allowReframe") as? Bool ?? true

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreImage
 import ScreenCaptureKit
 
@@ -359,7 +360,78 @@ extension Smoke {
         print("滚动截图边框透传、控制条避让、目标窗口保活与状态机检查通过")
     }
 
+    @MainActor static func checkScrollHotKeys(live: Bool) throws {
+        // 1. 验证 ready / canUndo 守卫与取消逻辑
+        let guardSession = ScrollCapture(.down)
+        try check(!guardSession.handleHotKey(.finish) && !guardSession.done, "首帧未就绪时应忽略 Return。")
+        try check(!guardSession.handleHotKey(.undo) && guardSession.edit == nil, "无可撤销段时应忽略 ⌘Z。")
+        guardSession.canUndo = true
+        try check(guardSession.handleHotKey(.undo) && guardSession.paused, "可撤销时 ⌘Z 应触发撤销并暂停。")
+        try check(!guardSession.handleHotKey(.finish) && !guardSession.done, "编辑处理中不应触发完成。")
+        let finishSession = ScrollCapture(.down)
+        finishSession.ready = true
+        try check(finishSession.handleHotKey(.finish) && finishSession.done && !finishSession.cancelled,
+            "就绪后 Return 应完成拼接。")
+        let cancelSession = ScrollCapture(.down)
+        try check(cancelSession.handleHotKey(.cancel) && cancelSession.done && cancelSession.cancelled,
+            "未就绪时 Esc 也应立即取消拼接。")
+
+        // 2. 验证 GlobalKeys 临时热键注册、分发、防劫持 Space 与注销清理
+        let suite = "modaShot.scrollHotKeys." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keys = GlobalKeys(defaults: defaults)
+        defer { keys.stop() }
+        let spaceBlocked = keys.registerTemporary([.init(code: UInt32(kVK_Space), modifiers: 0) {}])
+        try check(spaceBlocked.isEmpty && keys.temporaryRegistrationCount == 0, "临时热键绝不应注册空格键。")
+
+        let active = ScrollCapture(.down)
+        let ids = active.registerHotKeys(on: keys)
+        defer { keys.unregisterTemporary(ids) }
+        func tryClaim(_ code: Int, modifiers: UInt32 = 0) -> EventHotKeyRef? {
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(
+                UInt32(code), modifiers, EventHotKeyID(signature: 0x5343_524c, id: modifiers << 8 | UInt32(code)),
+                GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &ref)
+            return status == noErr ? ref : nil
+        }
+        if live {
+            try check(ids.count >= 3, "实时环境下滚动热键未完成 Carbon 注册。")
+        }
+        if !ids.isEmpty {
+            try check(!keys.activeTemporaryKeyCodes.contains(UInt32(kVK_Space)), "滚动热键不应占用空格键。")
+            if let spaceRef = tryClaim(kVK_Space) {
+                UnregisterEventHotKey(spaceRef)
+            } else if live {
+                throw ShotError("滚动热键意外劫持了空格键。")
+            }
+            if keys.activeTemporaryKeyCodes.contains(UInt32(kVK_Return)) {
+                try check(tryClaim(kVK_Return) == nil, "注册期间 Return 应处于临时热键接管状态。")
+            }
+            // 未就绪时触发 Return ID 不应结束；就绪后再触发 Return ID 应结束。
+            let returnID = ids[0]
+            try check(keys.receive(returnID) && !active.done, "通过临时热键触发 Return 时未执行 ready 守卫。")
+            active.ready = true
+            try check(keys.receive(returnID) && active.done && !active.cancelled, "通过临时热键触发 Return 未完成拼接。")
+        }
+        keys.unregisterTemporary(ids)
+        try check(keys.temporaryRegistrationCount == 0 && keys.activeTemporaryKeyCodes.isEmpty,
+            "注销临时热键后仍有残留记录。")
+        if live {
+            for (code, mods) in [(kVK_Return, UInt32(0)), (kVK_ANSI_KeypadEnter, UInt32(0)),
+                (kVK_Escape, UInt32(0)), (kVK_ANSI_Z, UInt32(cmdKey))]
+            {
+                guard let released = tryClaim(code, modifiers: mods) else {
+                    throw ShotError("注销后临时热键未释放，仍残留拦截按键。")
+                }
+                UnregisterEventHotKey(released)
+            }
+        }
+        print("滚动截图临时热键注册、ready 守卫、防劫持空格与注销释放通过")
+    }
+
     @MainActor static func professionalChecks(live: Bool = true) async throws {
+        try checkScrollHotKeys(live: live)
         try await checkScrollOverlay(live: live)
         for axis in ScrollAxis.allCases {
             let full = try page(axis)

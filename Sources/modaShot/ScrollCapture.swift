@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import ScreenCaptureKit
 import SwiftUI
 
@@ -332,6 +333,7 @@ private final class ScrollRegionBorderView: NSView {
 @MainActor
 final class ScrollCapture: ObservableObject {
     enum Edit { case undo, adjust(Int) }
+    enum HotKeyAction: Equatable { case finish, cancel, undo }
     @Published var status = tr("准备中…")
     @Published var ready = false
     @Published var paused = false {
@@ -379,6 +381,34 @@ final class ScrollCapture: ObservableObject {
         guard edit == nil, canUndo else { return }
         paused = true
         edit = action
+    }
+
+    @discardableResult
+    func handleHotKey(_ action: HotKeyAction) -> Bool {
+        switch action {
+        case .finish:
+            guard ready, edit == nil, !done else { return false }
+            done = true
+            return true
+        case .cancel:
+            guard !done else { return false }
+            cancelled = true
+            done = true
+            return true
+        case .undo:
+            guard canUndo, edit == nil, !done else { return false }
+            request(.undo)
+            return true
+        }
+    }
+
+    func registerHotKeys(on keys: GlobalKeys) -> [UInt32] {
+        keys.registerTemporary([
+            .init(code: UInt32(kVK_Return), modifiers: 0) { [weak self] in self?.handleHotKey(.finish) },
+            .init(code: UInt32(kVK_ANSI_KeypadEnter), modifiers: 0) { [weak self] in self?.handleHotKey(.finish) },
+            .init(code: UInt32(kVK_Escape), modifiers: 0) { [weak self] in self?.handleHotKey(.cancel) },
+            .init(code: UInt32(kVK_ANSI_Z), modifiers: UInt32(cmdKey)) { [weak self] in self?.handleHotKey(.undo) },
+        ])
     }
 
     private func makeBorderPanel(for region: CGRect, on screen: NSScreen) -> NSPanel {
@@ -479,7 +509,8 @@ final class ScrollCapture: ObservableObject {
     }
 
     func run(
-        source: CaptureSource, screen: NSScreen, hideDesktopIcons: Bool = false, excludeOwnApp: Bool = true
+        source: CaptureSource, screen: NSScreen, hideDesktopIcons: Bool = false, excludeOwnApp: Bool = true,
+        keys: GlobalKeys? = nil
     ) async throws -> CGImage {
         let mosaic = ScrollMosaic(axis)
         let size = CGSize(width: 584, height: 78)
@@ -492,7 +523,9 @@ final class ScrollCapture: ObservableObject {
         bar.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         bar.animationBehavior = .none
         controlPanel = bar
+        let hotKeyIDs = keys.map { registerHotKeys(on: $0) } ?? []
         defer {
+            if let keys { keys.unregisterTemporary(hotKeyIDs) }
             borderPanel?.orderOut(nil)
             borderPanel?.contentView = nil
             borderPanel?.close()
@@ -563,9 +596,8 @@ struct ScrollControls: View {
     }
     var body: some View {
         HStack(spacing: 7) {
-            ToolButton(symbol: "xmark", title: tr("取消")) {
-                session.cancelled = true
-                session.done = true
+            ToolButton(symbol: "xmark", title: tr("取消　Esc")) {
+                session.handleHotKey(.cancel)
             }
             if let preview = session.preview {
                 Image(decorative: preview, scale: 1)
@@ -575,23 +607,30 @@ struct ScrollControls: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.rule, lineWidth: 0.75))
             }
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Circle().fill(session.paused ? Color.orange : Theme.accent).frame(width: 7, height: 7)
                     Label(tr(session.axis.rawValue), systemImage: session.axis.symbol).fontWeight(.medium)
                 }
-                Text(session.status).font(.callout).monospacedDigit().foregroundStyle(.secondary).lineLimit(2)
+                Text(session.status).font(.callout).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                Text(tr("↩ 完成 · Esc 取消")).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
             Separator()
             Group {
-                ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销上次拼接")) { session.request(.undo) }
+                ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销上次拼接　⌘Z")) { session.request(.undo) }
                 ToolButton(symbol: "minus", title: tr("接缝缩短 1 像素")) { session.request(.adjust(-1)) }
                 ToolButton(symbol: "plus", title: tr("接缝延长 1 像素")) { session.request(.adjust(1)) }
             }.disabled(!session.canUndo || session.edit != nil)
             ToolButton(symbol: session.paused ? "play.fill" : "pause.fill", title: session.paused ? tr("继续") : tr("暂停")) {
                 session.paused.toggle()
             }.disabled(!session.ready || session.edit != nil)
-            Button(tr("完成")) { session.done = true }.primaryAction(Theme.accent).disabled(!session.ready || session.edit != nil)
+            Button { session.handleHotKey(.finish) } label: {
+                HStack(spacing: 4) {
+                    Text(tr("完成"))
+                    Text("↩").font(.caption.weight(.semibold)).opacity(0.85)
+                }
+            }.primaryAction(Theme.accent).disabled(!session.ready || session.edit != nil)
+                .help(tr("完成　↩"))
         }.padding(.horizontal, 10).padding(.vertical, 8)
             .solidFloatingSurface(RoundedRectangle(cornerRadius: 20))
             .foregroundStyle(Theme.ink)

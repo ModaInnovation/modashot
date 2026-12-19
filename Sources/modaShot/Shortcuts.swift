@@ -115,14 +115,33 @@ struct KeyCombo: Codable, Equatable {
 
 @MainActor
 final class GlobalKeys: ObservableObject {
+    struct TemporaryHotKey {
+        let code: UInt32
+        let modifiers: UInt32
+        let handler: @MainActor () -> Void
+    }
+
+    private struct TemporaryRegistration {
+        let code: UInt32
+        let modifiers: UInt32
+        let ref: EventHotKeyRef
+        let handler: @MainActor () -> Void
+    }
+
     private let defaults: UserDefaults
     private var handler: EventHandlerRef?
+    private var started = false
     private var registrations: [UInt32: EventHotKeyRef] = [:]
+    private var temporaryRegistrations: [UInt32: TemporaryRegistration] = [:]
+    private var nextTemporaryID: UInt32 = 0x8000_0001
     private var recording = false
     @Published private(set) var bindings: [Shortcut: KeyCombo]
     @Published private(set) var failed: Set<Shortcut> = []
     @Published var editing: Shortcut?
     @Published var message = ""
+
+    var activeTemporaryKeyCodes: Set<UInt32> { Set(temporaryRegistrations.values.map(\.code)) }
+    var temporaryRegistrationCount: Int { temporaryRegistrations.count }
 
     private static var standard: [Shortcut: KeyCombo] {
         var map: [Shortcut: KeyCombo] = [:]
@@ -141,14 +160,16 @@ final class GlobalKeys: ObservableObject {
         }
     }
 
-    func start() {
-        guard handler == nil else { return }
+    @discardableResult
+    private func installHandlerIfNeeded() -> Bool {
+        guard handler == nil else { return true }
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let pointer = Unmanaged.passUnretained(self).toOpaque()
         let result = InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, event, _ in
+            { _, event, userData in
                 var identity = EventHotKeyID()
-                guard let event,
+                guard let event, let userData,
                     GetEventParameter(
                         event, EventParamName(kEventParamDirectObject),
                         EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &identity)
@@ -156,19 +177,68 @@ final class GlobalKeys: ObservableObject {
                     identity.signature == 0x4d53_4854
                 else { return OSStatus(eventNotHandledErr) }
                 let id = identity.id
-                MainActor.assumeIsolated { Studio.shared.keys.receive(id) }
-                return noErr
-            }, 1, &spec, nil, &handler)
-        guard result == noErr else {
+                let keys = Unmanaged<GlobalKeys>.fromOpaque(userData).takeUnretainedValue()
+                let handled = MainActor.assumeIsolated { keys.receive(id) }
+                return handled ? noErr : OSStatus(eventNotHandledErr)
+            }, 1, &spec, pointer, &handler)
+        return result == noErr
+    }
+
+    func start() {
+        started = true
+        guard installHandlerIfNeeded() else {
             failed = Set(bindings.keys)
             return
         }
         refresh()
     }
 
-    private func receive(_ id: UInt32) {
-        guard registrations[id] != nil, let key = bindings.first(where: { $0.value.id == id })?.key else { return }
+    @discardableResult
+    func receive(_ id: UInt32) -> Bool {
+        if let temp = temporaryRegistrations[id] {
+            temp.handler()
+            return true
+        }
+        guard registrations[id] != nil, let key = bindings.first(where: { $0.value.id == id })?.key else {
+            return false
+        }
         if let editing { assign(bindings[key], to: editing) } else { Studio.shared.handle(key) }
+        return true
+    }
+
+    func registerTemporary(_ items: [TemporaryHotKey]) -> [UInt32] {
+        guard installHandlerIfNeeded() else { return [] }
+        var registered: [UInt32] = []
+        for item in items where item.code != UInt32(kVK_Space) {
+            let id = nextTemporaryID
+            nextTemporaryID = nextTemporaryID == UInt32.max ? 0x8000_0001 : nextTemporaryID + 1
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(
+                item.code, item.modifiers, EventHotKeyID(signature: 0x4d53_4854, id: id),
+                GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &ref)
+            if status == noErr, let ref {
+                temporaryRegistrations[id] = TemporaryRegistration(
+                    code: item.code, modifiers: item.modifiers, ref: ref, handler: item.handler)
+                registered.append(id)
+            }
+        }
+        if registered.isEmpty && !started && temporaryRegistrations.isEmpty, let handler {
+            RemoveEventHandler(handler)
+            self.handler = nil
+        }
+        return registered
+    }
+
+    func unregisterTemporary(_ ids: [UInt32]) {
+        for id in ids {
+            if let reg = temporaryRegistrations.removeValue(forKey: id) {
+                UnregisterEventHotKey(reg.ref)
+            }
+        }
+        if !started && temporaryRegistrations.isEmpty, let handler {
+            RemoveEventHandler(handler)
+            self.handler = nil
+        }
     }
 
     private func register(_ combo: KeyCombo) -> EventHotKeyRef? {
@@ -200,6 +270,9 @@ final class GlobalKeys: ObservableObject {
     }
 
     func stop() {
+        started = false
+        for reg in temporaryRegistrations.values { UnregisterEventHotKey(reg.ref) }
+        temporaryRegistrations.removeAll()
         for ref in registrations.values { UnregisterEventHotKey(ref) }
         registrations.removeAll()
         if let handler { RemoveEventHandler(handler) }

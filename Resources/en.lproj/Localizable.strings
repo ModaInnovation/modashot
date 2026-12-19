@@ -562,3 +562,16 @@
 "复制 Markdown" = "Copy Markdown";
 "已复制报告正文" = "Report text copied";
 "导出报告和截图…" = "Export Report and Screenshot…";
+"长图" = "Scroll";
+"GIF" = "GIF";
+"滚动长图" = "Scroll";
+"滚动截图（向下）" = "Scrolling Capture (Down)";
+"选择滚动方向" = "Choose Scroll Direction";
+"OCR" = "OCR";
+"贴图" = "Pin";
+"展开标注工具" = "Show Annotation Tools";
+"收起标注工具" = "Hide Annotation Tools";
+"拖动选择滚动区域　Esc 取消" = "Drag to select scrolling area   Esc Cancel";
+"↩ 完成 · Esc 取消" = "↩ Done · Esc Cancel";
+"完成　↩" = "Done  ↩";
+"撤销上次拼接　⌘Z" = "Undo last stitch  ⌘Z";

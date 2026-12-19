@@ -9,6 +9,10 @@ extension Smoke {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = ScreenshotSettings(defaults: defaults)
+        try check(!settings.instantShot && settings.action == .copyAndPreview
+            && defaults.integer(forKey: ScreenshotSettings.defaultsSchemaVersionKey) == ScreenshotSettings.currentDefaultsSchemaVersion,
+            "新安装默认值或迁移版本号错误。")
+        try checkDefaultsMigration()
         settings.privateKeywords = "internal.example\nProject Phoenix"
         let rules = ScreenshotSettings(defaults: defaults).privateKeywords
         let samples = ["hello@example.com", "182 0000 0000", "10.2.3.4", "/Users/test/Documents/",
@@ -93,6 +97,32 @@ extension Smoke {
         } catch {}
         try check(try Data(contentsOf: previous) == Data("original".utf8), "损坏的成片覆盖了已有文件。")
         print("逐项遮挡、关键词、历史筛选、音频电平与无信号提示、导出回滚通过")
+    }
+
+    @MainActor static func checkDefaultsMigration() throws {
+        // 1. 模拟旧版 v0 已写入 instantShot=true 与 action=.preview，首次升级迁移为新默认值。
+        let legacySuite = "modaShot.migration.legacy." + UUID().uuidString
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        legacyDefaults.set(true, forKey: "instantShot")
+        legacyDefaults.set(try JSONEncoder().encode(ScreenshotAction.preview), forKey: "screenshotWorkflow")
+        let migrated = ScreenshotSettings(defaults: legacyDefaults)
+        try check(!migrated.instantShot && migrated.action == .copyAndPreview
+            && legacyDefaults.integer(forKey: ScreenshotSettings.defaultsSchemaVersionKey) == ScreenshotSettings.currentDefaultsSchemaVersion,
+            "旧版默认配置未一次性迁移至保留选区与复制并显示浮窗。")
+        // 2. 迁移完成后用户手动改回 instantShot=true / action=.preview，重启后必须保留不再被覆盖。
+        migrated.instantShot = true
+        migrated.action = .preview
+        let reloaded = ScreenshotSettings(defaults: legacyDefaults)
+        try check(reloaded.instantShot && reloaded.action == .preview, "迁移后用户手动修改的设置被再次覆盖。")
+        // 3. 旧版用户若显式选择了非默认交付动作（如仅保存），迁移时保留该交付动作，仅迁移 instantShot。
+        let customSuite = "modaShot.migration.custom." + UUID().uuidString
+        let customDefaults = UserDefaults(suiteName: customSuite)!
+        defer { customDefaults.removePersistentDomain(forName: customSuite) }
+        customDefaults.set(true, forKey: "instantShot")
+        customDefaults.set(try JSONEncoder().encode(ScreenshotAction.file), forKey: "screenshotWorkflow")
+        let customMigrated = ScreenshotSettings(defaults: customDefaults)
+        try check(!customMigrated.instantShot && customMigrated.action == .file, "迁移误覆盖了用户自定义交付动作。")
     }
 
     @MainActor static func checkStoredPreviews(_ source: CGImage) async throws {
