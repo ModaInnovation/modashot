@@ -1041,6 +1041,13 @@ struct Smoke {
         let legacyShadow = try await source.legacyWindowShadowScreenshot(includeCursor: false)
         try check(legacyShadow.width > plain.width && legacyShadow.height > plain.height,
             "兼容模式窗口阴影未正确保留阴影区域。")
+        if #available(macOS 26.0, *) {
+            guard let nativeShadow = try await source.nativeWindowShadowScreenshot(includeCursor: false) else {
+                throw ShotError("macOS 26+ 动态调用窗口阴影接口失败。")
+            }
+            try check(nativeShadow.width == screenshot.width && nativeShadow.height == screenshot.height,
+                "macOS 26+ 动态窗口阴影尺寸与预期不一致。")
+        }
         let ownShareable = try await SCShareableContent.currentProcess
         if let ownWindow = ownShareable.windows.first(where: { $0.windowID == win.windowNumber }) {
             let selectionSource = CaptureSource(

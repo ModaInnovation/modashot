@@ -196,20 +196,47 @@ struct CaptureSource {
 
     private func windowShadowScreenshot(includeCursor: Bool, transparent: Bool) async throws -> CGImage {
         let image: CGImage
-        if #available(macOS 26.0, *) {
-            let config = SCScreenshotConfiguration()
-            config.showsCursor = includeCursor
-            config.ignoreShadows = false
-            let output = try await SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: config)
-            if let sdr = output.sdrImage {
-                image = sdr
-            } else {
-                image = try await legacyWindowShadowScreenshot(includeCursor: includeCursor)
-            }
+        if #available(macOS 26.0, *),
+           let native = try await nativeWindowShadowScreenshot(includeCursor: includeCursor)
+        {
+            image = native
         } else {
             image = try await legacyWindowShadowScreenshot(includeCursor: includeCursor)
         }
         return transparent ? image : Self.flattenOpaque(image)
+    }
+
+    // 通过运行时查找 macOS 26+ 的 SCScreenshotConfiguration，避免在 macOS 15 加载时因缺失类符号导致 dyld 崩溃。
+    func nativeWindowShadowScreenshot(includeCursor: Bool) async throws -> CGImage? {
+        let captureSelector = NSSelectorFromString("captureScreenshotWithFilter:configuration:completionHandler:")
+        let imageSelector = NSSelectorFromString("sdrImage")
+        guard let configType = NSClassFromString("SCScreenshotConfiguration") as? NSObject.Type,
+              SCScreenshotManager.responds(to: captureSelector),
+              let captureMethod = class_getClassMethod(SCScreenshotManager.self, captureSelector)
+        else { return nil }
+        let config = configType.init()
+        config.setValue(includeCursor, forKey: "showsCursor")
+        config.setValue(false, forKey: "ignoreShadows")
+        typealias CaptureBlock = @convention(block) (NSObject?, NSError?) -> Void
+        typealias CaptureIMP = @convention(c) (AnyClass, Selector, SCContentFilter, NSObject, @escaping CaptureBlock) -> Void
+        typealias ImageGetter = @convention(c) (NSObject, Selector) -> Unmanaged<CGImage>?
+        let capture = unsafeBitCast(method_getImplementation(captureMethod), to: CaptureIMP.self)
+        return try await withCheckedThrowingContinuation { continuation in
+            let handler: CaptureBlock = { output, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let output,
+                          output.responds(to: imageSelector),
+                          let getterMethod = class_getInstanceMethod(type(of: output), imageSelector)
+                {
+                    let getter = unsafeBitCast(method_getImplementation(getterMethod), to: ImageGetter.self)
+                    continuation.resume(returning: getter(output, imageSelector)?.takeUnretainedValue())
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+            capture(SCScreenshotManager.self, captureSelector, filter, config, handler)
+        }
     }
 
     func legacyWindowShadowScreenshot(includeCursor: Bool) async throws -> CGImage {
