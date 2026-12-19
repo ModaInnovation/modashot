@@ -46,14 +46,25 @@ final class DisplayCaptureCache {
     private var cached: SCShareableContent?
     private var windows: [Window] = []
     private var expiry: Task<Void, Never>?
+    private var pendingContent: Task<SCShareableContent, Error>?
     private var generation = 0
 
     func clear() {
         generation += 1
         expiry?.cancel()
         expiry = nil
+        pendingContent?.cancel()
+        pendingContent = nil
         cached = nil
         windows.removeAll()
+    }
+    func warm(settings: ScreenshotSettings) {
+        guard settings.freezeScreen, !settings.hideDesktopIcons, CGPreflightScreenCaptureAccess(), cached == nil,
+            pendingContent == nil else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await content(mode: .shot, scope: .area, shortcut: nil, scroll: nil, settings: settings)
+        }
     }
     private func snapshot() -> [Window] {
         return SelectionSession.visibleWindows().compactMap { info in
@@ -73,9 +84,32 @@ final class DisplayCaptureCache {
             && !(plan?.hideIcons ?? settings.hideDesktopIcons)
         let current = reusable ? snapshot() : []
         if let cached, !current.isEmpty, current == windows { return cached }
-        clear()
+        expiry?.cancel()
+        expiry = nil
+        cached = nil
+        windows.removeAll()
+        if !reusable {
+            pendingContent?.cancel()
+            pendingContent = nil
+        }
         let token = generation
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let request: Task<SCShareableContent, Error>
+        if let pendingContent, reusable {
+            request = pendingContent
+        } else {
+            request = Task {
+                try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            }
+            pendingContent = request
+        }
+        let content: SCShareableContent
+        do {
+            content = try await request.value
+        } catch {
+            if generation == token { pendingContent = nil }
+            throw error
+        }
+        if generation == token { pendingContent = nil }
         try Task.checkCancellation()
         if reusable, token == generation, !current.isEmpty, current == snapshot(), !content.displays.isEmpty {
             cached = content
@@ -318,6 +352,7 @@ final class SelectionSession: ObservableObject {
                 contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             panel.isFloatingPanel = true
             panel.hidesOnDeactivate = false
+            panel.appearance = NSAppearance(named: .aqua)
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
@@ -472,7 +507,7 @@ final class SelectionSession: ObservableObject {
             let source = CaptureSource(
                 filter: filter, region: nil,
                 frozen: frozen, windowFrame: windowFrames.removeValue(forKey: window.windowID),
-                windowBounds: view.selection)
+                windowBounds: view.selection, window: window)
             close(source: source)
         } else {
             if scope == .area && (view.selection.width < 4 || view.selection.height < 4) {
@@ -1023,7 +1058,12 @@ struct CaptureBar: View {
                 Text(confirmTitle).lineLimit(1).frame(minWidth: 52, maxWidth: max(64, min(200, availableWidth - 420)))
             }.primaryAction(session.mode.isMovie ? .red : Theme.accent)
                 .disabled(session.scope == .area && !session.hasArea && session.collected.isEmpty)
-        }.padding(9).floatingSurface(Capsule()).environment(\.appearsActive, true).preferredColorScheme(.light)
+        }.padding(9)
+            .solidFloatingSurface(Capsule())
+            .foregroundStyle(Theme.ink)
+            .environment(\.appearsActive, true)
+            .environment(\.colorScheme, .light)
+            .preferredColorScheme(.light)
     }
     private var optionsTitle: String { session.reviewing ? tr("更多操作") : tr("捕捉选项与倒计时") }
 

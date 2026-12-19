@@ -12,46 +12,224 @@ struct OutputPreferences: Codable, Equatable {
 }
 
 struct OutputSettings: View {
+    @Bindable private var appLocale = AppLocale.shared
     @ObservedObject var settings: ScreenshotSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        Form {
-            Section(tr("截图分辨率")) {
-                resolution(tr("复制"), $settings.output.copyAtOne)
-                resolution(tr("保存与拖出"), $settings.output.saveAtOne)
+        VStack(spacing: 14) {
+            SettingsCard(tr("预览浮窗"), subtitle: tr("设置浮窗的位置、大小和关闭行为。")) {
+                VStack(spacing: 0) {
+                    SettingsRow(tr("显示位置"), "rectangle.bottomthird.inset.filled") {
+                        HStack(spacing: 10) {
+                            positionPreview
+                            Picker(tr("显示位置"), selection: $settings.onLeft) {
+                                Text(tr("左下角")).tag(true)
+                                Text(tr("右下角")).tag(false)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(width: 164)
+                        }
+                    }
+                    SettingsDivider()
+                    SettingsRow(tr("浮窗大小"), "rectangle.resize") {
+                        Picker(tr("浮窗大小"), selection: $settings.output.previewSize) {
+                            Text(tr("小")).tag(0)
+                            Text(tr("中")).tag(1)
+                            Text(tr("大")).tag(2)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 190)
+                    }
+                    SettingsDivider()
+                    SettingsRow(tr("连续截图时堆叠浮窗"), "square.stack") {
+                        Toggle(tr("连续截图时堆叠浮窗"), isOn: $settings.output.stack).labelsHidden()
+                    }
+                    SettingsDivider()
+                    SettingsRow(tr("自动关闭"), "timer") {
+                        Picker(tr("自动关闭"), selection: $settings.duration) {
+                            ForEach(ScreenshotSettings.durations, id: \.self) { seconds in
+                                Text(seconds == 0 ? tr("从不") : tr("%ld 秒后", seconds)).tag(seconds)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+                    SettingsDivider()
+                    SettingsRow(tr("始终显示操作按钮"), "ellipsis.circle") {
+                        Toggle(tr("始终显示操作按钮"), isOn: $settings.alwaysShowTools).labelsHidden()
+                    }
+                    SettingsDivider()
+                    SettingsRow(tr("手动复制或保存后关闭浮窗"), "xmark.circle") {
+                        Toggle(tr("手动复制或保存后关闭浮窗"), isOn: $settings.dismissAfterAction).labelsHidden()
+                    }
+                }
             }
-            Section(tr("编辑草稿")) {
-                Picker(tr("跨次保留"), selection: $settings.drafts.days) {
-                    Text(tr("关闭")).tag(0)
-                    ForEach([1, 7, 30], id: \.self) { days in
-                        Text(days == 1 ? tr("1 天") : tr("%ld 天", days)).tag(days)
+            SettingsCard(tr("文件"), subtitle: tr("设置格式、保存位置和文件名。")) {
+                VStack(spacing: 0) {
+                    SettingsRow(tr("默认图片格式"), "photo") {
+                        Picker(tr("默认图片格式"), selection: $settings.format) {
+                            ForEach(ScreenshotFormat.allCases, id: \.self) { format in Text(format.rawValue).tag(format) }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
                     }
-                }
-                if settings.drafts.days > 0 {
-                    Picker(tr("空间上限"), selection: $settings.drafts.megabytes) {
-                        ForEach([128, 256, 512, 1024], id: \.self) { Text("\($0) MB").tag($0) }
+                    SettingsDivider()
+                    SettingsRow(tr("默认保存位置"), "folder") {
+                        Button { chooseFolder() } label: {
+                            Label(settings.folder.lastPathComponent, systemImage: "folder")
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .help(settings.folder.path)
                     }
+                    SettingsDivider()
+                    SettingsRow(tr("命名模板"), "textformat") {
+                        HStack(spacing: 6) {
+                            TextField(CaptureName.template(CaptureName.standard, in: appLocale.language), text: Binding(
+                                get: { CaptureName.template(settings.nameTemplate, in: appLocale.language) },
+                                set: { settings.nameTemplate = CaptureName.template($0, in: .chinese) }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 230)
+                            Menu {
+                                ForEach(CaptureName.tokens, id: \.self) { token in
+                                    Button(CaptureName.template(token, in: appLocale.language)) {
+                                        settings.nameTemplate += token
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "plus.circle")
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .help(tr("追加命名变量"))
+                            Button { settings.nameTemplate = CaptureName.standard } label: {
+                                Image(systemName: "arrow.counterclockwise")
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(settings.nameTemplate == CaptureName.standard)
+                            .help(tr("恢复默认命名模板"))
+                        }
+                    }
+                    SettingsDivider()
+                    SettingsRow(tr("文件名预览"), "doc.text", value: settings.fileName(tr("截屏")) + "." + (settings.format.type.preferredFilenameExtension ?? "png")) {}
                 }
-                Text(tr("开启后在本机保留已编辑截图的原图和标注。隐私截图除外。关闭会清除草稿。"))
-                    .font(.caption).foregroundStyle(.secondary)
             }
-            Section(tr("截图原图历史")) {
-                Picker(tr("保留时间"), selection: $settings.output.days) {
-                    Text(tr("仅本次运行")).tag(0)
-                    ForEach([1, 7, 14, 30, 90], id: \.self) { days in
-                        Text(days == 1 ? tr("1 天") : tr("%ld 天", days)).tag(days)
+            SettingsCard(tr("输出分辨率")) {
+                VStack(spacing: 0) {
+                    resolutionRow(tr("复制"), $settings.output.copyAtOne)
+                    SettingsDivider()
+                    resolutionRow(tr("保存与拖出"), $settings.output.saveAtOne)
+                }
+            }
+            SettingsCard(tr("编辑草稿"), subtitle: tr("在本机保留已编辑截图的原图和标注。")) {
+                VStack(spacing: 0) {
+                    SettingsRow(tr("跨次保留"), "doc.badge.clock") {
+                        Picker(tr("跨次保留"), selection: $settings.drafts.days) {
+                            Text(tr("关闭")).tag(0)
+                            ForEach([1, 7, 30], id: \.self) { days in
+                                Text(days == 1 ? tr("1 天") : tr("%ld 天", days)).tag(days)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
                     }
-                }
-                Picker(tr("最多保留"), selection: $settings.output.count) {
-                    ForEach([10, 25, 50, 100, 200], id: \.self) { Text(tr("%ld 张", $0)).tag($0) }
-                }
-                if settings.output.days > 0 {
-                    Picker(tr("空间上限"), selection: $settings.output.megabytes) {
-                        ForEach([128, 256, 512, 1024, 2048], id: \.self) { Text("\($0) MB").tag($0) }
+                    if settings.drafts.days > 0 {
+                        SettingsDivider()
+                        SettingsRow(tr("空间上限"), "internaldrive") {
+                            Picker(tr("空间上限"), selection: $settings.drafts.megabytes) {
+                                ForEach([128, 256, 512, 1024], id: \.self) { Text("\($0) MB").tag($0) }
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                        }
                     }
                 }
             }
-        }.formStyle(.grouped)
+            SettingsCard(tr("截图原图历史"), subtitle: tr("控制最近捕捉中原图的保留时间和数量。")) {
+                VStack(spacing: 0) {
+                    SettingsRow(tr("保留时间"), "clock") {
+                        Picker(tr("保留时间"), selection: $settings.output.days) {
+                            Text(tr("仅本次运行")).tag(0)
+                            ForEach([1, 7, 14, 30, 90], id: \.self) { days in
+                                Text(days == 1 ? tr("1 天") : tr("%ld 天", days)).tag(days)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+                    SettingsDivider()
+                    SettingsRow(tr("最多保留"), "square.stack") {
+                        Picker(tr("最多保留"), selection: $settings.output.count) {
+                            ForEach([10, 25, 50, 100, 200], id: \.self) { Text(tr("%ld 张", $0)).tag($0) }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+                    if settings.output.days > 0 {
+                        SettingsDivider()
+                        SettingsRow(tr("空间上限"), "internaldrive") {
+                            Picker(tr("空间上限"), selection: $settings.output.megabytes) {
+                                ForEach([128, 256, 512, 1024, 2048], id: \.self) { Text("\($0) MB").tag($0) }
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                        }
+                    }
+                }
+            }
+            RecordingStorageSettings()
+        }
     }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.directoryURL = settings.folder
+        panel.prompt = tr("选择")
+        if panel.runModal() == .OK, let url = panel.url { settings.folder = url }
+    }
+
+    private var positionPreview: some View {
+        RoundedRectangle(cornerRadius: 6)
+            .fill(
+                LinearGradient(
+                    colors: [Color(nsColor: NSColor(hex: 0xc9e8ff)), Color(nsColor: NSColor(hex: 0x9caef2))],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
+            .frame(width: 78, height: 48)
+            .overlay(alignment: .bottom) {
+                Image(systemName: "photo.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 23, height: 16)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 3))
+                    .shadow(color: .black.opacity(0.16), radius: 2, y: 1)
+                    .offset(x: settings.onLeft ? -22 : 22, y: -5)
+                    .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: settings.onLeft)
+            }
+            .accessibilityHidden(true)
+    }
+
+    private func resolutionRow(_ title: String, _ binding: Binding<Bool>) -> some View {
+        SettingsRow(title, "arrow.up.left.and.arrow.down.right") {
+            Picker(title, selection: binding) {
+                Text(tr("原始像素")).tag(false)
+                Text("1×").tag(true)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(width: 190)
+        }
+    }
+
     private func resolution(_ title: String, _ binding: Binding<Bool>) -> some View {
         Picker(title, selection: binding) {
             Text(tr("原始像素")).tag(false)

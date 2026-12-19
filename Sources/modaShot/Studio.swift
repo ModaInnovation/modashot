@@ -166,6 +166,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             object: nil)
         buildMainMenu()
         keys.start()
+        displayCache.warm(settings: settings)
         Task {
             let clips = await recordings.recover()
             for clip in clips {
@@ -395,7 +396,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     func showUpdates() {
         showSettings()
-        settingsWindow?.select(.general)
+        settingsWindow?.select(.updates)
         UpdateCenter.shared.check()
     }
     func showSettings() {
@@ -994,6 +995,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
 extension Studio {
     @objc private func screensChanged() {
         displayCache.clear()
+        displayCache.warm(settings: settings)
         if selection != nil { cancelCapture() }
     }
     func begin(_ mode: Mode, scope: Scope = .area, shortcut: Shortcut? = nil, scroll: ScrollAxis? = nil) {

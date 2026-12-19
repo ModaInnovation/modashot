@@ -77,7 +77,7 @@ struct Smoke {
             return result == noErr ? ref : nil
         }
         try await Task.sleep(for: .milliseconds(120))
-        click(window, x: 395, fromTop: 195)
+        click(window, x: 725, fromTop: 195)
         try check(keys.editing == .window, "无法点按窗口截图快捷键。")
         press(kVK_ANSI_J, "j", flags: [])
         try check(keys.bindings[.window] == nil && !keys.message.isEmpty, "单独的字母被注册成了全局快捷键。")
@@ -483,7 +483,7 @@ struct Smoke {
         let updateIndex = menu.indexOfItem(withTitle: tr("检测更新"))
         try check(updateIndex >= 0, "菜单栏缺少检测更新。")
         menu.performActionForItem(at: updateIndex)
-        try check(prefs.page == .general && !starters[0].isVisible && NSApp.modalWindow == nil, "未进入应用内更新。")
+        try check(prefs.page == .updates && !starters[0].isVisible && NSApp.modalWindow == nil, "未进入应用内更新。")
         let center = UpdateCenter()
         var cancelled = false
         center.showDownloadInitiated { cancelled = true }
@@ -1007,7 +1007,11 @@ struct Smoke {
         try await checkPopup(over: win)
         let opaque = try await source.screenshot(shadow: true, transparent: false)
         try check(opaque.width > 0 && opaque.height > 0, "带阴影的窗口截图失败。")
-        let screenshot = try await source.screenshot()
+        let plain = try await source.screenshot(shadow: false, transparent: true)
+        let screenshot = try await source.screenshot(shadow: true, transparent: true)
+        let plainData = plain.dataProvider?.data as Data?
+        let shadowData = screenshot.dataProvider?.data as Data?
+        try check(plainData != shadowData, "窗口阴影设置没有改变截图内容。")
         try Artwork.write(screenshot, to: url("editor.png"))
         print("窗口截图", screenshot.width, screenshot.height, "窗口有焦点", win.isKeyWindow)
         let menus = win.toolbar?.items.compactMap { ($0 as? NSMenuToolbarItem)?.menu } ?? []

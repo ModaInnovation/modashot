@@ -168,7 +168,7 @@ struct UpdatePreferences: View {
     @ObservedObject var center = UpdateCenter.shared
 
     var body: some View {
-        Section(tr("软件更新")) {
+        VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
@@ -181,13 +181,31 @@ struct UpdatePreferences: View {
                     Spacer()
                     controls
                 }
-                if let progress = center.progress {
-                    ProgressView(value: progress).progressViewStyle(.linear)
-                }
-                if let reason = center.blocker { Text(reason).font(.caption).foregroundStyle(.secondary) }
             }
-            Toggle(tr("每天自动检测更新"), isOn: Binding(get: { center.automatic }, set: center.setAutomatic))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            if let progress = center.progress {
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+            }
+            if let reason = center.blocker {
+                Text(reason)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+            }
+            SettingsDivider()
+            SettingsRow(tr("每天自动检测更新"), "arrow.triangle.2.circlepath") {
+                Toggle(tr("每天自动检测更新"), isOn: Binding(get: { center.automatic }, set: center.setAutomatic))
+                    .labelsHidden()
+            }
+            .padding(.horizontal, 12)
             ProductLinks()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
         }
     }
 

@@ -283,38 +283,60 @@ struct ShortcutPreferences: View {
     }
 
     private var shortcutList: some View {
-        Form {
-            Section(tr("截图")) {
+        VStack(spacing: 14) {
+            SettingsCard(tr("截图")) {
+                VStack(spacing: 0) {
                 row(.screenshot, "rectangle.dashed")
+                SettingsDivider()
                 row(.window, "macwindow")
+                SettingsDivider()
                 row(.display, "display")
+                SettingsDivider()
                 row(.repeatArea, "repeat")
+                SettingsDivider()
                 row(.multiArea, "rectangle.stack.badge.plus")
+                SettingsDivider()
                 row(.privateShot, "lock.shield")
+                SettingsDivider()
                 row(.captureText, "text.viewfinder")
+                SettingsDivider()
                 row(.pinArea, "pin")
             }
-            Section(tr("录制")) {
+            }
+            SettingsCard(tr("录制")) {
+                VStack(spacing: 0) {
                 row(.gif, Mode.gif.symbol)
+                SettingsDivider()
                 row(.movie, Mode.video.symbol)
+                SettingsDivider()
                 row(.pause, "pause.circle")
+                SettingsDivider()
                 row(.stop, "stop.circle")
             }
-            Section(tr("上一张截图")) {
+            }
+            SettingsCard(tr("上一张截图")) {
+                VStack(spacing: 0) {
                 row(.editLast, "pencil")
+                SettingsDivider()
                 row(.copyLast, "square.on.square")
+                SettingsDivider()
                 row(.reframeLast, "crop")
             }
-            Section(tr("捕捉方案")) {
+            }
+            SettingsCard(tr("捕捉方案"), subtitle: tr("为常用截图流程设置快捷键和默认行为。")) {
+                VStack(spacing: 0) {
                 ForEach(Shortcut.plans, id: \.self) { key in
                     DisclosureGroup {
                         CapturePlanSettings(settings: settings, key: key, plan: Binding(
                             get: { settings.plans[key.rawValue] ?? CapturePlan() },
                             set: { settings.plans[key.rawValue] = $0 }))
-                    } label: { row(key, settings.plan(key)?.scope.symbol ?? "rectangle.dashed") }.id(key)
+                    } label: { row(key, settings.plan(key)?.scope.symbol ?? "rectangle.dashed") }
+                    .id(key)
+                    if key != Shortcut.plans.last { SettingsDivider() }
                 }
             }
-        }.formStyle(.grouped)
+            }
+        }
     }
 
     private var footer: some View {
@@ -368,5 +390,6 @@ struct ShortcutPreferences: View {
             }.buttonStyle(.plain).help(tr("清除快捷键")).accessibilityLabel(tr("清除%@快捷键", key.title))
                 .disabled(combo == nil).opacity(combo == nil ? 0 : 1)
         }
+        .frame(minHeight: 50)
     }
 }

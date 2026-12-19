@@ -133,6 +133,7 @@ struct CaptureSource {
     var frozen: FrozenFrame?
     var windowFrame: Task<CGImage?, Never>?
     var windowBounds: CGRect?
+    var window: SCWindow?
     var points: CGSize { region?.size ?? filter.contentRect.size }
 
     static func pixels(_ size: CGSize, scale: CGFloat, limit: Int?) -> (Int, Int) {
@@ -166,6 +167,19 @@ struct CaptureSource {
     func screenshot(includeCursor: Bool = false, shadow: Bool = false, transparent: Bool = true) async throws
         -> CGImage
     {
+        if let window {
+            let source = CaptureSource(
+                filter: SCContentFilter(desktopIndependentWindow: window), region: region, windowBounds: windowBounds)
+            do {
+                // 窗口仍在屏幕上时重新按当前选项采样，避免复用旧的阴影配置。
+                return try await source.screenshot(includeCursor: includeCursor, shadow: shadow, transparent: transparent)
+            } catch {
+                // 窗口可能在确认后消失，继续使用框选期间缓存的窗口帧。
+                if let image = await windowFrame?.value { return image }
+                if let frozen { return try frozen.cropped(to: windowBounds ?? region) }
+                throw error
+            }
+        }
         if let image = await windowFrame?.value { return image }
         if let frozen { return try frozen.cropped(to: windowBounds ?? region) }
         let config = configuration()

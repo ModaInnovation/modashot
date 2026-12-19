@@ -56,6 +56,12 @@ extension View {
         }
     }
 
+    func solidFloatingSurface<S: Shape>(_ shape: S) -> some View {
+        background(Color.white.opacity(0.97), in: shape)
+            .overlay(shape.stroke(Color.black.opacity(0.14), lineWidth: 0.6).allowsHitTesting(false))
+            .shadow(color: .black.opacity(0.16), radius: 9, y: 4)
+    }
+
     func primaryAction(_ color: Color = Theme.accent) -> some View {
         buttonStyle(FloatingActionStyle(color: color))
     }

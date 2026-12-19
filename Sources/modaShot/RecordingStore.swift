@@ -153,20 +153,34 @@ final class RecordingStore: ObservableObject {
 struct RecordingStorageSettings: View {
     @ObservedObject var store = Studio.shared.recordings
     var body: some View {
-        Section(tr("录制缓存")) {
-            LabeledContent(tr("临时片段")) {
-                Text(ByteCountFormatter.string(fromByteCount: store.bytes, countStyle: .file)).foregroundStyle(.secondary)
-                Button(tr("清理已导出片段")) { Studio.shared.cleanRecordings() }
-                    .disabled(store.recovering || store.bytes == 0)
-            }
-            Text(tr("保留正在使用和未导出的录制。异常退出后，可用片段会出现在最近捕捉中。"))
-                .font(.caption).foregroundStyle(.secondary)
-            if store.damaged > 0 {
-                LabeledContent(tr("%ld 个片段无法读取", store.damaged)) {
-                    Button(tr("在访达中查看缓存")) { NSWorkspace.shared.open(store.root) }
+        SettingsCard(tr("录制缓存"), subtitle: tr("保留正在使用和未导出的录制。")) {
+            VStack(alignment: .leading, spacing: 0) {
+                SettingsRow(tr("临时片段"), "film") {
+                    HStack(spacing: 10) {
+                        Text(ByteCountFormatter.string(fromByteCount: store.bytes, countStyle: .file))
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.secondary)
+                        Button(tr("清理已导出片段")) { Studio.shared.cleanRecordings() }
+                            .buttonStyle(.borderless)
+                            .disabled(store.recovering || store.bytes == 0)
+                    }
+                }
+                if store.damaged > 0 {
+                    SettingsDivider()
+                    SettingsRow(tr("%ld 个片段无法读取", store.damaged), "exclamationmark.triangle") {
+                        Button(tr("在访达中查看缓存")) { NSWorkspace.shared.open(store.root) }
+                            .buttonStyle(.link)
+                    }
+                }
+                if !store.message.isEmpty {
+                    Text(store.message)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.secondary)
+                        .padding(.leading, 35)
+                        .padding(.vertical, 8)
                 }
             }
-            if !store.message.isEmpty { Text(store.message).foregroundStyle(.secondary) }
-        }.onAppear { store.refreshSize() }
+        }
+        .onAppear { store.refreshSize() }
     }
 }
