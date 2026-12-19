@@ -293,7 +293,7 @@ final class SettingsWindow: NSWindow {
     init(settings: ScreenshotSettings, keys: GlobalKeys) {
         self.settings = settings
         self.keys = keys
-        let initial = CGSize(width: 850, height: 620)
+        let initial = CGSize(width: 796, height: 620)
         super.init(
             contentRect: CGRect(origin: .zero, size: initial),
             styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
@@ -301,8 +301,6 @@ final class SettingsWindow: NSWindow {
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
         titlebarSeparatorStyle = .none
-        toolbarStyle = .unified
-        toolbar = NSToolbar(identifier: "modaShot.settings")
         isMovableByWindowBackground = true
         appearance = NSAppearance(named: .aqua)
         backgroundColor = NSColor(hex: 0xf9fafc)
@@ -357,6 +355,12 @@ final class SettingsWindow: NSWindow {
 
 enum SettingsAppearance {
     static let canvas = Color(red: 0.977, green: 0.979, blue: 0.985)
+}
+
+private enum SettingsLayout {
+    static let titleBarHeight: CGFloat = 32
+    static let headingHeight: CGFloat = 40
+    static let contentInset: CGFloat = 22
 }
 
 struct SettingsCard<Content: View>: View {
@@ -452,11 +456,11 @@ struct SettingsView: View {
                 if page == .general && settings.page == .general { settings.generalPageID = UUID() }
                 settings.page = page
             }
-            Divider()
-            VStack(alignment: .leading, spacing: 0) {
+            Rectangle().fill(Color.black.opacity(0.09)).frame(width: 0.5)
+            VStack(spacing: 0) {
+                SettingsPageHeader(page: settings.page)
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        SettingsPageHeader(page: settings.page)
+                    VStack(alignment: .leading, spacing: 14) {
                         switch settings.page {
                         case .general: GeneralPreferences().id(settings.generalPageID)
                         case .screenshot: ScreenshotSettingsView(settings: settings)
@@ -466,14 +470,13 @@ struct SettingsView: View {
                         case .updates: UpdateSettings()
                         }
                     }
-                    .padding(.horizontal, 28)
-                    .padding(.vertical, 24)
+                    .padding(.bottom, 16)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .id(settings.page)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.horizontal, SettingsLayout.contentInset)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(SettingsAppearance.canvas)
@@ -491,71 +494,69 @@ private struct SettingsSidebar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 0) {
                 Image(nsImage: NSImage(named: "modaShot") ?? NSApp.applicationIconImage)
                     .resizable()
+                    .scaledToFit()
                     .frame(width: 34, height: 34)
-                    .shadow(color: Theme.ink.opacity(0.1), radius: 2, y: 1)
                     .accessibilityHidden(true)
-                BrandName(size: 19)
+                BrandName(size: 18)
             }
-            .padding(.horizontal, 20)
-            .frame(height: 80, alignment: .center)
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    group(tr("功能"), pages: [.screenshot, .output, .recording, .shortcuts])
-                    group(tr("系统"), pages: [.general, .updates])
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 18)
-            }
-        }
-        .frame(width: 190)
-        .background(Color.white.opacity(0.35))
-    }
+            .frame(height: SettingsLayout.headingHeight)
+            .padding(.top, SettingsLayout.titleBarHeight)
 
-    private func group(_ title: String, pages: [SettingsPage]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title.uppercased())
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(Color.secondary)
-                .padding(.horizontal, 11)
-                .padding(.bottom, 3)
-            ForEach(pages, id: \.self) { page in
-                let selected = settings.page == page
-                Button { select(page) } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: page.icon)
-                            .font(.system(size: 14, weight: .medium))
-                            .frame(width: 18)
-                            .accessibilityHidden(true)
-                        Text(page.title)
-                            .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                        if page == .updates, updates.availableVersion != nil {
-                            Circle().fill(Theme.accent).frame(width: 6, height: 6)
-                        }
-                    }
-                    .foregroundStyle(selected ? Theme.accent : Theme.ink)
-                    .padding(.horizontal, 11)
-                    .frame(height: 34)
-                    .background(selected ? Theme.accent.opacity(0.11) : .clear,
-                                in: RoundedRectangle(cornerRadius: 8))
-                    .overlay {
-                        if selected {
-                            RoundedRectangle(cornerRadius: 8)
-                                .strokeBorder(Theme.accent.opacity(0.18), lineWidth: 0.6)
-                        }
-                    }
-                    .contentShape(RoundedRectangle(cornerRadius: 8))
+            ForEach(SettingsPage.allCases, id: \.self) { page in
+                if page == .general {
+                    Divider().padding(.horizontal, 10).padding(.vertical, 10)
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .help(page.title)
+                SettingsNavigationRow(page: page, selected: page == settings.page,
+                                      updateAvailable: page == .updates && updates.availableVersion != nil) {
+                    select(page)
+                }
             }
+            Spacer()
         }
+        .padding(.horizontal, 8)
+        .frame(width: 136)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background(Color.black.opacity(0.045))
+    }
+}
+
+private struct SettingsNavigationRow: View {
+    let page: SettingsPage
+    let selected: Bool
+    let updateAvailable: Bool
+    let action: () -> Void
+    @ViewState private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: page.icon)
+                    .font(.system(size: 14, weight: .medium))
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
+                Text(page.title)
+                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if updateAvailable {
+                    Circle().fill(Theme.accent).frame(width: 6, height: 6)
+                }
+            }
+            .foregroundStyle(selected ? Theme.accent : Theme.ink)
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(selected ? Theme.accent.opacity(0.11) : hovered ? Color.black.opacity(0.045) : .clear,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 1)
+        .onHover { hovered = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(page.title)
     }
 }
 
@@ -563,21 +564,12 @@ private struct SettingsPageHeader: View {
     let page: SettingsPage
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(page.title).font(.system(size: 25, weight: .bold))
-            Text(subtitle).font(.system(size: 13)).foregroundStyle(Color.secondary)
-        }
-    }
-
-    private var subtitle: String {
-        switch page {
-        case .general: tr("语言、登录启动和应用级行为。")
-        case .screenshot: tr("设置截图完成后的动作、画面内容和默认标注。")
-        case .output: tr("管理浮窗、文件、历史记录和本机存储。")
-        case .recording: tr("设置视频、GIF、声音和指针。")
-        case .shortcuts: tr("管理全局快捷键和捕捉方案。")
-        case .updates: tr("查看版本状态、检测更新和安装新版本。")
-        }
+        Text(page.title)
+            .font(.system(size: 20, weight: .semibold))
+            .accessibilityAddTraits(.isHeader)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: SettingsLayout.headingHeight)
+            .padding(.top, SettingsLayout.titleBarHeight)
     }
 }
 
