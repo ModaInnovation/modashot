@@ -187,14 +187,15 @@ struct CaptureSource {
                 if CGFloat(image.width) <= expected.width * 2 && CGFloat(image.height) <= expected.height * 2 {
                     return image
                 }
-                return try frozen.cropped(to: bounds)
+                // 有明确窗口对象时不能把整屏冻结矩形当作单窗口结果，继续走
+                // 独立窗口过滤器，失败则报错，避免背景窗口泄露到导出图。
+            } else {
+                return image
             }
-            return image
         }
-        if let frozen { return try frozen.cropped(to: windowBounds ?? region) }
         if let window {
             let source = CaptureSource(
-                filter: SCContentFilter(desktopIndependentWindow: window), region: region, windowBounds: windowBounds)
+                filter: SCContentFilter(desktopIndependentWindow: window), region: nil)
             do {
                 // 没有冻结帧时才按当前选项采样窗口，保持录制和非冻结入口的既有语义。
                 return try await source.screenshot(includeCursor: includeCursor, shadow: shadow, transparent: transparent)
@@ -202,6 +203,7 @@ struct CaptureSource {
                 throw error
             }
         }
+        if let frozen { return try frozen.cropped(to: windowBounds ?? region) }
         if filter.style == .window && region == nil && shadow {
             return try await windowShadowScreenshot(includeCursor: includeCursor, transparent: transparent)
         }

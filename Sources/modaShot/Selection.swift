@@ -304,7 +304,7 @@ final class SelectionSession: ObservableObject {
         guard freezes else { return }
         let id = window.windowID
         if windowFrames[id] != nil { return }
-        for otherID in windowFrames.keys where otherID != id {
+        for otherID in windowFrames.keys.filter({ $0 != id }) {
             windowFrames[otherID]?.cancel()
             windowFrames.removeValue(forKey: otherID)
         }
