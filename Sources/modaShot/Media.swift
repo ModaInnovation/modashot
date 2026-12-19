@@ -143,12 +143,22 @@ struct CaptureSource {
         return (edge(size.width), edge(size.height))
     }
 
-    func configuration(_ options: RecordingOptions? = nil) -> SCStreamConfiguration {
+    static func screenshotFlags(shadow: Bool, transparent: Bool)
+        -> (ignoreShadowsSingleWindow: Bool, shouldBeOpaque: Bool)
+    {
+        (!shadow, !transparent)
+    }
+
+    func configuration(
+        _ options: RecordingOptions? = nil, shadow: Bool = false, transparent: Bool = true
+    ) -> SCStreamConfiguration {
         let c = SCStreamConfiguration()
         (c.width, c.height) = Self.pixels(points, scale: CGFloat(filter.pointPixelScale), limit: options?.maxEdge)
         if let region { c.sourceRect = region }
         c.showsCursor = options?.cursor ?? false
-        c.ignoreShadowsSingleWindow = true
+        let flags = Self.screenshotFlags(shadow: shadow, transparent: transparent)
+        c.ignoreShadowsSingleWindow = flags.ignoreShadowsSingleWindow
+        c.shouldBeOpaque = flags.shouldBeOpaque
         c.captureResolution = .best
         c.colorSpaceName = CGColorSpace.sRGB
         if let options {
@@ -185,7 +195,7 @@ struct CaptureSource {
         if filter.style == .window && region == nil && shadow {
             return try await windowShadowScreenshot(includeCursor: includeCursor, transparent: transparent)
         }
-        let config = configuration()
+        let config = configuration(shadow: shadow, transparent: transparent)
         config.showsCursor = includeCursor
         if filter.style == .window {
             config.ignoreShadowsSingleWindow = true

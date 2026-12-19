@@ -377,9 +377,12 @@ struct Smoke {
         try check(crop.width == 20 && crop.height == 16 && color?.redComponent == 1 && color?.alphaComponent == 1,
                   "冻结画面的裁切方向或倍率错误。")
         try check(SelectionSession.shouldPrepareDisplayFrames(scope: .area, freezes: true), "区域截图应准备冻结画面。")
-        try check(!SelectionSession.shouldPrepareDisplayFrames(scope: .window, freezes: true)
+        try check(SelectionSession.shouldPrepareDisplayFrames(scope: .window, freezes: true)
             && !SelectionSession.shouldPrepareDisplayFrames(scope: .window, freezes: false),
-            "窗口截图不应等待整屏冻结画面。")
+            "窗口截图应在交互面板出现前冻结整屏画面。")
+        let freezeFlags = CaptureSource.screenshotFlags(shadow: true, transparent: false)
+        try check(!freezeFlags.ignoreShadowsSingleWindow && freezeFlags.shouldBeOpaque,
+                  "冻结屏幕必须保留阴影并输出不透明合成帧。")
         try check(!prefs.windowShadow && prefs.windowClear, "窗口阴影或透明背景默认值错误。")
         prefs.windowShadow = true
         prefs.windowClear = false

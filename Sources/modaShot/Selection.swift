@@ -206,7 +206,7 @@ final class SelectionSession: ObservableObject {
     private var closed = false
 
     static func shouldPrepareDisplayFrames(scope: Scope, freezes: Bool) -> Bool {
-        freezes && scope != .window
+        freezes
     }
 
     init(
@@ -249,10 +249,6 @@ final class SelectionSession: ObservableObject {
     func present() async throws {
         if Self.shouldPrepareDisplayFrames(scope: scope, freezes: freezes) {
             try await prepareFrames(preparePanels: true)
-        } else {
-            // 窗口模式只在确认时通过 desktopIndependentWindow 重新采样。
-            // 跳过整屏冻结，避免启动时等待整屏编码并让窗口先失去原生阴影。
-            buildPanels()
         }
         try Task.checkCancellation()
         guard !closed else { return }
@@ -274,17 +270,21 @@ final class SelectionSession: ObservableObject {
                 let size = screen.frame.size
                 group.addTask {
                     try Task.checkCancellation()
-                    let image = try await source.screenshot(includeCursor: cursor)
+                    // 在任何选区面板显示或应用激活前保存当时的系统合成帧。
+                    // 不透明输出和关闭阴影忽略保留窗口原生阴影、遮挡与背景。
+                    let image = try await source.screenshot(
+                        includeCursor: cursor, shadow: true, transparent: false)
                     return (id, FrozenFrame(image: image, size: size))
                 }
             }
-            if preparePanels { buildPanels() }
             do {
                 var captured: [CGDirectDisplayID: FrozenFrame] = [:]
                 for try await (id, frame) in group { captured[id] = frame }
                 try Task.checkCancellation()
                 guard !closed else { throw CancellationError() }
                 frames = captured
+                // 面板必须在所有显示器的触发帧完成后才创建，避免自身窗口改变合成结果。
+                if preparePanels { buildPanels() }
             } catch {
                 if preparePanels { discardPanels() }
                 throw error
