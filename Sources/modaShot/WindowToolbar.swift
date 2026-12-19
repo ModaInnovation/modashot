@@ -3,15 +3,17 @@ import Combine
 import UniformTypeIdentifiers
 
 extension NSToolbarItem.Identifier {
-    fileprivate static let shot = Self("capture")
-    fileprivate static let gif = Self("gif")
-    fileprivate static let movie = Self("movie")
-    fileprivate static let photoTools = Self("photoTools")
-    fileprivate static let recent = Self("recent")
-    fileprivate static let copyImage = Self("copyImage")
-    fileprivate static let saveImage = Self("saveImage")
-    fileprivate static let recordAgain = Self("recordAgain")
-    fileprivate static let exportClip = Self("exportClip")
+    static let shot = Self("capture")
+    static let gif = Self("gif")
+    static let movie = Self("movie")
+    static let scanText = Self("scanText")
+    static let pinImage = Self("pinImage")
+    static let photoTools = Self("photoTools")
+    static let recent = Self("recent")
+    static let copyImage = Self("copyImage")
+    static let saveImage = Self("saveImage")
+    static let recordAgain = Self("recordAgain")
+    static let exportClip = Self("exportClip")
 }
 
 extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
@@ -46,8 +48,8 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         if editor != nil {
             return [
-                .flexibleSpace, .shot, .gif, .movie, .flexibleSpace, .photoTools, .recent, .space, .copyImage,
-                .saveImage,
+                .flexibleSpace, .shot, .gif, .movie, .flexibleSpace, .scanText, .pinImage, .photoTools, .recent, .space,
+                .copyImage, .saveImage,
             ]
         }
         return [.flexibleSpace, .recent, .space, .recordAgain, .exportClip]
@@ -90,7 +92,9 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         case .shot: set(tr("截图"), Mode.shot.symbol)
         case .gif: set("GIF")
         case .movie: set(tr("录视频"), Mode.video.symbol)
-        case .photoTools: set(tr("识别文字、智能打码与置顶"), "text.viewfinder")
+        case .scanText: set(tr("识别文字"), "text.viewfinder", help: tr("识别并复制文字"))
+        case .pinImage: set(tr("置顶图片"), "pin", help: tr("置顶图片"))
+        case .photoTools: set(tr("更多工具"), "ellipsis.circle")
         case .recent: set(tr("最近捕捉与打开图片"), "clock.arrow.circlepath")
         case .copyImage: set(tr("复制"), "square.on.square", help: tr("复制图片　⌘C"))
         case .saveImage: set(tr("保存"), help: tr("保存图片　⌘S，点按箭头选择格式"))
@@ -119,7 +123,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
                 item.backgroundTintColor = Theme.tint
             }
         }
-        if let editor, id == .copyImage || id == .saveImage {
+        if let editor, [.copyImage, .saveImage, .scanText, .pinImage].contains(id) {
             editor.$busy.sink { [weak item] busy in item?.isEnabled = !busy }.store(in: &toolbarUpdates)
         }
         if let clip, id == .exportClip {
@@ -134,6 +138,8 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         case .shot: Studio.shared.begin(.shot)
         case .gif: Studio.shared.begin(.gif)
         case .movie: Studio.shared.begin(.video)
+        case .scanText: editor?.scan(redact: false)
+        case .pinImage: editor?.pin()
         case .copyImage: editor?.copyImage()
         case .saveImage: editor?.save()
         case .recordAgain: if let clip { Studio.shared.begin(clip.clip.mode) }
@@ -175,9 +181,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             })
         case .photoTools:
             guard let editor else { return }
-            menu.addItem(MenuAction(tr("识别并复制文字"), "text.viewfinder") { editor.scan(redact: false) })
             menu.addItem(MenuAction(tr("遮挡手机号与邮箱"), "eye.slash") { editor.scan(redact: true) })
-            menu.addItem(MenuAction(tr("置顶图片"), "pin") { editor.pin() })
             menu.addItem(.separator())
             if let recentID, studio.recall.id == recentID {
                 menu.addItem(MenuAction(tr("调整截图范围"), "crop") {

@@ -11,13 +11,19 @@ final class MainWindow: NSWindow {
     var clip: ClipModel?
     var recentID: UUID?
     var toolbarUpdates = Set<AnyCancellable>()
+    static func isTextResponder(_ responder: NSResponder?) -> Bool {
+        responder is NSText || responder is NSTextView || responder is NSTextField
+    }
+    var isTextInputActive: Bool {
+        editor?.canvas?.isEditingText == true || Self.isTextResponder(firstResponder)
+    }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if mods == .command, event.keyCode == kVK_ANSI_Comma {
             Studio.shared.showSettings()
             return true
         }
-        if firstResponder is NSTextView { return super.performKeyEquivalent(with: event) }
+        if isTextInputActive { return super.performKeyEquivalent(with: event) }
         if mods == [.command, .shift], event.keyCode == kVK_ANSI_C, let editor {
             editor.copyImage(close: true)
             return true
@@ -34,6 +40,14 @@ final class MainWindow: NSWindow {
         case kVK_ANSI_S:
             editor?.save()
             clip?.export()
+        case kVK_ANSI_D:
+            guard let editor else { return super.performKeyEquivalent(with: event) }
+            _ = editor.duplicateSelected()
+        case kVK_Return, kVK_ANSI_KeypadEnter:
+            guard !event.isARepeat, let editor, !editor.isCropping, !editor.reporting, editor.rangeAction == nil,
+                attachedSheet == nil
+            else { return super.performKeyEquivalent(with: event) }
+            editor.copyImage(close: true)
         case kVK_ANSI_V: Studio.shared.paste()
         case kVK_ANSI_O: Studio.shared.openFile()
         case kVK_ANSI_Z: editor?.undo()
@@ -48,7 +62,13 @@ final class MainWindow: NSWindow {
         return true
     }
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 49, let clip { clip.play() } else { super.keyDown(with: event) }
+        if event.keyCode == 49, let clip {
+            clip.play()
+        } else if let canvas = editor?.canvas, !isTextInputActive, canvas.handleEditorKey(event) {
+            return
+        } else {
+            super.keyDown(with: event)
+        }
     }
 }
 
@@ -87,7 +107,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private let displayCache = DisplayCaptureCache()
     private var loading: Task<Void, Never>?
     private var countdown: NSPanel?
-    private var scanNotice: NSPanel?
+    private(set) var scanNotice: NSPanel?
+    private(set) var scanNoticeText: String?
     private var cancelKey: Any?
     private var recorder: Recorder?
     let recordings = RecordingStore()
@@ -1034,8 +1055,7 @@ extension Studio {
             permission(mic: false)
             return
         }
-        scanNotice?.close()
-        scanNotice = nil
+        dismissScanNotice()
         if shortcut == .privateShot { recall.clear() }
         keys.cancel()
         previousApp = NSWorkspace.shared.frontmostApplication
@@ -1228,20 +1248,32 @@ extension Studio {
             edits: shot.annotations, source: source, rendered: rendered)
     }
 
-    private func showScanNotice(_ text: String, on screen: NSScreen) {
+    func dismissScanNotice() {
         scanNotice?.close()
+        scanNotice = nil
+        scanNoticeText = nil
+    }
+
+    func showScanNotice(_ text: String, on screen: NSScreen) {
+        dismissScanNotice()
         let frame = screen.visibleFrame
-        let panel = floatingPanel(Text(text).font(.callout.weight(.medium)).frame(width: 208, height: 38)
-            .floatingSurface(Capsule()), size: CGSize(width: 208, height: 38),
-            origin: CGPoint(x: frame.midX - 104, y: frame.minY + 42))
+        let measured = NSAttributedString(
+            string: text,
+            attributes: [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize(for: .regular), weight: .medium)]
+        ).size().width
+        let width = max(208, ceil(measured) + 44)
+        let panel = floatingPanel(Text(text).font(.callout.weight(.medium)).lineLimit(1).frame(width: width, height: 38)
+            .floatingSurface(Capsule()), size: CGSize(width: width, height: 38),
+            origin: CGPoint(x: frame.midX - width / 2, y: frame.minY + 42))
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
         panel.ignoresMouseEvents = true
         panel.animationBehavior = .none
         scanNotice = panel
+        scanNoticeText = text
         Task { [weak self, weak panel] in
             try? await Task.sleep(for: .milliseconds(1250))
             guard let self, let panel, scanNotice === panel else { return }
-            panel.close()
-            scanNotice = nil
+            dismissScanNotice()
         }
     }
 

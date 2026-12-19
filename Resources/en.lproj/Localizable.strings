@@ -591,3 +591,7 @@
 "拖动选择录制范围　空格/Tab 切换窗口　Esc 取消" = "Drag to select a recording area   Space/Tab Window   Esc Cancel";
 "空格/Tab 切换窗口，回车确认，Esc 取消。" = "Space or Tab switches to window capture. Return confirms. Esc cancels.";
 "E 标注　L 滚动截图" = "E Annotate  L Scrolling Capture";
+"识别文字" = "Recognize Text";
+"更多工具" = "More Tools";
+"显示或隐藏样式与背景　I" = "Show or hide style and background  I";
+"已复制 %@" = "Copied %@";

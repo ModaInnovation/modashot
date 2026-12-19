@@ -1,5 +1,7 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
+import UniformTypeIdentifiers
 import Vision
 
 struct RecognizedLine {
@@ -105,23 +107,115 @@ extension EditorModel {
 }
 
 @MainActor
+final class PinPanel: NSPanel {
+    weak var pin: PinnedImage?
+    override var canBecomeKey: Bool { true }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if let pin, pin.handleKeyEvent(event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+    override func keyDown(with event: NSEvent) {
+        if let pin, pin.handleKeyEvent(event) { return }
+        super.keyDown(with: event)
+    }
+    override func cancelOperation(_ sender: Any?) { pin?.close() }
+}
+
+@MainActor
 final class PinnedImage: ObservableObject {
+    static let minZoom: CGFloat = 0.25
+    static let maxZoom: CGFloat = 4
     let image: CGImage
-    private var panel: NSPanel?
+    private(set) var panel: PinPanel?
     private var base = CGSize.zero
+    private var feedbackTask: Task<Void, Never>?
+    var pasteboard: NSPasteboard = .general
+    var chooseDestination: (String, UTType) -> ExportDestination? = ExportDestination.choose
+    @Published private(set) var notice = ""
+    @Published private(set) var working = false
     @Published var zoom: CGFloat = 1 {
         didSet {
-            guard let panel, let bounds = panel.screen?.visibleFrame else { return }
+            guard let panel, base.width > 0, base.height > 0, let bounds = panel.screen?.visibleFrame else { return }
             let factor = min(zoom, bounds.width / base.width, bounds.height / base.height)
             let size = CGSize(width: max(210, base.width * factor), height: max(70, base.height * factor))
             var frame = CGRect(origin: panel.frame.origin, size: size)
-            frame.origin.x = min(frame.minX, bounds.maxX - frame.width)
-            frame.origin.y = min(frame.minY, bounds.maxY - frame.height)
+            frame.origin.x = max(bounds.minX, min(frame.minX, bounds.maxX - frame.width))
+            frame.origin.y = max(bounds.minY, min(frame.minY, bounds.maxY - frame.height))
             panel.setFrame(frame, display: true)
         }
     }
     @Published var opacity: CGFloat = 1 { didSet { panel?.alphaValue = opacity } }
     init(image: CGImage) { self.image = image }
+    func setZoom(_ value: CGFloat) { zoom = min(Self.maxZoom, max(Self.minZoom, value)) }
+    func zoomIn() { setZoom(zoom * 1.2) }
+    func zoomOut() { setZoom(zoom / 1.2) }
+    func resetZoom() { setZoom(1) }
+    func notify(_ text: String) {
+        feedbackTask?.cancel()
+        notice = text
+        feedbackTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1250))
+            if !Task.isCancelled { self?.notice = "" }
+        }
+    }
+    func copyImage(pasteboard: NSPasteboard? = nil) {
+        guard !working else { return }
+        working = true
+        let art = Artwork(image)
+        let request = ClipboardRequest(pasteboard ?? self.pasteboard)
+        Task {
+            defer { working = false }
+            do {
+                try await ImageActions.deliver(art, name: tr("置顶图片"), format: .image, scale: 1,
+                    request: request, directory: Studio.shared.sessionURL)
+                notify(tr("已复制到剪贴板"))
+            } catch is CancellationError { return }
+            catch { Studio.shared.error(error) }
+        }
+    }
+    func saveImage() {
+        guard !working else { return }
+        let type = Studio.shared.settings.format.type
+        let name = Studio.shared.settings.fileName(tr("置顶图片"))
+        guard let destination = chooseDestination(name, type) else { return }
+        working = true
+        let art = Artwork(image)
+        Task {
+            defer { working = false }
+            do {
+                try await ImageActions.save(art, to: destination, type: type, scale: 1)
+                notify(tr("已保存 %@", destination.url.lastPathComponent))
+            } catch { Studio.shared.error(error) }
+        }
+    }
+    @discardableResult
+    func handleKeyEvent(_ event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let code = Int(event.keyCode)
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if mods == .command {
+            switch code {
+            case kVK_ANSI_W: close()
+            case kVK_ANSI_C: copyImage()
+            case kVK_ANSI_S: saveImage()
+            case kVK_ANSI_Equal, kVK_ANSI_KeypadPlus: zoomIn()
+            case kVK_ANSI_Minus, kVK_ANSI_KeypadMinus: zoomOut()
+            case kVK_ANSI_0, kVK_ANSI_Keypad0: resetZoom()
+            default: return false
+            }
+            return true
+        }
+        if mods == [.command, .shift] || mods == .shift {
+            guard code == kVK_ANSI_Equal || key == "+" else { return false }
+            zoomIn(); return true
+        }
+        guard mods.isEmpty else { return false }
+        if code == kVK_Escape { close(); return true }
+        if code == kVK_ANSI_Equal || code == kVK_ANSI_KeypadPlus || key == "+" || key == "=" { zoomIn(); return true }
+        if code == kVK_ANSI_Minus || code == kVK_ANSI_KeypadMinus || key == "-" { zoomOut(); return true }
+        if code == kVK_ANSI_0 || code == kVK_ANSI_Keypad0 || key == "0" { resetZoom(); return true }
+        return false
+    }
     func show(_ screen: NSScreen) {
         let frame = screen.visibleFrame
         let scale = min(
@@ -129,10 +223,29 @@ final class PinnedImage: ObservableObject {
             1 / screen.backingScaleFactor)
         base = CGSize(width: max(210, CGFloat(image.width) * scale), height: max(70, CGFloat(image.height) * scale))
         let origin = CGPoint(x: frame.midX - base.width / 2, y: frame.midY - base.height / 2)
-        panel = floatingPanel(PinView(pin: self), size: base, origin: origin)
-        panel?.title = tr("置顶图片")
+        let panel = PinPanel(
+            contentRect: CGRect(origin: origin, size: base), styleMask: [.borderless],
+            backing: .buffered, defer: false)
+        panel.pin = self
+        panel.title = tr("置顶图片")
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.hasShadow = true
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.level = .floating
+        panel.isMovableByWindowBackground = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        let view = NSHostingView(rootView: PinView(pin: self).appLocale().preferredColorScheme(.light))
+        view.sizingOptions = []
+        panel.contentView = view
+        panel.setFrame(CGRect(origin: origin, size: base), display: true)
+        panel.orderFrontRegardless()
+        self.panel = panel
     }
     func close() {
+        feedbackTask?.cancel()
+        panel?.pin = nil
         panel?.contentView = nil
         panel?.close()
         panel = nil
@@ -191,13 +304,14 @@ private struct PinGestures: NSViewRepresentable {
         weak var pin: PinnedImage?
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func mouseDown(with event: NSEvent) {
-            if event.clickCount == 2 { pin?.zoom = 1 }
+            window?.makeKey()
+            if event.clickCount == 2 { pin?.resetZoom() }
             else { window?.performDrag(with: event) }
         }
         override func scrollWheel(with event: NSEvent) {
             guard let pin else { return }
             let factor: CGFloat = event.hasPreciseScrollingDeltas ? 0.006 : 0.10
-            pin.zoom = min(4, max(0.25, pin.zoom * exp(event.scrollingDeltaY * factor)))
+            pin.setZoom(pin.zoom * exp(event.scrollingDeltaY * factor))
         }
     }
     func makeNSView(context: Context) -> Surface { Surface() }
@@ -212,15 +326,18 @@ struct PinView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.white).clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay { PinGestures(pin: pin) }
+            .overlay(alignment: .top) {
+                if !pin.notice.isEmpty {
+                    Label(pin.notice, systemImage: "checkmark.circle.fill").lineLimit(1).font(.callout.weight(.medium))
+                        .padding(.horizontal, 14).padding(.vertical, 7).floatingSurface(Capsule()).padding(8)
+                        .allowsHitTesting(false)
+                }
+            }
             .overlay(alignment: .bottom) {
                 if hover {
                     HStack(spacing: 5) {
-                        ToolButton(symbol: "minus.magnifyingglass", title: tr("缩小")) {
-                            pin.zoom = max(0.25, pin.zoom / 1.2)
-                        }
-                        ToolButton(symbol: "plus.magnifyingglass", title: tr("放大")) {
-                            pin.zoom = min(4, pin.zoom * 1.2)
-                        }
+                        ToolButton(symbol: "minus.magnifyingglass", title: tr("缩小")) { pin.zoomOut() }
+                        ToolButton(symbol: "plus.magnifyingglass", title: tr("放大")) { pin.zoomIn() }
                         Slider(value: $pin.opacity, in: 0.25...1).frame(width: 60).help(tr("透明度"))
                         ToolButton(symbol: "xmark", title: tr("取消置顶")) { pin.close() }
                     }.padding(4).floatingSurface(Capsule()).padding(6)

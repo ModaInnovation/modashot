@@ -501,6 +501,9 @@ final class SelectionSession: ObservableObject {
     func frame(for display: SCDisplay) -> FrozenFrame? {
         freezes ? frames[display.displayID] : nil
     }
+    func setFrame(_ frame: FrozenFrame, for displayID: CGDirectDisplayID) {
+        frames[displayID] = frame
+    }
     private func buildPanels() {
         guard panels.isEmpty, !closed else { return }
         for screen in NSScreen.screens {
@@ -789,6 +792,8 @@ final class SelectionView: NSView {
     private var editorChanges: AnyCancellable?
     private weak var canvas: DrawingView?
     private var loupe: PixelLoupe?
+    var colorPasteboard: NSPasteboard = .general
+    static func colorCopiedNotice(_ value: String) -> String { tr("已复制 %@", value) }
     private var cursorPoint: CGPoint = .zero
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -1065,9 +1070,10 @@ final class SelectionView: NSView {
             let loupe, !loupe.isHidden, let sample = loupe.sample {
             do {
                 let value = flags == .shift ? sample.rgb : sample.hex
-                try ClipboardRequest().write([value as NSString])
+                try ClipboardRequest(colorPasteboard).write([value as NSString])
                 session.inspecting = false
                 if !session.multiArea && !session.hasArea && drag == nil { session.cancel() }
+                Studio.shared.showScanNotice(Self.colorCopiedNotice(value), on: screen)
             } catch { NSSound.beep() }
             return
         }

@@ -262,12 +262,12 @@ enum ImageActions {
 }
 
 extension EditorModel {
-    func copyImage(as format: CopyFormat = .image, close: Bool = false, pasteboard: NSPasteboard = .general) {
+    func copyImage(as format: CopyFormat = .image, close: Bool = false, pasteboard: NSPasteboard? = nil) {
         guard !busy else { return }
         canvas?.finishEditing()
         busy = true
         let snapshot = artwork
-        let request = ClipboardRequest(pasteboard)
+        let request = ClipboardRequest(pasteboard ?? self.pasteboard)
         let scale = settings?.output.copyAtOne == true ? sourceScale : 1
         Task {
             defer { busy = false }
