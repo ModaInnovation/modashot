@@ -673,64 +673,74 @@ private struct ShortcutGuideView: View {
     var body: some View {
         let _ = appLocale.language
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(nsImage: NSImage(named: "modaShot") ?? NSApp.applicationIconImage)
-                    .resizable().scaledToFit().frame(width: 28, height: 28).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(tr("快捷键速查")).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
-                    Text(settings.flowSummary).font(.system(size: 11.5)).foregroundStyle(Color.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                headerButton(tr("自定义快捷键…")) { studio?.showShortcuts() }
-                headerButton(tr("打开示例")) { studio?.example() }
-            }
-            .padding(.horizontal, 22).padding(.top, 34).padding(.bottom, 12)
+            header
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    ForEach(ShortcutGuide.groups(keys: keys, settings: settings)) { group in
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 7) {
-                                Image(systemName: group.symbol).font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(Theme.accent).accessibilityHidden(true)
-                                Text(group.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.ink)
-                            }
-                            LazyVGrid(columns: columns, spacing: 7) {
-                                ForEach(group.items) { entry in
-                                    HStack(spacing: 8) {
-                                        Text(entry.title).font(.system(size: 12.5)).foregroundStyle(Theme.ink)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                        Spacer(minLength: 6)
-                                        if entry.keys.isEmpty {
-                                            Text(tr("未设置")).font(.system(size: 11.5)).foregroundStyle(Color.secondary)
-                                        } else {
-                                            HStack(spacing: 3) {
-                                                ForEach(Array(entry.keys.enumerated()), id: \.offset) { _, cap in
-                                                    Text(cap)
-                                                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                                                        .foregroundStyle(Theme.ink).lineLimit(1)
-                                                        .padding(.horizontal, 6).padding(.vertical, 2).frame(minWidth: 22)
-                                                        .background(Color(red: 0.955, green: 0.96, blue: 0.975),
-                                                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                            .strokeBorder(Color.black.opacity(0.14), lineWidth: 0.7))
-                                                }
-                                            }
-                                        }
-                                    }.accessibilityElement(children: .combine)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 16).padding(.vertical, 13)
-                        .background(Color.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.6))
-                    }
+                    ForEach(ShortcutGuide.groups(keys: keys, settings: settings)) { groupCard($0) }
                 }.padding(.horizontal, 22).padding(.vertical, 14)
             }.scrollBounceBehavior(.basedOnSize)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity).background(SettingsAppearance.canvas)
         .foregroundStyle(Theme.ink).tint(Theme.accent).preferredColorScheme(.light).ignoresSafeArea()
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            Image(nsImage: NSImage(named: "modaShot") ?? NSApp.applicationIconImage)
+                .resizable().scaledToFit().frame(width: 28, height: 28).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(tr("快捷键速查")).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Text(settings.flowSummary).font(.system(size: 11.5)).foregroundStyle(Color.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            headerButton(tr("自定义快捷键…")) { studio?.showShortcuts() }
+            headerButton(tr("打开示例")) { studio?.example() }
+        }
+        .padding(.horizontal, 22).padding(.top, 34).padding(.bottom, 12)
+    }
+
+    private func groupCard(_ group: ShortcutGuideGroup) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: group.symbol).font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.accent).accessibilityHidden(true)
+                Text(group.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.ink)
+            }
+            LazyVGrid(columns: columns, spacing: 7) {
+                ForEach(group.items) { itemRow($0) }
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 13)
+        .background(Color.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.6))
+    }
+
+    private func itemRow(_ entry: ShortcutGuideItem) -> some View {
+        HStack(spacing: 8) {
+            Text(entry.title).font(.system(size: 12.5)).foregroundStyle(Theme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 6)
+            if entry.keys.isEmpty {
+                Text(tr("未设置")).font(.system(size: 11.5)).foregroundStyle(Color.secondary)
+            } else {
+                HStack(spacing: 3) {
+                    ForEach(Array(entry.keys.enumerated()), id: \.offset) { _, cap in keyCap(cap) }
+                }
+            }
+        }.accessibilityElement(children: .combine)
+    }
+
+    private func keyCap(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11, weight: .medium, design: .rounded))
+            .foregroundStyle(Theme.ink).lineLimit(1)
+            .padding(.horizontal, 6).padding(.vertical, 2).frame(minWidth: 22)
+            .background(Color(red: 0.955, green: 0.96, blue: 0.975),
+                        in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .strokeBorder(Color.black.opacity(0.14), lineWidth: 0.7))
     }
 
     private func headerButton(_ title: String, action: @escaping () -> Void) -> some View {
