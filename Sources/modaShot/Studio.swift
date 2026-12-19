@@ -276,12 +276,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         item(tr("区域截图"), "rectangle.dashed", .screenshot) { self.begin(.shot) }
         item(tr("窗口截图"), "macwindow", .window) { self.begin(.shot, scope: .window) }
         item(tr("全屏截图"), "display", .display) { self.begin(.shot, scope: .display) }
-        let scrollItem = add(menu, Shortcut.scroll.title, ScrollAxis.down.symbol, .scroll) { self.begin(.shot, scroll: .down) }
-        let scrollMenu = NSMenu()
-        for axis in [ScrollAxis.down, .up, .left, .right] {
-            scrollMenu.addItem(MenuAction(tr(axis.rawValue), axis.symbol) { self.begin(.shot, scroll: axis) })
-        }
-        scrollItem.submenu = scrollMenu
+        item(Shortcut.scroll.title, ScrollAxis.down.symbol, .scroll) { self.begin(.shot, scroll: .down) }
         item(Shortcut.captureText.title, "text.viewfinder", .captureText) { self.handle(.captureText) }
         item(Shortcut.pinArea.title, "pin", .pinArea) { self.handle(.pinArea) }
         menu.addItem(.separator())
@@ -291,6 +286,14 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         let more = NSMenuItem(title: tr("更多捕捉"), action: nil, keyEquivalent: "")
         more.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)
         let moreMenu = NSMenu()
+        let scrollDirections = NSMenuItem(title: tr("滚动方向"), action: nil, keyEquivalent: "")
+        scrollDirections.image = NSImage(systemSymbolName: ScrollAxis.down.symbol, accessibilityDescription: nil)
+        let scrollMenu = NSMenu()
+        for axis in [ScrollAxis.down, .up, .left, .right] {
+            scrollMenu.addItem(MenuAction(tr(axis.rawValue), axis.symbol) { self.begin(.shot, scroll: axis) })
+        }
+        scrollDirections.submenu = scrollMenu
+        moreMenu.addItem(scrollDirections)
         _ = add(moreMenu, Shortcut.multiArea.title, "rectangle.stack.badge.plus", .multiArea) { self.handle(.multiArea) }
         _ = add(moreMenu, tr("隐私截图"), "lock.shield", .privateShot) { self.handle(.privateShot) }
         _ = add(moreMenu, tr("重复上次选区"), "repeat", .repeatArea) { self.handle(.repeatArea) }

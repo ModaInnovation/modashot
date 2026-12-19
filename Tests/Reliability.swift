@@ -226,15 +226,32 @@ extension Smoke {
         let topLevel = menu.items.filter { !$0.isSeparatorItem }
         try check(topLevel.count <= 15, "一级菜单未瘦身至 15 项以内，当前 \(topLevel.count) 项。")
         guard let scrollItem = topLevel.first(where: { $0.title.hasPrefix(Shortcut.scroll.title) }),
-            scrollItem.action != nil,
-            let scrollMenu = scrollItem.submenu,
-            scrollMenu.items.count == 4
-        else { throw ShotError("滚动截图未合并为可点主项 + 4 方向子菜单。") }
+            scrollItem is MenuAction, scrollItem.action != nil, scrollItem.submenu == nil
+        else { throw ShotError("顶层「滚动截图」必须直接可点且不得挂载 submenu。") }
         guard let moreMenu = topLevel.first(where: { $0.title == tr("更多捕捉") })?.submenu else {
             throw ShotError("缺少「更多捕捉」子菜单。")
         }
+        guard let scrollDirections = moreMenu.item(withTitle: tr("滚动方向")),
+            !(scrollDirections is MenuAction),
+            let scrollMenu = scrollDirections.submenu,
+            scrollMenu.items.count == 4
+        else { throw ShotError("「更多捕捉」缺少 4 方向「滚动方向」子菜单。") }
+        for axis in ScrollAxis.allCases {
+            guard let axisItem = scrollMenu.item(withTitle: tr(axis.rawValue)),
+                axisItem is MenuAction, axisItem.action != nil, axisItem.submenu == nil
+            else { throw ShotError("滚动方向菜单项缺失或存在 action/submenu 冲突：\(axis.rawValue)") }
+        }
+        func checkNoActionSubmenuConflict(_ target: NSMenu) throws {
+            for entry in target.items {
+                if let sub = entry.submenu {
+                    try check(!(entry is MenuAction), "MenuAction 挂载 submenu 会被 AppKit 覆盖为 submenuAction 导致点击失效：\(entry.title)")
+                    try checkNoActionSubmenuConflict(sub)
+                }
+            }
+        }
+        try checkNoActionSubmenuConflict(menu)
         let moreTitles = moreMenu.items.map(\.title)
-        for required in [Shortcut.multiArea.title, tr("隐私截图"), tr("重复上次选区"), tr("捕捉方案"),
+        for required in [tr("滚动方向"), Shortcut.multiArea.title, tr("隐私截图"), tr("重复上次选区"), tr("捕捉方案"),
             tr("打开图片…"), tr("标注剪贴板图片"), tr("双图对比…"), tr("转换 GIF 或 MP4…")]
         {
             try check(moreTitles.contains(where: { $0.hasPrefix(required) }), "「更多捕捉」缺少项：\(required)")

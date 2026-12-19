@@ -144,7 +144,7 @@ struct Smoke {
         let toolKeys = DrawingTool.allCases.map(\.rawValue) + AnnotationFont.allCases.map(\.rawValue)
         let styleKeys = ArrowShape.allCases.map { $0.rawValue + "箭头" }
         let deliveryKeys = ["隐私截图", "核对遮挡", "搜索截图", "录制缓存", "复制文件路径", "上一张截图", "调整截图范围", "移除中间区域", "批量处理截图…", "复制二维码内容", "文件大小上限"]
-        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色", "长图", "滚动长图", "选择滚动方向", "贴图", "展开标注工具　E", "收起标注工具　Esc", "滚动截图（向下）　L", "更多捕捉", "帮助", "E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消", "V/A/R/O/T/M 切换工具　⌘Z 撤销　Esc 收起标注　↩ 完成", "拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消", "拖动选择滚动区域　Esc 取消", "↩ 完成 · Esc 取消", "完成　↩", "撤销上次拼接　⌘Z"]
+        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色", "长图", "滚动长图", "选择滚动方向", "贴图", "展开标注工具　E", "收起标注工具　Esc", "滚动截图（向下）　L", "更多捕捉", "滚动方向", "帮助", "E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消", "V/A/R/O/T/M 切换工具　⌘Z 撤销　Esc 收起标注　↩ 完成", "拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消", "拖动选择滚动区域　Esc 取消", "↩ 完成 · Esc 取消", "完成　↩", "撤销上次拼接　⌘Z"]
         for key in menuKeys + toolKeys + styleKeys + deliveryKeys + selectionKeys + SettingsPage.allCases.map(\.rawValue) {
             try check(locale.string(key) != key, "缺少英文文案：" + key)
         }
