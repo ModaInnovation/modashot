@@ -62,10 +62,18 @@ final class Recorder: ObservableObject {
     private var timer: Timer?
     private var started: TimeInterval = 0
     private var previous: Double = 0
+    static let cancelConfirmThreshold: TimeInterval = 5
+    static func shouldConfirmCancel(elapsed: TimeInterval) -> Bool { elapsed > cancelConfirmThreshold }
     private var done = false
+    private(set) var cancelled = false
     private var stopAfterTransition = false
+    private var cancelAfterTransition = false
+    var confirmCancel: ((Double) -> Bool)?
     private let name: String
     var changing: Bool { state != .recording && state != .paused }
+    var elapsed: TimeInterval {
+        state == .recording && started > 0 ? previous + ProcessInfo.processInfo.systemUptime - started : seconds
+    }
     init(
         _ mode: Mode, source: CaptureSource, options: RecordingOptions, screen: NSScreen, directory: URL,
         name: String, completion: @escaping (Clip?, Error?) -> Void
@@ -80,7 +88,7 @@ final class Recorder: ObservableObject {
     }
     func start() {
         let visible = screen.visibleFrame
-        let width: CGFloat = mode == .gif ? 344 : 510
+        let width: CGFloat = mode == .gif ? 388 : 554
         let origin = CGPoint(x: visible.midX - width / 2, y: visible.minY + 28)
         panel = floatingPanel(RecordBar(recorder: self), size: CGSize(width: width, height: 86), origin: origin)
         resume()
@@ -104,6 +112,11 @@ final class Recorder: ObservableObject {
                 }
                 try await segment.begin(source: source, options: options)
                 guard !done else { return }
+                if cancelAfterTransition {
+                    _ = try? await segment.end()
+                    finish(cancelled: true)
+                    return
+                }
                 segment.interrupted = { [weak owner = self] error in owner?.interruption(error) }
                 state = .recording
                 started = ProcessInfo.processInfo.systemUptime
@@ -115,7 +128,7 @@ final class Recorder: ObservableObject {
                     MainActor.assumeIsolated { owner?.tick() }
                 }
                 if stopAfterTransition { stop() }
-            } catch { finish(error: error) }
+            } catch { finish(error: cancelAfterTransition ? nil : error, cancelled: cancelAfterTransition) }
         }
     }
     private func tick() {
@@ -203,6 +216,50 @@ final class Recorder: ObservableObject {
         default: stopAfterTransition = true
         }
     }
+    func requestCancel() {
+        guard !done, !changing else { return }
+        let currentElapsed = elapsed
+        if Self.shouldConfirmCancel(elapsed: currentElapsed) {
+            let confirmed = confirmCancel?(currentElapsed) ?? Self.presentCancelConfirmation()
+            guard confirmed, !done else { return }
+        }
+        cancel()
+    }
+    func cancel() {
+        guard !done else { return }
+        switch state {
+        case .paused:
+            finish(cancelled: true)
+        case .recording:
+            guard let current else { finish(cancelled: true); return }
+            deviceCheck?.cancel()
+            deviceCheck = nil
+            timer?.invalidate()
+            timer = nil
+            current.interrupted = nil
+            state = .finishing
+            Task {
+                _ = try? await current.end()
+                self.current = nil
+                self.finish(cancelled: true)
+            }
+        case .starting, .pausing:
+            cancelAfterTransition = true
+        case .finishing:
+            break
+        }
+    }
+    private static func presentCancelConfirmation() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = tr("放弃本次录制？")
+        alert.informativeText = tr("已录制内容会被直接删除，且无法恢复。")
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: tr("放弃录制"))
+        alert.addButton(withTitle: tr("继续录制"))
+        alert.buttons.first?.hasDestructiveAction = true
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
     private func endSegment(pausing: Bool, external: Error? = nil) {
         guard let current else { return }
         deviceCheck?.cancel()
@@ -216,6 +273,10 @@ final class Recorder: ObservableObject {
             do {
                 let url = try await current.end()
                 self.current = nil
+                if cancelAfterTransition {
+                    finish(cancelled: true)
+                    return
+                }
                 let asset = AVURLAsset(url: url)
                 let duration = try await asset.load(.duration)
                 guard duration.isNumeric, duration.seconds > 0,
@@ -226,31 +287,41 @@ final class Recorder: ObservableObject {
                 files.append(url)
                 if pausing && !stopAfterTransition { state = .paused } else { finish(error: external) }
             } catch {
+                if cancelAfterTransition {
+                    self.current = nil
+                    finish(cancelled: true)
+                    return
+                }
                 // 中断回调与文件写完的顺序可能相反，先尝试读取磁盘上已经完整的片段。
                 if (try? await MediaExport.validateVideo(current.url)) != nil { files.append(current.url) }
                 finish(error: error)
             }
         }
     }
-    private func finish(error: Error? = nil) {
+    private func finish(error: Error? = nil, cancelled: Bool = false) {
         guard !done else { return }
         done = true
+        self.cancelled = cancelled
         state = .finishing
+        deviceCheck?.cancel()
+        deviceCheck = nil
         timer?.invalidate()
         timer = nil
+        current?.interrupted = nil
         current = nil
         panel?.close()
         panel?.contentView = nil
         panel = nil
-        let clip = files.isEmpty ? nil : Clip(files: files, mode: mode, fps: options.fps, name: name)
-        completion(clip, error)
+        let clip = (cancelled || files.isEmpty) ? nil : Clip(files: files, mode: mode, fps: options.fps, name: name)
+        if cancelled { files.removeAll() }
+        completion(clip, cancelled ? nil : error)
     }
 }
 
 struct RecordBar: View {
     @ObservedObject var recorder: Recorder
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Circle().fill(recorder.state == .paused ? Color.orange : Color.red).frame(width: 9, height: 9)
             Text(durationText(recorder.seconds)).font(.system(size: 15, weight: .semibold).monospacedDigit())
             if recorder.mode == .video {
@@ -260,6 +331,9 @@ struct RecordBar: View {
             }
             Spacer(minLength: 0)
             Separator()
+            ToolButton(symbol: "xmark", title: tr("放弃录制"), size: 13) {
+                recorder.requestCancel()
+            }.disabled(recorder.changing)
             Button {
                 recorder.toggle()
             } label: {
@@ -274,7 +348,7 @@ struct RecordBar: View {
             } label: {
                 Label(tr("停止"), systemImage: "stop.fill")
             }.primaryAction(.red).disabled(recorder.changing).help(tr("停止　") + Studio.shared.keys.hint(.stop))
-        }.padding(.leading, 22).padding(.trailing, 10).frame(maxWidth: .infinity).frame(height: 56)
+        }.padding(.leading, 20).padding(.trailing, 10).frame(maxWidth: .infinity).frame(height: 56)
             .floatingSurface(Capsule()).environment(\.appearsActive, true)
             .frame(maxHeight: .infinity, alignment: .bottom)
             .overlay(alignment: .top) {

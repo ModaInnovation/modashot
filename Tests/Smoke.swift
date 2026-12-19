@@ -144,7 +144,7 @@ struct Smoke {
         let toolKeys = DrawingTool.allCases.map(\.rawValue) + AnnotationFont.allCases.map(\.rawValue)
         let styleKeys = ArrowShape.allCases.map { $0.rawValue + "箭头" }
         let deliveryKeys = ["隐私截图", "核对遮挡", "搜索截图", "录制缓存", "复制文件路径", "上一张截图", "调整截图范围", "移除中间区域", "批量处理截图…", "复制二维码内容", "文件大小上限"]
-        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色", "长图", "滚动长图", "选择滚动方向", "贴图", "展开标注工具　E", "收起标注工具　Esc", "滚动截图（向下）　L", "更多捕捉", "滚动方向", "帮助", "E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消", "V/A/R/O/T/M 切换工具　⌘Z 撤销　Esc 收起标注　↩ 完成", "拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消", "拖动选择滚动区域　Esc 取消", "↩ 完成 · Esc 取消", "完成　↩", "撤销上次拼接　⌘Z", "识别文字", "更多工具", "显示或隐藏样式与背景　I", "已复制 %@"]
+        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色", "长图", "滚动长图", "选择滚动方向", "贴图", "展开标注工具　E", "收起标注工具　Esc", "滚动截图（向下）　L", "更多捕捉", "滚动方向", "帮助", "E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消", "V/A/R/O/T/M 切换工具　⌘Z 撤销　Esc 收起标注　↩ 完成", "拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消", "拖动选择滚动区域　Esc 取消", "↩ 完成 · Esc 取消", "完成　↩", "撤销上次拼接　⌘Z", "识别文字", "更多工具", "显示或隐藏样式与背景　I", "已复制 %@", "放弃录制", "放弃本次录制？", "保留选区动作栏", "当前流程：框选松手 → %@ → %@", "快捷键速查", "全局快捷键", "选区动作与窗口悬停", "选区内联标注", "滚动拼接", "贴图窗口", "⌘C 复制　O 文字　P 贴图　↩ 截图", "单击/↩ 截图　⌘C 复制　O 文字　P 贴图　空格 区域　Esc 取消"]
         for key in menuKeys + toolKeys + styleKeys + deliveryKeys + selectionKeys + SettingsPage.allCases.map(\.rawValue) {
             try check(locale.string(key) != key, "缺少英文文案：" + key)
         }
@@ -568,7 +568,53 @@ struct Smoke {
         }
         try move(to: topWindow, info: top)
         try move(to: bottomWindow, info: bottom)
-        print("顶部和底部窗口真实 NSEvent 坐标回归通过")
+        // 验证窗口悬停态 P / O / ⌘C 直达路由、底部键位提示不溢出，以及无悬停/录屏态安全忽略。
+        try check(session.hasHoveredWindow && session.canQuickWindowAction, "窗口悬停态未激活快捷直达状态。")
+        let wideHint = CaptureBar(session: session, availableWidth: 960).shortcutHint
+        let narrowBar = NSHostingView(rootView: CaptureBar(session: session, availableWidth: 616).fixedSize())
+        try check(wideHint.contains("⌘C") && wideHint.contains("O") && wideHint.contains("P")
+            && narrowBar.fittingSize.width <= 616, "窗口悬停态底部提示缺失或窄屏溢出。")
+        func keyEv(_ code: Int, _ char: String, flags: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0,
+                context: nil, characters: char, charactersIgnoringModifiers: char, isARepeat: false, keyCode: UInt16(code))!
+        }
+        var hoverResults: [(CGWindowID?, ShotOptions)] = []
+        func makeHoverSession(_ mode: Mode = .shot) -> (SelectionSession, SelectionView) {
+            let s = SelectionSession(mode: mode, scope: .window, content: content, settings: settings) { source, _, _, _, shot in
+                hoverResults.append((source?.window?.windowID, shot))
+            }
+            let v = SelectionView(session: s, display: display, screen: screen)
+            s.activate(v)
+            return (s, v)
+        }
+        let (noHover, noHoverView) = makeHoverSession()
+        noHoverView.hovered = nil
+        for ev in [keyEv(kVK_ANSI_P, "p"), keyEv(kVK_ANSI_O, "o"), keyEv(kVK_ANSI_C, "c", flags: .command)] {
+            noHoverView.keyDown(with: ev)
+        }
+        try check(hoverResults.isEmpty && !noHover.canQuickWindowAction, "无悬停窗口时应安全忽略 P / O / ⌘C。")
+        let (recHover, recHoverView) = makeHoverSession(.video)
+        recHoverView.hovered = top
+        for ev in [keyEv(kVK_ANSI_P, "p"), keyEv(kVK_ANSI_O, "o"), keyEv(kVK_ANSI_C, "c", flags: .command)] {
+            recHoverView.keyDown(with: ev)
+        }
+        try check(hoverResults.isEmpty && !recHover.canQuickWindowAction, "录屏窗口态应忽略 P / O / ⌘C。")
+        let cases: [(NSEvent, SelectionCommand?, ScreenshotAction, String)] = [
+            (keyEv(kVK_ANSI_P, "p"), .pin, settings.action, "P 置顶贴图"),
+            (keyEv(kVK_ANSI_O, "o"), .text, settings.action, "O 文字识别"),
+            (keyEv(kVK_ANSI_C, "c", flags: .command), nil, .clipboard, "⌘C 复制窗口"),
+        ]
+        for (ev, expectedCmd, expectedAction, label) in cases {
+            hoverResults.removeAll()
+            let (s, v) = makeHoverSession()
+            v.hovered = top
+            try check(s.hasHoveredWindow && s.canQuickWindowAction, label + " 悬停状态异常。")
+            v.keyDown(with: ev)
+            try check(hoverResults.count == 1 && hoverResults[0].0 == top.windowID
+                && hoverResults[0].1.command == expectedCmd && hoverResults[0].1.action == expectedAction,
+                "窗口悬停直达失败：" + label)
+        }
+        print("顶部和底部窗口真实 NSEvent 坐标回归与悬停直达动作通过")
     }
 
     @MainActor static func checkGeneral(_ input: CGImage, defaults: UserDefaults) throws {

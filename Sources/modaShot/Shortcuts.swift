@@ -470,13 +470,25 @@ struct ShortcutPreferences: View {
     private func row(_ key: Shortcut, _ symbol: String) -> some View {
         let selected = keys.editing == key
         let combo = keys.bindings[key]
+        let plan = settings.plan(key)
+        let planSummary = settings.planSummary(key)
         return HStack(spacing: 10) {
-            Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 20)
-            Text(key.title).lineLimit(1)
-            if let plan = settings.plan(key), plan.title(for: key) != key.title {
-                Text(plan.title(for: key)).foregroundStyle(.secondary).lineLimit(1)
+            Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 20).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(key.title).lineLimit(1)
+                    if let plan, plan.title(for: key) != key.title {
+                        Text(plan.title(for: key)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                if let planSummary {
+                    HStack(spacing: 6) {
+                        planTag(planSummary.scope, accent: true)
+                        planTag(planSummary.workflow, accent: false)
+                    }
+                }
             }
-            Spacer()
+            Spacer(minLength: 8)
             if keys.failed.contains(key) {
                 Label(tr("已占用"), systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange)
             }
@@ -487,14 +499,18 @@ struct ShortcutPreferences: View {
                 Text(selected ? tr("请按组合键") : combo?.display ?? tr("添加快捷键"))
                     .font(.system(size: 13, weight: combo == nil ? .regular : .medium))
                     .foregroundStyle(selected ? Theme.accent : combo == nil ? Color.secondary : Color.primary)
-                    .frame(width: 116, height: 27)
+                    .lineLimit(1)
+                    .padding(.horizontal, 12)
+                    .frame(minWidth: 116, minHeight: 27)
                     .background(selected ? Theme.accent.opacity(0.09) : Color.white, in: Capsule())
                     .overlay(
                         Capsule().strokeBorder(
                             selected ? Theme.accent : Theme.rule, lineWidth: selected ? 1.5 : 0.6)
                     )
                     .contentShape(Capsule())
-            }.buttonStyle(.plain).accessibilityLabel(key.title + tr("，") + (combo?.display ?? tr("添加快捷键")))
+            }.buttonStyle(.plain).accessibilityLabel(
+                [plan?.title(for: key) ?? key.title, planSummary?.scope, planSummary?.workflow, combo?.display ?? tr("添加快捷键")]
+                    .compactMap { $0 }.joined(separator: tr("，")))
             Button {
                 keys.cancel()
                 keys.assign(nil, to: key)
@@ -503,6 +519,226 @@ struct ShortcutPreferences: View {
             }.buttonStyle(.plain).help(tr("清除快捷键")).accessibilityLabel(tr("清除%@快捷键", key.title))
                 .disabled(combo == nil).opacity(combo == nil ? 0 : 1)
         }
+        .padding(.vertical, planSummary == nil ? 0 : 7)
         .frame(minHeight: 50)
+    }
+
+    private func planTag(_ text: String, accent: Bool) -> some View {
+        Text(text)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(accent ? Theme.accent : Theme.ink.opacity(0.75))
+            .lineLimit(1)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+                accent ? Theme.accent.opacity(0.08) : Color.black.opacity(0.045),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(accent ? Theme.accent.opacity(0.22) : Color.black.opacity(0.09), lineWidth: 0.6))
+    }
+}
+
+struct ShortcutGuideItem: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let keys: [String]
+}
+
+struct ShortcutGuideGroup: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let symbol: String
+    let items: [ShortcutGuideItem]
+}
+
+@MainActor
+enum ShortcutGuide {
+    private static func item(_ id: String, _ title: String, _ keys: [String]) -> ShortcutGuideItem {
+        ShortcutGuideItem(id: id, title: title, keys: keys)
+    }
+
+    static func groups(keys: GlobalKeys, settings: ScreenshotSettings) -> [ShortcutGuideGroup] {
+        let globalItems = Shortcut.allCases
+            .filter { $0.standard != nil || keys.bindings[$0] != nil }
+            .map { shortcut in
+                let label = settings.plan(shortcut)?.title(for: shortcut) ?? shortcut.title
+                let binding = keys.hint(shortcut)
+                return item(shortcut.rawValue, label, binding.isEmpty ? [] : [binding])
+            }
+        return [
+            ShortcutGuideGroup(id: "global", title: tr("全局快捷键"), symbol: "command", items: globalItems),
+            ShortcutGuideGroup(id: "selection", title: tr("选区动作与窗口悬停"), symbol: "viewfinder", items: [
+                item("annotate", tr("展开标注工具"), ["E"]),
+                item("scroll", tr("滚动截图"), ["L"]),
+                item("ocr", tr("文字识别（选区 / 悬停窗口）"), ["O"]),
+                item("pin", tr("置顶贴图（选区 / 悬停窗口）"), ["P"]),
+                item("qr", tr("复制二维码内容"), ["Q"]),
+                item("privacy", tr("核对遮挡"), ["D"]),
+                item("batch", tr("连续框选 / 添加选区"), ["B"]),
+                item("loupe", tr("取色（C HEX / ⇧C RGB）"), ["Z"]),
+                item("scope", tr("切换区域与窗口"), ["Tab", tr("空格")]),
+                item("confirm", tr("完成截图"), ["↩"]),
+                item("copy", tr("复制图片（选区 / 悬停窗口）"), ["⌘C"]),
+                item("save", tr("保存图片"), ["⌘S"]),
+                item("nudge", tr("扩展选区（加 ⇧ 收缩）"), ["⌥↑↓←→"]),
+                item("cancel", tr("取消捕捉"), ["Esc"]),
+            ]),
+            ShortcutGuideGroup(id: "inlineAnnotate", title: tr("选区内联标注"), symbol: "pencil.tip", items: [
+                item("coreTools", tr("选择 / 箭头 / 矩形 / 椭圆 / 文字"), ["V", "A", "R", "O", "T"]),
+                item("moreTools", tr("画笔 / 荧光笔 / 直线 / 序号 / 马赛克"), ["P", "H", "L", "N", "M"]),
+                item("detailTools", tr("测量 / 局部放大"), ["U", "G"]),
+                item("inlineUndo", tr("撤销 / 重做"), ["⌘Z", "⇧⌘Z"]),
+                item("layeredEsc", tr("先收起标注，再按取消选区"), ["Esc"]),
+                item("inlineDone", tr("完成并应用标注"), ["↩"]),
+            ]),
+            ShortcutGuideGroup(id: "scroll", title: tr("滚动拼接"), symbol: ScrollAxis.down.symbol, items: [
+                item("scrollDone", tr("完成拼接"), ["↩"]),
+                item("scrollUndo", tr("撤销上次拼接"), ["⌘Z"]),
+                item("scrollCancel", tr("取消滚动截图"), ["Esc"]),
+            ]),
+            ShortcutGuideGroup(id: "editor", title: tr("编辑器"), symbol: "slider.horizontal.3", items: [
+                item("styleSize", tr("调整粗细、字号或马赛克大小"), ["[", "]"]),
+                item("inspector", tr("显示或隐藏样式面板"), ["I"]),
+                item("duplicate", tr("复制选中标注"), ["⌘D"]),
+                item("copyClose", tr("复制并关闭（裁剪时应用）"), ["↩", "⌘↩"]),
+                item("crop", tr("裁剪工具"), ["C"]),
+                item("copySave", tr("复制 / 保存"), ["⌘C", "⌘S"]),
+                item("editorUndo", tr("撤销 / 重做"), ["⌘Z", "⇧⌘Z"]),
+                item("editorZoom", tr("缩放与适应窗口"), ["⌘+", "⌘-", "⌘0"]),
+            ]),
+            ShortcutGuideGroup(id: "pinned", title: tr("贴图窗口"), symbol: "pin", items: [
+                item("pinClose", tr("关闭贴图"), ["Esc", "⌘W"]),
+                item("pinCopy", tr("复制图片"), ["⌘C"]),
+                item("pinSave", tr("保存图片"), ["⌘S"]),
+                item("pinZoom", tr("放大 / 缩小 / 重置 100%"), ["+", "-", "0"]),
+            ]),
+        ]
+    }
+}
+
+final class ShortcutGuideWindow: NSWindow {
+    static let defaultSize = CGSize(width: 760, height: 600)
+    private weak var studio: Studio?
+
+    init(keys: GlobalKeys, settings: ScreenshotSettings, studio: Studio) {
+        self.studio = studio
+        super.init(
+            contentRect: CGRect(origin: .zero, size: Self.defaultSize),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
+        title = tr("快捷键速查")
+        titleVisibility = .hidden
+        titlebarAppearsTransparent = true
+        titlebarSeparatorStyle = .none
+        isMovableByWindowBackground = true
+        appearance = NSAppearance(named: .aqua)
+        backgroundColor = NSColor(hex: 0xf9fafc)
+        isReleasedWhenClosed = false
+        let view = NSHostingView(rootView: ShortcutGuideView(keys: keys, settings: settings, studio: studio).appLocale())
+        view.safeAreaRegions = []
+        view.sizingOptions = []
+        contentView = view
+        center()
+    }
+
+    override func cancelOperation(_ sender: Any?) { performClose(nil) }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == kVK_Escape { performClose(nil); return }
+        super.keyDown(with: event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if mods.isEmpty && event.keyCode == kVK_Escape { performClose(nil); return true }
+        if mods == .command {
+            switch Int(event.keyCode) {
+            case kVK_ANSI_W: performClose(nil); return true
+            case kVK_ANSI_Comma: studio?.showSettings(); return true
+            case kVK_ANSI_Q: NSApp.terminate(nil); return true
+            default: break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+private struct ShortcutGuideView: View {
+    @ObservedObject var keys: GlobalKeys
+    @ObservedObject var settings: ScreenshotSettings
+    @Bindable private var appLocale = AppLocale.shared
+    weak var studio: Studio?
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .leading), count: 2)
+
+    var body: some View {
+        let _ = appLocale.language
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(nsImage: NSImage(named: "modaShot") ?? NSApp.applicationIconImage)
+                    .resizable().scaledToFit().frame(width: 28, height: 28).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(tr("快捷键速查")).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                    Text(settings.flowSummary).font(.system(size: 11.5)).foregroundStyle(Color.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                headerButton(tr("自定义快捷键…")) { studio?.showShortcuts() }
+                headerButton(tr("打开示例")) { studio?.example() }
+            }
+            .padding(.horizontal, 22).padding(.top, 34).padding(.bottom, 12)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(ShortcutGuide.groups(keys: keys, settings: settings)) { group in
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 7) {
+                                Image(systemName: group.symbol).font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(Theme.accent).accessibilityHidden(true)
+                                Text(group.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.ink)
+                            }
+                            LazyVGrid(columns: columns, spacing: 7) {
+                                ForEach(group.items) { entry in
+                                    HStack(spacing: 8) {
+                                        Text(entry.title).font(.system(size: 12.5)).foregroundStyle(Theme.ink)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Spacer(minLength: 6)
+                                        if entry.keys.isEmpty {
+                                            Text(tr("未设置")).font(.system(size: 11.5)).foregroundStyle(Color.secondary)
+                                        } else {
+                                            HStack(spacing: 3) {
+                                                ForEach(Array(entry.keys.enumerated()), id: \.offset) { _, cap in
+                                                    Text(cap)
+                                                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                                                        .foregroundStyle(Theme.ink).lineLimit(1)
+                                                        .padding(.horizontal, 6).padding(.vertical, 2).frame(minWidth: 22)
+                                                        .background(Color(red: 0.955, green: 0.96, blue: 0.975),
+                                                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                            .strokeBorder(Color.black.opacity(0.14), lineWidth: 0.7))
+                                                }
+                                            }
+                                        }
+                                    }.accessibilityElement(children: .combine)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16).padding(.vertical, 13)
+                        .background(Color.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.6))
+                    }
+                }.padding(.horizontal, 22).padding(.vertical, 14)
+            }.scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity).background(SettingsAppearance.canvas)
+        .foregroundStyle(Theme.ink).tint(Theme.accent).preferredColorScheme(.light).ignoresSafeArea()
+    }
+
+    private func headerButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.ink).lineLimit(1)
+                .padding(.horizontal, 11).frame(height: 27).background(Color.white, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.7))
+                .shadow(color: .black.opacity(0.04), radius: 2, y: 1).contentShape(Capsule())
+        }.buttonStyle(.plain)
     }
 }

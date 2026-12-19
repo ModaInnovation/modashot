@@ -145,6 +145,10 @@ final class ScreenshotSettings: ObservableObject {
         didSet { if let custom { defaults.set(try? JSONEncoder().encode(custom), forKey: "customWorkflow") } }
     }
     var choices: [ScreenshotAction] { ScreenshotAction.presets + (custom.map { [$0] } ?? []) }
+    var flowSummary: String {
+        let release = instantShot ? tr("立即截图") : tr("保留选区动作栏")
+        return tr("当前流程：框选松手 → %@ → %@", release, action.title)
+    }
     @Published var folder: URL { didSet { defaults.set(folder, forKey: "screenshotFolder") } }
     @Published var format: ScreenshotFormat { didSet { defaults.set(format.rawValue, forKey: "screenshotFormat") } }
     @Published var onLeft: Bool { didSet { defaults.set(onLeft, forKey: "previewOnLeft") } }
@@ -313,15 +317,15 @@ final class ScreenshotSettings: ObservableObject {
 }
 
 final class SettingsWindow: NSWindow {
+    static let defaultSize = CGSize(width: 816, height: 620)
     let settings: ScreenshotSettings
     let keys: GlobalKeys
 
     init(settings: ScreenshotSettings, keys: GlobalKeys) {
         self.settings = settings
         self.keys = keys
-        let initial = CGSize(width: 796, height: 620)
         super.init(
-            contentRect: CGRect(origin: .zero, size: initial),
+            contentRect: CGRect(origin: .zero, size: Self.defaultSize),
             styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
         title = tr("modaShot 设置")
         titleVisibility = .hidden
@@ -474,13 +478,18 @@ struct SettingsDivider: View {
 struct SettingsView: View {
     @ObservedObject var settings: ScreenshotSettings
     let keys: GlobalKeys
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 0) {
             SettingsSidebar(settings: settings) { page in
                 keys.cancel()
                 if page == .general && settings.page == .general { settings.generalPageID = UUID() }
-                settings.page = page
+                if reduceMotion {
+                    settings.page = page
+                } else {
+                    withAnimation(.easeOut(duration: 0.14)) { settings.page = page }
+                }
             }
             Rectangle().fill(Color.black.opacity(0.09)).frame(width: 0.5)
             VStack(spacing: 0) {
@@ -501,7 +510,9 @@ struct SettingsView: View {
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .id(settings.page)
+                .transition(reduceMotion ? .identity : .opacity)
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: settings.page)
             .padding(.horizontal, SettingsLayout.contentInset)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -543,7 +554,7 @@ private struct SettingsSidebar: View {
             Spacer()
         }
         .padding(.horizontal, 8)
-        .frame(width: 136)
+        .frame(width: 144)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .background(Color.black.opacity(0.045))
     }
@@ -576,6 +587,10 @@ private struct SettingsNavigationRow: View {
             .frame(height: 34)
             .background(selected ? Theme.accent.opacity(0.11) : hovered ? Color.black.opacity(0.045) : .clear,
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(selected ? Theme.accent.opacity(0.28) : .clear, lineWidth: 0.7)
+            )
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -673,9 +688,29 @@ struct ScreenshotSettingsView: View {
     @ObservedObject var settings: ScreenshotSettings
     @ViewState private var expanded = false
     @ViewState private var confirmingReset = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .accessibilityHidden(true)
+                Text(settings.flowSummary)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Theme.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Theme.accent.opacity(0.18), lineWidth: 0.7)
+            )
+            .accessibilityElement(children: .combine)
             SettingsCard(tr("截图流程"), subtitle: tr("决定松手后的行为和截图完成后的交付方式。")) {
                 VStack(spacing: 0) {
                     SettingsRow(tr("选区松手后"), "hand.tap") {
@@ -685,7 +720,7 @@ struct ScreenshotSettingsView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
-                        .frame(width: 190)
+                        .fixedSize()
                     }
                     SettingsDivider()
                     SettingsRow(tr("完成截图后"), "arrow.right.to.line") {
@@ -697,7 +732,8 @@ struct ScreenshotSettingsView: View {
                     }
                     SettingsDivider()
                     Button {
-                        expanded.toggle()
+                        if reduceMotion { expanded.toggle() }
+                        else { withAnimation(.easeOut(duration: 0.14)) { expanded.toggle() } }
                     } label: {
                         HStack(spacing: 9) {
                             Image(systemName: expanded ? "chevron.down" : "chevron.right")
@@ -850,7 +886,7 @@ struct RecordingPreferences: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 190)
+                    .fixedSize()
                 }
             }
             SettingsCard(tr("视频")) {
