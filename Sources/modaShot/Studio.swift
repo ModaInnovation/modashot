@@ -537,11 +537,9 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         return true
     }
     func windowWillClose(_ notification: Notification) {
-        // 快速操作窗口可能在同一轮事件里交接给设置或编辑器。
+        // 快速操作窗口可能在同一轮事件里交接给设置或编辑器；捕捉期间保持策略稳定，避免触发空间切换。
         DispatchQueue.main.async { [weak self] in
-            guard let self, startWindow == nil, settingsWindow == nil, windows.isEmpty,
-                libraryWindow == nil, batchWindow == nil, comparisonWindow == nil, privacyWindow == nil else { return }
-            NSApp.setActivationPolicy(.accessory)
+            self?.syncAccessoryPolicyIfIdle()
         }
         if let window = notification.object as? NSWindow, window === privacyWindow {
             window.contentViewController = nil
@@ -1015,21 +1013,7 @@ extension Studio {
         if shortcut == .privateShot { recall.clear() }
         keys.cancel()
         previousApp = NSWorkspace.shared.frontmostApplication
-        if mode.isMovie || scroll != nil {
-            startWindow?.close()
-            libraryWindow?.close()
-            batchWindow?.close()
-            clipPreview?.model.pause()
-            clipPreview?.panel?.orderOut(nil)
-            for card in previews { card.panel?.orderOut(nil) }
-            restoreSettings = settingsWindow?.isVisible == true && settingsWindow?.isMiniaturized == false
-            if restoreSettings { settingsWindow?.orderOut(nil) }
-            hiddenWindows = windows.filter { $0.isVisible && !$0.isMiniaturized }
-            for window in hiddenWindows {
-                window.clip?.pause()
-                window.orderOut(nil)
-            }
-        }
+        if mode.isMovie || scroll != nil { hideOwnWindowsForLiveCapture() }
         loading = Task {
             do {
                 let content = try await displayCache.content(mode: mode, scope: scope, shortcut: shortcut,
@@ -1059,6 +1043,7 @@ extension Studio {
                 }
                 picker.shot.sourceApp = previousApp?.localizedName
                 picker.shot.scroll = scroll
+                picker.onLiveCapture = { [weak studio = self] in studio?.hideOwnWindowsForLiveCapture() }
                 if shortcut == .repeatArea {
                     guard let (id, box) = lastRegion,
                         let screen = NSScreen.screens.first(where: { $0.displayID == id }),
@@ -1099,6 +1084,40 @@ extension Studio {
             }
         }
     }
+    private func syncAccessoryPolicyIfIdle() {
+        guard loading == nil, selection == nil, recorder == nil,
+            startWindow == nil, settingsWindow == nil, windows.isEmpty,
+            libraryWindow == nil, batchWindow == nil, comparisonWindow == nil, privacyWindow == nil else { return }
+        if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
+    }
+    func hideOwnWindowsForLiveCapture() {
+        startWindow?.close()
+        libraryWindow?.close()
+        batchWindow?.close()
+        clipPreview?.model.pause()
+        clipPreview?.panel?.orderOut(nil)
+        for card in previews { card.panel?.orderOut(nil) }
+        if !restoreSettings, settingsWindow?.isVisible == true, settingsWindow?.isMiniaturized == false {
+            restoreSettings = true
+            settingsWindow?.orderOut(nil)
+        }
+        for window in windows where window.isVisible && !window.isMiniaturized {
+            window.clip?.pause()
+            window.orderOut(nil)
+            if !hiddenWindows.contains(where: { $0 === window }) {
+                hiddenWindows.append(window)
+            }
+        }
+    }
+    static func activationTargetPID(
+        targetPID: pid_t?, previousPID: pid_t?, ownPID: pid_t, preferTarget: Bool
+    ) -> pid_t? {
+        if preferTarget, let targetPID, targetPID != ownPID { return targetPID }
+        if preferTarget, let targetPID, targetPID == ownPID { return nil }
+        if let previousPID, previousPID != ownPID { return previousPID }
+        if let targetPID, targetPID != ownPID { return targetPID }
+        return nil
+    }
     private func restoreWindows() {
         clipPreview?.panel?.orderFrontRegardless()
         for card in previews { card.panel?.orderFrontRegardless() }
@@ -1107,6 +1126,7 @@ extension Studio {
         restoreSettings = false
         hiddenWindows.removeAll()
         previousApp = nil
+        syncAccessoryPolicyIfIdle()
     }
     private func cancelCapture() {
         loading?.cancel()
@@ -1215,15 +1235,22 @@ extension Studio {
                 }
                 try await wait(delay, screen: screen)
                 try Task.checkCancellation()
-                if let previousApp, !previousApp.isActive,
-                    previousApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                    previousApp.activate()
+                if mode.isMovie || shot.scroll != nil { hideOwnWindowsForLiveCapture() }
+                let ownPID = ProcessInfo.processInfo.processIdentifier
+                if let targetPID = Self.activationTargetPID(
+                    targetPID: shot.targetPID, previousPID: previousApp?.processIdentifier,
+                    ownPID: ownPID, preferTarget: shot.scroll != nil || mode.isMovie),
+                    let targetApp = NSRunningApplication(processIdentifier: targetPID),
+                    !targetApp.isActive
+                {
+                    targetApp.activate()
                 }
                 if mode == .shot {
                     let image: CGImage
                     if let axis = shot.scroll, source.region != nil {
                         let scrolling = ScrollCapture(axis)
-                        image = try await scrolling.run(source: source, screen: screen)
+                        image = try await scrolling.run(
+                            source: source, screen: screen, hideDesktopIcons: shot.hideDesktopIcons)
                     } else {
                         image = try await source.screenshot(
                             includeCursor: shot.includeCursor, shadow: shot.windowShadow,

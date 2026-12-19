@@ -113,7 +113,254 @@ extension Smoke {
         }
         print("ScreenCaptureKit 连续采样通过", axis.rawValue, image.width, image.height)
     }
+    @MainActor static func checkScrollOverlay(live: Bool) async throws {
+        // 1. 验证多屏与单屏坐标系转换、紧凑边框和防遮挡控制条布局。
+        let screenFrame = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visibleFrame = CGRect(x: 0, y: 40, width: 1440, height: 835)
+        let barSize = CGSize(width: 584, height: 78)
+
+        let midRegion = CGRect(x: 320, y: 180, width: 600, height: 420)
+        let midScreenRect = ScrollOverlayLayout.screenRect(for: midRegion, on: screenFrame)
+        try check(midScreenRect == CGRect(x: 320, y: 300, width: 600, height: 420), "滚动选区 AppKit 坐标转换错误。")
+        let borderFrame = ScrollOverlayLayout.borderPanelFrame(for: midRegion, on: screenFrame)
+        try check(
+            borderFrame == CGRect(x: 316, y: 296, width: 608, height: 428) && borderFrame.width < screenFrame.width,
+            "选区边框面板应紧贴选区而非全屏遮罩。")
+
+        let belowOrigin = ScrollOverlayLayout.controlOrigin(
+            barSize: barSize, region: midRegion, axis: .down, screenFrame: screenFrame, visibleFrame: visibleFrame)
+        let belowRect = CGRect(origin: belowOrigin, size: barSize)
+        try check(!belowRect.intersects(midScreenRect) && belowRect.maxY <= midScreenRect.minY, "下方空间充足时控制条不应遮挡选区。")
+
+        let bottomRegion = CGRect(x: 320, y: 420, width: 600, height: 440)
+        let bottomScreenRect = ScrollOverlayLayout.screenRect(for: bottomRegion, on: screenFrame)
+        let aboveOrigin = ScrollOverlayLayout.controlOrigin(
+            barSize: barSize, region: bottomRegion, axis: .down, screenFrame: screenFrame, visibleFrame: visibleFrame)
+        let aboveRect = CGRect(origin: aboveOrigin, size: barSize)
+        try check(!aboveRect.intersects(bottomScreenRect) && aboveRect.minY >= bottomScreenRect.maxY,
+            "选区贴近屏幕底部时控制条应移至选区上方。")
+
+        let leftTallRegion = CGRect(x: 20, y: 30, width: 640, height: 820)
+        let leftTallRect = ScrollOverlayLayout.screenRect(for: leftTallRegion, on: screenFrame)
+        let rightOrigin = ScrollOverlayLayout.controlOrigin(
+            barSize: barSize, region: leftTallRegion, axis: .down, screenFrame: screenFrame, visibleFrame: visibleFrame)
+        try check(!CGRect(origin: rightOrigin, size: barSize).intersects(leftTallRect) && rightOrigin.x >= leftTallRect.maxX,
+            "上下空间不足时控制条应避让到选区右侧。")
+
+        let rightTallRegion = CGRect(x: 780, y: 30, width: 640, height: 820)
+        let rightTallRect = ScrollOverlayLayout.screenRect(for: rightTallRegion, on: screenFrame)
+        let leftOrigin = ScrollOverlayLayout.controlOrigin(
+            barSize: barSize, region: rightTallRegion, axis: .down, screenFrame: screenFrame, visibleFrame: visibleFrame)
+        try check(!CGRect(origin: leftOrigin, size: barSize).intersects(rightTallRect) && leftOrigin.x + barSize.width <= rightTallRect.minX,
+            "右侧空间不足时控制条应避让到选区左侧。")
+
+        let fullRegion = CGRect(x: 0, y: 25, width: 1440, height: 835)
+        let downFallback = ScrollOverlayLayout.controlOrigin(
+            barSize: barSize, region: fullRegion, axis: .down, screenFrame: screenFrame, visibleFrame: visibleFrame)
+        let upFallback = ScrollOverlayLayout.controlOrigin(
+            barSize: barSize, region: fullRegion, axis: .up, screenFrame: screenFrame, visibleFrame: visibleFrame)
+        let rightFallback = ScrollOverlayLayout.controlOrigin(
+            barSize: barSize, region: fullRegion, axis: .right, screenFrame: screenFrame, visibleFrame: visibleFrame)
+        let leftFallback = ScrollOverlayLayout.controlOrigin(
+            barSize: barSize, region: fullRegion, axis: .left, screenFrame: screenFrame, visibleFrame: visibleFrame)
+        try check(downFallback.y > visibleFrame.midY && upFallback.y < visibleFrame.midY,
+            "满屏滚动时控制条应避开新内容进入的滚动边缘。")
+        try check(rightFallback.x < visibleFrame.midX && leftFallback.x + barSize.width > visibleFrame.midX,
+            "横向满屏滚动时控制条应避开新内容进入的一侧。")
+
+        let secondaryScreen = CGRect(x: 1440, y: -100, width: 1920, height: 1080)
+        let secRect = ScrollOverlayLayout.screenRect(for: CGRect(x: 100, y: 50, width: 400, height: 300), on: secondaryScreen)
+        try check(secRect == CGRect(x: 1540, y: 630, width: 400, height: 300), "副屏滚动选区坐标转换错误。")
+
+        let edgeBorder = ScrollOverlayLayout.borderPanelFrame(for: CGRect(x: 0, y: 0, width: 300, height: 200), on: screenFrame)
+        try check(screenFrame.contains(edgeBorder) && edgeBorder.width <= 304 && edgeBorder.height <= 204,
+            "贴边选区的边框面板超出显示器范围。")
+
+        // 2. 验证目标应用激活决策：优先保持选区所在目标窗口应用，绝不激活无关前序应用或自身。
+        try check(Studio.activationTargetPID(targetPID: 200, previousPID: 100, ownPID: 50, preferTarget: true) == 200,
+            "滚动截图应优先保留选区下方的目标窗口应用，避免被无关前序应用遮盖。")
+        try check(Studio.activationTargetPID(targetPID: nil, previousPID: 100, ownPID: 50, preferTarget: true) == 100,
+            "未命中外部窗口时应回退到前序应用。")
+        try check(Studio.activationTargetPID(targetPID: 200, previousPID: 50, ownPID: 50, preferTarget: true) == 200,
+            "从 modaShot 自身窗口发起滚动截图时应激活目标窗口应用。")
+        try check(Studio.activationTargetPID(targetPID: 50, previousPID: 100, ownPID: 50, preferTarget: true) == nil,
+            "不应激活 modaShot 自身进程。")
+        try check(Studio.activationTargetPID(targetPID: nil, previousPID: 50, ownPID: 50, preferTarget: true) == nil,
+            "没有外部应用时不应错误激活自身。")
+
+        // 2b. 验证非正 windowNumber 过滤、全部 overlayIDs 匹配与 excludeOwnApp 决策。
+        try check(ScrollCapture.validOverlayIDs([nil, -1, 0, 42, 99]) == Set<CGWindowID>([42, 99]),
+            "应过滤非正 windowNumber 避免 CGWindowID 溢出。")
+        try check(ScrollCapture.validOverlayIDs([nil, -1, 0]).isEmpty, "全部非正 windowNumber 时应返回空集合。")
+        let bothOverlays = Set<CGWindowID>([101, 202])
+        try check(
+            ScrollCapture.overlayExclusionDecision(
+                overlayIDs: bothOverlays, foundWindowIDs: [101], hasOwnApp: true, excludeOwnApp: true) == .excludeApp,
+            "生产路径找到本进程应用时应优先按应用排除全部自有窗口。")
+        try check(
+            ScrollCapture.overlayExclusionDecision(
+                overlayIDs: bothOverlays, foundWindowIDs: bothOverlays, hasOwnApp: false, excludeOwnApp: true)
+                == .partialWindows(bothOverlays),
+            "生产路径暂未同步到本进程应用时应保留窗口级兜底并继续重试。")
+        try check(
+            ScrollCapture.overlayExclusionDecision(
+                overlayIDs: bothOverlays, foundWindowIDs: [101], hasOwnApp: true, excludeOwnApp: false)
+                == .partialWindows([101]),
+            "仅命中部分浮层窗口时不应提前返回，应保留局部兜底继续重试。")
+        try check(
+            ScrollCapture.overlayExclusionDecision(
+                overlayIDs: bothOverlays, foundWindowIDs: [101, 202, 303], hasOwnApp: true, excludeOwnApp: false)
+                == .excludeAllWindows(bothOverlays),
+            "全部浮层窗口就绪时应完成窗口级排除。")
+        try check(
+            ScrollCapture.overlayExclusionDecision(
+                overlayIDs: bothOverlays, foundWindowIDs: [999], hasOwnApp: false, excludeOwnApp: false) == .none,
+            "未命中任何浮层窗口时应返回 none。")
+
+        guard live, let screen = NSScreen.main else { return }
+
+        // 3. 验证普通冻结截图切换到滚动模式时立即解除冻结并触发隐藏自有窗口回调。
+        let content = try await SCShareableContent.currentProcess
+        let suite = "modaShot.scrollState." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = ScreenshotSettings(defaults: defaults)
+        prefs.freezeScreen = true
+        var liveCallbacks = 0
+        let picker = SelectionSession(mode: .shot, scope: .area, content: content, settings: prefs) { _, _, _, _, _ in }
+        picker.onLiveCapture = { liveCallbacks += 1 }
+        try check(picker.freezes, "普通区域截图应默认启用冻结画面。")
+        picker.shot.scroll = .down
+        try check(!picker.freezes && liveCallbacks == 1, "切换到滚动截图后未立即退出冻结或隐藏自有窗口。")
+        picker.abandon()
+
+        // 4. 实机验证滚动截图运行期：透传边框面板不遮挡屏幕、控制条避让选区且结束/取消后彻底清理。
+        let targetPage = try page(.down)
+        let scale = screen.backingScaleFactor
+        let winSize = CGSize(width: 400, height: 320)
+        let winOrigin = CGPoint(x: screen.visibleFrame.minX + 120, y: screen.visibleFrame.midY - winSize.height / 2)
+        let targetWindow = NSWindow(
+            contentRect: CGRect(origin: winOrigin, size: winSize), styleMask: .borderless, backing: .buffered, defer: false)
+        targetWindow.isReleasedWhenClosed = false
+        targetWindow.hasShadow = false
+        let imageView = NSImageView(frame: CGRect(origin: .zero, size: winSize))
+        imageView.imageScaling = .scaleAxesIndependently
+        let firstCrop = targetPage.cropping(to: CGRect(x: 0, y: 0, width: targetPage.width, height: Int(winSize.height * scale)))!
+        imageView.image = NSImage(cgImage: firstCrop, size: winSize)
+        targetWindow.contentView = imageView
+        targetWindow.orderFrontRegardless()
+        defer { targetWindow.close() }
+        try await Task.sleep(for: .milliseconds(200))
+
+        let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = shareable.displays.first(where: { $0.displayID == screen.displayID }) else {
+            throw ShotError("未找到滚动测试显示器。")
+        }
+        let regionTopLeft = CGRect(
+            x: winOrigin.x - screen.frame.minX,
+            y: screen.frame.maxY - (winOrigin.y + winSize.height),
+            width: winSize.width,
+            height: winSize.height)
+        let regionSource = CaptureSource(
+            filter: SCContentFilter(display: display, excludingWindows: []), region: regionTopLeft)
+        let capture = ScrollCapture(.down)
+        let task = Task { try await capture.run(source: regionSource, screen: screen, excludeOwnApp: false) }
+        defer { task.cancel() }
+
+        for _ in 0..<60 where capture.borderPanel == nil || capture.controlPanel == nil || !capture.ready {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        guard let border = capture.borderPanel, let bar = capture.controlPanel else {
+            throw ShotError("滚动截图未创建选区边框或悬浮控制条。")
+        }
+        let targetScreenRect = ScrollOverlayLayout.screenRect(for: regionTopLeft, on: screen.frame)
+        try check(
+            border.isVisible && border.ignoresMouseEvents && !border.isOpaque
+                && border.backgroundColor == .clear && border.styleMask.contains(.nonactivatingPanel)
+                && border.frame.width < screen.frame.width && border.frame.contains(targetScreenRect),
+            "滚动选区边框必须是紧凑、透明、透传鼠标事件且非激活的面板。")
+        try check(
+            bar.isVisible && bar.styleMask.contains(.nonactivatingPanel)
+                && !bar.frame.intersects(targetScreenRect) && targetWindow.isVisible,
+            "悬浮控制条不应遮挡目标滚动区域，且目标窗口必须持续可见。")
+        let extraOwnPanel = NSPanel(
+            contentRect: CGRect(
+                x: targetScreenRect.midX - 24, y: targetScreenRect.midY - 24, width: 48, height: 48),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        extraOwnPanel.isReleasedWhenClosed = false
+        extraOwnPanel.hidesOnDeactivate = false
+        extraOwnPanel.hasShadow = false
+        extraOwnPanel.level = .floating
+        extraOwnPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        extraOwnPanel.backgroundColor = NSColor(srgbRed: 1, green: 0, blue: 1, alpha: 1)
+        extraOwnPanel.ignoresMouseEvents = true
+        extraOwnPanel.orderFrontRegardless()
+        extraOwnPanel.displayIfNeeded()
+        defer { extraOwnPanel.close() }
+        try await Task.sleep(for: .milliseconds(120))
+
+        func centerColor(of image: CGImage) throws -> NSColor {
+            guard let color = NSBitmapImageRep(cgImage: image)
+                .colorAt(x: image.width / 2, y: image.height / 2)?.usingColorSpace(.sRGB)
+            else { throw ShotError("无法采样实时滚动帧像素。") }
+            return color
+        }
+        func isMagenta(_ color: NSColor) -> Bool {
+            color.redComponent > 0.8 && color.greenComponent < 0.45 && color.blueComponent > 0.8
+        }
+
+        let liveOverlayIDs = ScrollCapture.validOverlayIDs([border.windowNumber, bar.windowNumber])
+        let windowOnlyExcluded = await ScrollCapture.excludingOwnOverlays(
+            from: regionSource, displayID: display.displayID, overlayIDs: liveOverlayIDs,
+            hideDesktopIcons: false, excludeOwnApp: false)
+        let withExtraColor = try centerColor(of: try await windowOnlyExcluded.screenshot())
+        try check(isMagenta(withExtraColor), "excludeOwnApp 为 false 时应保留不在 overlayIDs 内的同进程窗口。")
+
+        let allOverlayIDs = ScrollCapture.validOverlayIDs([border.windowNumber, bar.windowNumber, extraOwnPanel.windowNumber])
+        let allWindowsExcluded = await ScrollCapture.excludingOwnOverlays(
+            from: regionSource, displayID: display.displayID, overlayIDs: allOverlayIDs,
+            hideDesktopIcons: false, excludeOwnApp: false)
+        let withoutExtraColor = try centerColor(of: try await allWindowsExcluded.screenshot())
+        try check(!isMagenta(withoutExtraColor), "窗口级排除应同步排除全部指定的 overlayIDs。")
+
+        let appExcluded = await ScrollCapture.excludingOwnOverlays(
+            from: regionSource, displayID: display.displayID, overlayIDs: liveOverlayIDs,
+            hideDesktopIcons: false, excludeOwnApp: true)
+        let appExcludedColor = try centerColor(of: try await appExcluded.screenshot())
+        try check(!isMagenta(appExcludedColor), "excludeOwnApp 为 true 时应排除全部本进程窗口（含其他未隐藏浮窗）。")
+        extraOwnPanel.orderOut(nil)
+        capture.paused = true
+        try await Task.sleep(for: .milliseconds(60))
+        try check(border.isVisible && bar.isVisible && targetWindow.isVisible, "暂停滚动时窗口或边框异常消失。")
+        capture.done = true
+        let captured = try await task.value
+        try check(captured.width == Int(winSize.width * scale) && captured.height == Int(winSize.height * scale),
+            "带透传边框的实时显示采集尺寸错误。")
+        try check(capture.borderPanel == nil && capture.controlPanel == nil && !border.isVisible && !bar.isVisible,
+            "滚动截图完成后未清理边框或控制条。")
+
+        let cancelled = ScrollCapture(.down)
+        let cancelTask = Task { try await cancelled.run(source: regionSource, screen: screen, excludeOwnApp: false) }
+        for _ in 0..<60 where cancelled.borderPanel == nil || cancelled.controlPanel == nil {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        guard let cancelBorder = cancelled.borderPanel, let cancelBar = cancelled.controlPanel else {
+            throw ShotError("取消场景未创建滚动边框或控制条。")
+        }
+        cancelled.cancelled = true
+        cancelled.done = true
+        do {
+            _ = try await cancelTask.value
+            throw ShotError("取消滚动截图后仍返回了图片。")
+        } catch is CancellationError {}
+        try check(cancelled.borderPanel == nil && cancelled.controlPanel == nil
+            && !cancelBorder.isVisible && !cancelBar.isVisible,
+            "取消滚动截图后未清理边框或控制条。")
+        print("滚动截图边框透传、控制条避让、目标窗口保活与状态机检查通过")
+    }
+
     @MainActor static func professionalChecks(live: Bool = true) async throws {
+        try await checkScrollOverlay(live: live)
         for axis in ScrollAxis.allCases {
             let full = try page(axis)
             let mosaic = ScrollMosaic(axis)
