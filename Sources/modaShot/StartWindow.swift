@@ -7,6 +7,7 @@ struct ProductLinks: View {
     static let website = URL(string: "https://modainnovation.com/modashot?utm_source=modashot&utm_medium=app")!
     static let repository = URL(string: "https://modainnovation.com/modashot/github")!
     static let releases = URL(string: "https://github.com/ModaInnovation/modashot/releases")!
+    static let issues = URL(string: "https://github.com/ModaInnovation/modashot/issues/new")!
 
     var body: some View {
         HStack(spacing: 16) {

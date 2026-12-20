@@ -637,3 +637,9 @@
 "关闭贴图" = "Close Pinned Image";
 "复制图片" = "Copy Image";
 "放大 / 缩小 / 重置 100%" = "Zoom In / Out / Reset 100%";
+"反馈问题…" = "Report an Issue…";
+"导出诊断包…" = "Export Diagnostics…";
+"反馈与问题报告" = "Feedback & Issue Report";
+"附件" = "Attachment";
+"导出诊断包时附加当前标注截图" = "Attach annotated screenshot to diagnostic bundle";
+"默认不附带截图图像或 OCR 原文，开启后仅在手动导出诊断包时附带当前标注图。" = "Screenshots and OCR text are excluded by default. Enable to include the current annotated image only when manually exporting a diagnostic bundle.";

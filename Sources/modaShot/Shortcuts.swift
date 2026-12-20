@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import Combine
 import ModaAppCore
 import ModaDesign
+import ModaDiagnostics
 import ModaHotKey
 import SwiftUI
 
@@ -144,7 +145,11 @@ final class GlobalKeys: ObservableObject {
         return nil
     }
 
-    init(defaults: UserDefaults, backend: (any HotKeyRegistrationBackend)? = nil) {
+    init(
+        defaults: UserDefaults,
+        backend: (any HotKeyRegistrationBackend)? = nil,
+        diagnostics: DiagnosticCenter = ModaShotDiagnostics.center
+    ) {
         ScreenshotSettings.migrateDefaultsIfNeeded(defaults)
         center = HotKeyCenter<Shortcut>(
             defaults: defaults,
@@ -166,6 +171,14 @@ final class GlobalKeys: ObservableObject {
         }
         center.perform = { action in
             Studio.shared.handle(action)
+        }
+        center.onFailure = { action, combo, reason in
+            ModaShotDiagnostics.recordHotKeyFailure(
+                center: diagnostics,
+                action: action,
+                combo: combo,
+                reason: reason
+            )
         }
         centerChanges = center.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()

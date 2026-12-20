@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 import Combine
 import ModaAppCore
 import ModaDesign
+import ModaDiagnostics
 import ModaPermissions
 import ModaUpdate
 import ScreenCaptureKit
@@ -109,7 +110,9 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     )
     private var settingsWindow: ModaSettingsWindow?
     private(set) var shortcutGuideWindow: ShortcutGuideWindow?
+    private(set) var feedbackWindow: FeedbackWindow?
     private var restoreSettings = false
+    let diagnostics: DiagnosticCenter
     let keys: GlobalKeys
     private var status: NSStatusItem?
     private var selection: SelectionSession?
@@ -145,18 +148,31 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private var openRequests = Set<UUID>()
     private var icon: NSImage?
 
-    init(defaults: UserDefaults = .standard, drafts: DraftLibrary? = nil, recordings: RecordingStore? = nil) {
+    init(
+        defaults: UserDefaults = .standard,
+        drafts: DraftLibrary? = nil,
+        recordings: RecordingStore? = nil,
+        diagnostics: DiagnosticCenter = ModaShotDiagnostics.center
+    ) {
         self.drafts = drafts ?? DraftLibrary()
         self.recordings = recordings ?? RecordingStore()
+        self.diagnostics = diagnostics
         settings = ScreenshotSettings(defaults: defaults)
         recall = CaptureRecall(settings: settings)
-        keys = GlobalKeys(defaults: defaults)
+        keys = GlobalKeys(defaults: defaults, diagnostics: diagnostics)
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let launch = AppLaunch.current()
-        guard launch.claimInstance() else { exit(0) }
+        guard launch.claimInstance(onReopenFailure: { [weak self] error in
+            self?.diagnostics.recordError(error, category: "launch", event: "reopen_failed")
+        }) else { exit(0) }
+        diagnostics.info(
+            category: "app",
+            event: "launched",
+            fields: ["mode": launch == .background ? "background" : "interactive"]
+        )
         do {
             try FileManager.default.createDirectory(
                 at: sessionURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -218,7 +234,9 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }
     }
     func configureUpdateCenter(_ center: UpdateCenter? = nil) {
-        (center ?? .shared).updateBlocker = { [weak self] in self?.updateBlocker }
+        let target = center ?? .shared
+        target.updateBlocker = { [weak self] in self?.updateBlocker }
+        target.onEvent = diagnostics.updateEventHandler()
     }
     @objc private func systemLocaleChanged() { _ = ModaLocale.shared.refresh() }
 
@@ -227,6 +245,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         updateStatus()
         settingsWindow?.title = tr("modaShot 设置")
         shortcutGuideWindow?.title = tr("快捷键速查")
+        feedbackWindow?.title = tr("反馈与问题报告")
         libraryWindow?.title = tr("搜索截图")
         comparisonWindow?.title = tr("双图对比")
         privacyWindow?.title = tr("核对遮挡")
@@ -241,6 +260,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         preferences.keyEquivalent = ","
         appMenu.addItem(preferences)
         appMenu.addItem(MenuAction(tr("检测更新")) { [weak self] in self?.showUpdates() })
+        appMenu.addItem(MenuAction(tr("反馈问题…")) { [weak self] in self?.showFeedback() })
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: tr("隐藏 modaShot"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(withTitle: tr("退出 modaShot"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -408,6 +428,9 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         let updateTitle = UpdateCenter.shared.availableVersion.map { tr("更新至 %@…", $0) } ?? tr("检测更新")
         _ = add(helpMenu, updateTitle, "arrow.triangle.2.circlepath", nil, showUpdates)
         helpMenu.addItem(.separator())
+        _ = add(helpMenu, tr("反馈问题…"), "bubble.left.and.exclamationmark.bubble.right", nil, showFeedback)
+        _ = add(helpMenu, tr("导出诊断包…"), "doc.zipper", nil, exportDiagnostics)
+        helpMenu.addItem(.separator())
         _ = add(helpMenu, tr("modaShot 官网"), "globe") { NSWorkspace.shared.open(ProductLinks.website) }
         _ = add(helpMenu, tr("GitHub 仓库"), "arrow.up.right.square") { NSWorkspace.shared.open(ProductLinks.repository) }
         help.submenu = helpMenu
@@ -491,8 +514,50 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                 self?.keys.cancel()
             }
         ) {
-            SettingsView(settings: self.settings, keys: self.keys, loginItem: self.loginItem)
-                .appLocale()
+            SettingsView(
+                settings: self.settings,
+                keys: self.keys,
+                loginItem: self.loginItem,
+                diagnostics: self.diagnostics,
+                diagnosticSections: { [weak self] in
+                    self?.makeDiagnosticContributor().diagnosticSections() ?? []
+                }
+            )
+            .appLocale()
+        }
+    }
+    func makeDiagnosticContributor(
+        editor: EditorModel? = nil,
+        settingsOverride: ScreenshotSettings? = nil,
+        attachScreenshot: Bool = false
+    ) -> ModaShotDiagnosticContributor {
+        ModaShotDiagnosticContributor(
+            settings: settingsOverride ?? settings,
+            keys: keys,
+            loginItem: loginItem,
+            editor: editor,
+            attachScreenshot: attachScreenshot
+        )
+    }
+    func showFeedback() {
+        guard recorder == nil, selection == nil, loading == nil else { return }
+        startWindow?.close()
+        let window = feedbackWindow ?? FeedbackWindow(studio: self)
+        window.delegate = self
+        feedbackWindow = window
+        presentWindow(window)
+    }
+    func exportDiagnostics() {
+        let result = DiagnosticBundleExporter.presentSavePanel(
+            appName: "modaShot",
+            center: diagnostics,
+            extraSectionsProvider: { [weak self] in
+                self?.makeDiagnosticContributor().diagnosticSections() ?? []
+            },
+            locale: .shared
+        )
+        if case .failure(let error) = result {
+            showErrorAlert(error)
         }
     }
     func showShortcuts() {
@@ -551,6 +616,13 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         presentWindow(window)
     }
     func error(_ error: Error) {
+        reportError(error, category: "app", event: "error")
+    }
+    func reportError(_ error: Error, category: String, event: String, fields: [String: String] = [:]) {
+        diagnostics.recordError(error, category: category, event: event, fields: fields)
+        showErrorAlert(error)
+    }
+    private func showErrorAlert(_ error: Error) {
         let a = NSAlert()
         a.messageText = "modaShot"
         a.informativeText = error.localizedDescription
@@ -654,6 +726,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             shortcutGuideWindow = nil
             return
         }
+        if let window = notification.object as? FeedbackWindow, window === feedbackWindow {
+            feedbackWindow = nil
+            return
+        }
         guard let win = notification.object as? MainWindow else { return }
         win.editor?.canvas?.finishEditing()
         win.clip?.close()
@@ -716,7 +792,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             } catch {
                 guard !Task.isCancelled else { return }
                 loading = nil
-                self.error(error)
+                reportError(error, category: "capture", event: "multi_area_failed")
             }
         }
     }
@@ -886,7 +962,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                         image, name: entry.name, folder: folder, type: type,
                         scale: output.saveAtOne ? entry.scale : 1, png: png)
                 } catch {
-                    self.error(ShotError(tr("自动保存失败，截图可从「最近捕捉」重新打开。\n") + error.localizedDescription))
+                    diagnostics.recordError(error, category: "capture", event: "autosave_failed")
+                    showErrorAlert(ShotError(tr("自动保存失败，截图可从「最近捕捉」重新打开。\n") + error.localizedDescription))
                 }
             }
         }
@@ -913,7 +990,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                     card?.confirm(.copied)
                 } catch is CancellationError {
                     return
-                } catch { self.error(error) }
+                } catch { reportError(error, category: "capture", event: "copy_failed") }
             }
         }
     }
@@ -1159,20 +1236,27 @@ extension Studio {
                     displayCache.clear()
                     loading = nil
                     restoreWindows()
-                    self.error(error)
+                    reportError(
+                        error,
+                        category: "capture",
+                        event: "begin_failed",
+                        fields: ["mode": mode.diagnosticKey, "scope": scope.diagnosticKey]
+                    )
                 }
             }
         }
     }
     private func syncAccessoryPolicyIfIdle() {
         guard loading == nil, selection == nil, recorder == nil,
-            startWindow == nil, settingsWindow == nil, shortcutGuideWindow == nil, windows.isEmpty,
-            libraryWindow == nil, batchWindow == nil, comparisonWindow == nil, privacyWindow == nil else { return }
+            startWindow == nil, settingsWindow == nil, shortcutGuideWindow == nil, feedbackWindow == nil,
+            windows.isEmpty, libraryWindow == nil, batchWindow == nil, comparisonWindow == nil,
+            privacyWindow == nil else { return }
         if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
     }
     func hideOwnWindowsForLiveCapture() {
         startWindow?.close()
         shortcutGuideWindow?.close()
+        feedbackWindow?.close()
         libraryWindow?.close()
         batchWindow?.close()
         clipPreview?.model.pause()
@@ -1376,7 +1460,13 @@ extension Studio {
                 if !Task.isCancelled {
                     loading = nil
                     restoreWindows()
-                    if !(error is CancellationError) { self.error(error) }
+                    if !(error is CancellationError) {
+                        let category = mode == .shot ? "capture" : "recording"
+                        let event = mode == .shot
+                            ? (shot.scroll != nil ? "scroll_capture_failed" : "screenshot_failed")
+                            : "recording_start_failed"
+                        reportError(error, category: category, event: event, fields: ["mode": mode.diagnosticKey])
+                    }
                 }
             }
         }
@@ -1398,9 +1488,10 @@ extension Studio {
             remember(entry)
             if let screen { presentRecording(entry, screen: screen) }
         }
-        if !cancelled, let error { self.error(error) }
+        if !cancelled, let error { reportError(error, category: "recording", event: "recording_failed") }
     }
     private func permission(mic: Bool) {
+        diagnostics.warning(category: "permissions", event: mic ? "microphone_denied" : "screen_capture_denied")
         let a = NSAlert()
         a.messageText = mic ? tr("允许 modaShot 访问麦克风") : tr("允许 modaShot 捕捉屏幕")
         a.informativeText =
@@ -1418,6 +1509,26 @@ extension Studio {
             } else {
                 _ = ScreenCaptureAccess.openSettings()
             }
+        }
+    }
+}
+
+private extension Mode {
+    var diagnosticKey: String {
+        switch self {
+        case .shot: "shot"
+        case .gif: "gif"
+        case .video: "video"
+        }
+    }
+}
+
+private extension Scope {
+    var diagnosticKey: String {
+        switch self {
+        case .area: "area"
+        case .window: "window"
+        case .display: "display"
         }
     }
 }
