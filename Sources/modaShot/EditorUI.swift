@@ -1,32 +1,20 @@
 import AppKit
+import ModaDesign
 import SwiftUI
 
 // 部分命令行工具链仅提供属性包装器，未内置同名的 SwiftUI 宏。
 typealias ViewState<Value> = SwiftUI.State<Value>
 
 enum Theme {
-    static let ink = Color(nsColor: NSColor(hex: 0x252939))
+    static let ink = ModaTheme.ink
     static let tint = NSColor(hex: 0x515add)
     static let workspace = NSColor(hex: 0xf5f7fb)
-    static let accent = Color(nsColor: tint)
-    static let rule = Color.black.opacity(0.12)
+    static let accent = ModaTheme.accent
+    static let rule = ModaTheme.line
     static let spectrum = AngularGradient(
         colors: [.red, .orange, .yellow, .green, .cyan, .blue, .purple, .pink, .red], center: .center)
-    static let secondary = Color.secondary
+    static let secondary = ModaTheme.quiet
     static let text = ink
-}
-
-struct BrandName: View {
-    var size: CGFloat = 25
-
-    var body: some View {
-        HStack(spacing: 0) {
-            Text(verbatim: "moda").foregroundStyle(Theme.ink)
-            Text(verbatim: "Shot").foregroundStyle(Theme.accent)
-        }
-        .font(.custom("Outfit-Thin_SemiBold", size: size))
-        .accessibilityElement(children: .ignore).accessibilityLabel("modaShot")
-    }
 }
 
 private struct MosaicIcon: View {

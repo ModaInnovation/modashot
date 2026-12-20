@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 export MODA_DEFAULT_SIGNING_DIR="${MODA_DEFAULT_SIGNING_DIR:-$HOME/Library/Application Support/modaShot/Signing}"
-infra_ref="${MODA_INFRA_REF:-ba15abdaaaf92920cf18a5378ed4285e8c4420cc}"
+infra_ref="${MODA_INFRA_REF:-31deafef323ca59a3fe7a2a2fd3a37ceb20000a9}"
 infra_repo="${MODA_INFRA_REPO:-https://github.com/ModaInnovation/.github.git}"
 cache_key=$(printf '%s' "$infra_ref" | tr -c 'A-Za-z0-9._-' '_')
 cache_dir="$PWD/.build/moda-infra-${cache_key}"

@@ -1,5 +1,6 @@
 import AVFoundation
 import Darwin
+import ModaDesign
 import SwiftUI
 
 // 每次录制一个独立目录。持有目录锁期间，其余进程跳过恢复和清理。
@@ -153,32 +154,31 @@ final class RecordingStore: ObservableObject {
 struct RecordingStorageSettings: View {
     @ObservedObject var store = Studio.shared.recordings
     var body: some View {
-        SettingsCard(tr("录制缓存"), subtitle: tr("保留正在使用和未导出的录制。")) {
-            VStack(alignment: .leading, spacing: 0) {
-                SettingsRow(tr("临时片段"), "film") {
-                    HStack(spacing: 10) {
-                        Text(ByteCountFormatter.string(fromByteCount: store.bytes, countStyle: .file))
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color.secondary)
-                        Button(tr("清理已导出片段")) { Studio.shared.cleanRecordings() }
-                            .buttonStyle(.borderless)
-                            .disabled(store.recovering || store.bytes == 0)
-                    }
-                }
-                if store.damaged > 0 {
-                    SettingsDivider()
-                    SettingsRow(tr("%ld 个片段无法读取", store.damaged), "exclamationmark.triangle") {
-                        Button(tr("在访达中查看缓存")) { NSWorkspace.shared.open(store.root) }
-                            .buttonStyle(.link)
-                    }
-                }
-                if !store.message.isEmpty {
-                    Text(store.message)
+        ModaSettingsSection(tr("录制缓存"), subtitle: tr("保留正在使用和未导出的录制。")) {
+            ModaSettingRow(tr("临时片段"), "film") {
+                HStack(spacing: 10) {
+                    Text(ByteCountFormatter.string(fromByteCount: store.bytes, countStyle: .file))
                         .font(.system(size: 12))
-                        .foregroundStyle(Color.secondary)
-                        .padding(.leading, 35)
-                        .padding(.vertical, 8)
+                        .monospacedDigit()
+                        .foregroundStyle(ModaTheme.quiet)
+                    Button(tr("清理已导出片段")) { Studio.shared.cleanRecordings() }
+                        .buttonStyle(ActionStyle())
+                        .disabled(store.recovering || store.bytes == 0)
                 }
+            }
+            if store.damaged > 0 {
+                ModaSettingsDivider()
+                ModaSettingRow(tr("%ld 个片段无法读取", store.damaged), "exclamationmark.triangle") {
+                    Button(tr("在访达中查看缓存")) { NSWorkspace.shared.open(store.root) }
+                        .buttonStyle(ActionStyle())
+                }
+            }
+            if !store.message.isEmpty {
+                Text(store.message)
+                    .font(.system(size: 12))
+                    .foregroundStyle(ModaTheme.quiet)
+                    .padding(.leading, 35)
+                    .padding(.vertical, 8)
             }
         }
         .onAppear { store.refreshSize() }
