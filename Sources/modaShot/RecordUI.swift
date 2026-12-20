@@ -31,10 +31,91 @@ func floatingPanel<Content: View>(_ content: Content, size: CGSize, origin: CGPo
     return panel
 }
 
+enum RecordOverlayLayout {
+    static let barGap: CGFloat = 14
+    static let screenInset: CGFloat = 14
+    static let defaultBottomInset: CGFloat = 28
+
+    static func barOrigin(
+        barSize: CGSize, region: CGRect?, screenFrame: CGRect, visibleFrame: CGRect
+    ) -> CGPoint {
+        func clampX(_ preferred: CGFloat) -> CGFloat {
+            let low = visibleFrame.minX + screenInset
+            let high = max(low, visibleFrame.maxX - barSize.width - screenInset)
+            return min(max(preferred, low), high).rounded()
+        }
+        func clampY(_ preferred: CGFloat) -> CGFloat {
+            let low = visibleFrame.minY + screenInset
+            let high = max(low, visibleFrame.maxY - barSize.height - screenInset)
+            return min(max(preferred, low), high).rounded()
+        }
+        let defaultOrigin = CGPoint(
+            x: clampX(visibleFrame.midX - barSize.width / 2),
+            y: clampY(visibleFrame.minY + defaultBottomInset)
+        )
+        guard let region else { return defaultOrigin }
+        let target = ScrollOverlayLayout.screenRect(for: region, on: screenFrame)
+        let guarded = target.insetBy(dx: -8, dy: -8)
+        let defaultRect = CGRect(origin: defaultOrigin, size: barSize)
+        if !defaultRect.intersects(guarded) { return defaultOrigin }
+
+        let belowY = target.minY - barGap - barSize.height
+        if belowY >= visibleFrame.minY + screenInset {
+            return CGPoint(x: clampX(target.midX - barSize.width / 2), y: belowY.rounded())
+        }
+        let aboveY = target.maxY + barGap
+        if aboveY + barSize.height <= visibleFrame.maxY - screenInset {
+            return CGPoint(x: clampX(target.midX - barSize.width / 2), y: aboveY.rounded())
+        }
+        let rightX = target.maxX + barGap
+        if rightX + barSize.width <= visibleFrame.maxX - screenInset {
+            return CGPoint(x: rightX.rounded(), y: clampY(target.midY - barSize.height / 2))
+        }
+        let leftX = target.minX - barGap - barSize.width
+        if leftX >= visibleFrame.minX + screenInset {
+            return CGPoint(x: leftX.rounded(), y: clampY(target.midY - barSize.height / 2))
+        }
+        return CGPoint(
+            x: clampX(visibleFrame.midX - barSize.width / 2),
+            y: target.midY < visibleFrame.midY
+                ? clampY(visibleFrame.maxY - barSize.height - screenInset)
+                : clampY(visibleFrame.minY + screenInset)
+        )
+    }
+}
+
+@MainActor
+private final class RecordingRegionBorderView: NSView {
+    let targetRect: CGRect
+
+    init(frame: CGRect, targetRect: CGRect) {
+        self.targetRect = targetRect
+        super.init(frame: frame)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.clear.setFill()
+        bounds.fill(using: .copy)
+        let strokeRect = targetRect.insetBy(dx: -2, dy: -2).intersection(bounds.insetBy(dx: 1.5, dy: 1.5))
+        guard strokeRect.width > 1, strokeRect.height > 1 else { return }
+        let path = NSBezierPath(roundedRect: strokeRect, xRadius: 3, yRadius: 3)
+        NSColor.white.withAlphaComponent(0.75).setStroke()
+        path.lineWidth = 3.0
+        path.stroke()
+        NSColor.systemRed.setStroke()
+        path.lineWidth = 2.0
+        let dash: [CGFloat] = [6, 4]
+        path.setLineDash(dash, count: dash.count, phase: 0)
+        path.stroke()
+    }
+}
+
 @MainActor
 final class Recorder: ObservableObject {
     enum State { case starting, recording, pausing, paused, finishing }
     let source: CaptureSource?
+    private var activeSource: CaptureSource?
     @Published private(set) var options: RecordingOptions
     let mode: Mode
     let screen: NSScreen?
@@ -63,6 +144,7 @@ final class Recorder: ObservableObject {
         return ""
     }
     private(set) var panel: NSPanel?
+    private(set) var borderPanel: NSPanel?
     private var files: [URL] = []
     private var current: CaptureSegment?
     private var timer: Timer?
@@ -87,22 +169,53 @@ final class Recorder: ObservableObject {
     ) {
         self.mode = mode
         self.source = source
+        self.activeSource = source
         self.options = options
         self.screen = screen
         self.directory = directory
         self.completion = completion
         self.name = name
     }
+    private func makeBorderPanel(for region: CGRect, on screen: NSScreen) -> NSPanel {
+        let frame = ScrollOverlayLayout.borderPanelFrame(for: region, on: screen.frame)
+        let target = ScrollOverlayLayout.screenRect(for: region, on: screen.frame)
+        let panel = NSPanel(
+            contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.hasShadow = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.ignoresMouseEvents = true
+        panel.animationBehavior = .none
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.contentView = RecordingRegionBorderView(
+            frame: CGRect(origin: .zero, size: frame.size),
+            targetRect: target.offsetBy(dx: -frame.minX, dy: -frame.minY)
+        )
+        panel.setFrame(frame, display: true)
+        panel.orderFrontRegardless()
+        return panel
+    }
     func start() {
         guard let screen else { return }
-        let visible = screen.visibleFrame
+        if let region = source?.region {
+            borderPanel = makeBorderPanel(for: region, on: screen)
+        }
         let width: CGFloat = mode == .gif ? 388 : 554
-        let origin = CGPoint(x: visible.midX - width / 2, y: visible.minY + 28)
-        panel = floatingPanel(RecordBar(recorder: self), size: CGSize(width: width, height: 86), origin: origin, darkHUD: true)
+        let size = CGSize(width: width, height: 86)
+        let origin = RecordOverlayLayout.barOrigin(
+            barSize: size, region: source?.region, screenFrame: screen.frame, visibleFrame: screen.visibleFrame
+        )
+        let bar = floatingPanel(RecordBar(recorder: self), size: size, origin: origin, darkHUD: true)
+        bar.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        panel = bar
         resume()
     }
     private func resume() {
-        guard let source else { return }
+        guard let initialSource = activeSource ?? source else { return }
         state = .starting
         let segment = CaptureSegment(directory: directory, index: files.count)
         current = segment
@@ -119,7 +232,18 @@ final class Recorder: ObservableObject {
                     options.microphoneID = nil
                     announce(tr("已切换至系统默认麦克风"))
                 }
-                try await segment.begin(source: source, options: options)
+                let captureSource: CaptureSource
+                let overlayIDs = ScrollCapture.validOverlayIDs([borderPanel?.windowNumber, panel?.windowNumber])
+                if initialSource.filter.style == .display, let displayID = screen?.displayID, !overlayIDs.isEmpty {
+                    captureSource = await ScrollCapture.excludingOwnOverlays(
+                        from: initialSource, displayID: displayID, overlayIDs: overlayIDs,
+                        hideDesktopIcons: false, excludeOwnApp: false
+                    )
+                    activeSource = captureSource
+                } else {
+                    captureSource = initialSource
+                }
+                try await segment.begin(source: captureSource, options: options)
                 guard !done else { return }
                 if cancelAfterTransition {
                     _ = try? await segment.end()
@@ -197,12 +321,12 @@ final class Recorder: ObservableObject {
             options = updated
             return
         }
-        guard state == .recording, let current, let source else { return }
+        guard state == .recording, let current, let captureSource = activeSource ?? source else { return }
         switching = true
         Task {
             defer { switching = false }
             do {
-                try await current.changeInput(updated, source: source)
+                try await current.changeInput(updated, source: captureSource)
                 guard self.current === current else { return }
                 options = updated
                 if id == nil { announce(tr("已切换至系统默认麦克风")) }
@@ -337,6 +461,10 @@ final class Recorder: ObservableObject {
         timer = nil
         current?.interrupted = nil
         current = nil
+        borderPanel?.orderOut(nil)
+        borderPanel?.contentView = nil
+        borderPanel?.close()
+        borderPanel = nil
         panel?.close()
         panel?.contentView = nil
         panel = nil
@@ -527,6 +655,7 @@ final class ClipModel: ObservableObject {
                         throw error
                     }
                     note = tr("已复制，临时文件保留至退出")
+                    Studio.shared.markConsumed(clip)
                 } else if let destination {
                     try await MediaExport.export(transfer.clip, from: transfer.start, to: transfer.end,
                         url: destination.url, byteLimit: destination.byteLimit, progress: report)

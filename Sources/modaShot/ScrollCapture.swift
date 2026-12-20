@@ -303,12 +303,32 @@ enum ScrollOverlayLayout {
 private final class ScrollRegionBorderView: NSView {
     let targetRect: CGRect
     var paused = false { didSet { if paused != oldValue { needsDisplay = true } } }
+    var matchFailed = false {
+        didSet {
+            guard matchFailed != oldValue else { return }
+            needsDisplay = true
+            updatePulseAnimation()
+        }
+    }
 
     init(frame: CGRect, targetRect: CGRect) {
         self.targetRect = targetRect
         super.init(frame: frame)
+        wantsLayer = true
     }
     required init?(coder: NSCoder) { nil }
+
+    private func updatePulseAnimation() {
+        layer?.removeAnimation(forKey: "mismatchPulse")
+        guard matchFailed, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 1.0
+        pulse.toValue = 0.45
+        pulse.duration = 0.28
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        layer?.add(pulse, forKey: "mismatchPulse")
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         NSColor.clear.setFill()
@@ -317,12 +337,12 @@ private final class ScrollRegionBorderView: NSView {
         guard strokeRect.width > 1, strokeRect.height > 1 else { return }
         let path = NSBezierPath(roundedRect: strokeRect, xRadius: 3, yRadius: 3)
         NSColor.white.withAlphaComponent(0.9).setStroke()
-        path.lineWidth = 3.2
+        path.lineWidth = matchFailed ? 3.8 : 3.2
         path.stroke()
-        let borderColor = paused ? NSColor.systemOrange : Theme.tint
+        let borderColor: NSColor = matchFailed ? .systemRed : (paused ? .systemOrange : Theme.tint)
         borderColor.setStroke()
-        path.lineWidth = 2
-        if paused {
+        path.lineWidth = matchFailed ? 2.6 : 2
+        if paused || matchFailed {
             let dash: [CGFloat] = [6, 4]
             path.setLineDash(dash, count: dash.count, phase: 0)
         }
@@ -342,6 +362,12 @@ final class ScrollCapture: ObservableObject {
             wake()
         }
     }
+    @Published var matchFailed = false {
+        didSet {
+            (borderPanel?.contentView as? ScrollRegionBorderView)?.matchFailed = matchFailed
+        }
+    }
+    @Published var showSeamTools = false
     @Published var preview: CGImage?
     @Published var canUndo = false
     @Published private(set) var edit: Edit?
@@ -379,6 +405,7 @@ final class ScrollCapture: ObservableObject {
 
     func request(_ action: Edit) {
         guard edit == nil, canUndo else { return }
+        matchFailed = false
         paused = true
         edit = action
     }
@@ -513,7 +540,7 @@ final class ScrollCapture: ObservableObject {
         keys: GlobalKeys? = nil
     ) async throws -> CGImage {
         let mosaic = ScrollMosaic(axis)
-        let size = CGSize(width: 584, height: 78)
+        let size = CGSize(width: 516, height: 84)
         if let region = source.region {
             borderPanel = makeBorderPanel(for: region, on: screen)
         }
@@ -557,8 +584,12 @@ final class ScrollCapture: ObservableObject {
                     let frame = try await captureSource.screenshot()
                     if !paused && !done {
                         if let length = try await mosaic.append(frame) {
+                            if matchFailed { matchFailed = false }
                             try await update(length, mosaic: mosaic)
-                        } else { status = tr("未匹配，请稍回滚") }
+                        } else {
+                            matchFailed = true
+                            status = tr("滚太快了，慢一点")
+                        }
                     }
                 }
             } catch {
@@ -603,24 +634,55 @@ struct ScrollControls: View {
                 Image(decorative: preview, scale: 1)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 52, height: 52, alignment: previewAlignment)
+                    .frame(width: 68, height: 60, alignment: previewAlignment)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.16), lineWidth: 0.75))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8).stroke(
+                            session.matchFailed ? Color.red.opacity(0.9) : Color.white.opacity(0.22),
+                            lineWidth: session.matchFailed ? 1.5 : 0.75
+                        )
+                    )
             }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
-                    Circle().fill(session.paused ? Color.orange : Theme.accent).frame(width: 7, height: 7)
+                    Circle()
+                        .fill(session.matchFailed ? Color.red : (session.paused ? Color.orange : Theme.accent))
+                        .frame(width: 7, height: 7)
                     Label(tr(session.axis.rawValue), systemImage: session.axis.symbol).fontWeight(.medium)
                 }
-                Text(session.status).font(.callout).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                Text(session.status)
+                    .font(.callout)
+                    .monospacedDigit()
+                    .foregroundStyle(session.matchFailed ? Color.orange : .secondary)
+                    .lineLimit(1)
                 Text(tr("↩ 完成 · Esc 取消")).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
             Separator()
-            Group {
-                ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销上次拼接　⌘Z")) { session.request(.undo) }
-                ToolButton(symbol: "minus", title: tr("接缝缩短 1 像素")) { session.request(.adjust(-1)) }
-                ToolButton(symbol: "plus", title: tr("接缝延长 1 像素")) { session.request(.adjust(1)) }
-            }.disabled(!session.canUndo || session.edit != nil)
+            ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销上次拼接　⌘Z")) { session.request(.undo) }
+                .disabled(!session.canUndo || session.edit != nil)
+            ToolButton(symbol: "plusminus.circle", title: tr("接缝微调"), active: session.showSeamTools) {
+                session.showSeamTools.toggle()
+            }
+            .disabled(!session.canUndo || session.edit != nil)
+            .popover(isPresented: $session.showSeamTools, arrowEdge: .top) {
+                HStack(spacing: 8) {
+                    Text(tr("接缝微调")).font(.callout.weight(.medium))
+                    Button { session.request(.adjust(-1)) } label: {
+                        Label("−1 px", systemImage: "minus")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(tr("接缝缩短 1 像素"))
+                    Button { session.request(.adjust(1)) } label: {
+                        Label("+1 px", systemImage: "plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(tr("接缝延长 1 像素"))
+                }
+                .padding(10)
+                .disabled(!session.canUndo || session.edit != nil)
+            }
             ToolButton(symbol: session.paused ? "play.fill" : "pause.fill", title: session.paused ? tr("继续") : tr("暂停")) {
                 session.paused.toggle()
             }.disabled(!session.ready || session.edit != nil)

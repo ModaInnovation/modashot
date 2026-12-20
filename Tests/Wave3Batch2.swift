@@ -1,0 +1,312 @@
+import AppKit
+import Foundation
+import ModaAppCore
+import Testing
+@testable import modaShot
+
+@Suite("Wave 3 Batch 2")
+struct Wave3Batch2Tests {
+    @Test("Multiline text measures taller bounds and renders without truncation")
+    func multilineTextBoundsAndRender() throws {
+        let base = try #require(Artwork.bitmap(400, 300)?.makeImage())
+        let ink = Ink(.text)
+        let single = Mark(tool: .text, a: CGPoint(x: 200, y: 150), b: .zero, ink: ink, text: "第一行")
+        let multi = Mark(tool: .text, a: CGPoint(x: 200, y: 150), b: .zero, ink: ink, text: "第一行\n第二行\n第三行")
+
+        let singleSize = single.textSize(1)
+        let multiSize = multi.textSize(1)
+        #expect(multiSize.height > singleSize.height * 2.0)
+        #expect(multi.bounds(1).height > single.bounds(1).height * 1.8)
+
+        var art = Artwork(base)
+        art.edits.marks = [multi]
+        let rendered = try art.render()
+        #expect(rendered.width == 400 && rendered.height == 300)
+    }
+
+    @Test("Inline NSTextView supports multiline newline, commit, cancel, and IME guard")
+    @MainActor func inlineTextViewCommandsAndIMEGuard() throws {
+        let img = try #require(Artwork.bitmap(400, 300)?.makeImage())
+        let model = EditorModel(Artwork(img), name: "text-test") { _ in }
+        let canvas = DrawingView(model: model)
+        canvas.frame = CGRect(x: 0, y: 0, width: 400, height: 300)
+
+        // 1. Line break command inserts newline and keeps editing open.
+        canvas.beginText(at: CGPoint(x: 200, y: 150), index: nil)
+        let tv = try #require(canvas.editingTextView)
+        tv.string = "Hello"
+        let handledBreak = canvas.textView(tv, doCommandBy: #selector(NSResponder.insertLineBreak(_:)))
+        #expect(handledBreak)
+        #expect(canvas.isEditingText)
+        #expect(tv.string.contains("\n"))
+
+        // 2. Return commits multiline text.
+        tv.string = "Line 1\nLine 2"
+        let handledCommit = canvas.textView(tv, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        #expect(handledCommit)
+        #expect(!canvas.isEditingText)
+        #expect(model.edits.marks.count == 1)
+        #expect(model.edits.marks[0].text == "Line 1\nLine 2")
+
+        // 3. Escape cancels without adding a mark.
+        canvas.beginText(at: CGPoint(x: 200, y: 150), index: nil)
+        let tv2 = try #require(canvas.editingTextView)
+        tv2.string = "Discard me"
+        let handledCancel = canvas.textView(tv2, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
+        #expect(handledCancel)
+        #expect(!canvas.isEditingText)
+        #expect(model.edits.marks.count == 1)
+
+        // 4. Marked IME composition blocks commit and cancel.
+        let imeView = MarkedTextStubView(frame: CGRect(x: 0, y: 0, width: 100, height: 24))
+        #expect(!canvas.textView(imeView, doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        #expect(!canvas.textView(imeView, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+    }
+
+    @Test("Control handles dispatch by mark type and endpoint drag preserves opposite endpoint")
+    func controlHandlesAndEndpointDrag() {
+        for tool in [DrawingTool.arrow, .line, .measure] {
+            let mark = Mark(tool: tool, a: CGPoint(x: 10, y: 20), b: CGPoint(x: 110, y: 120), ink: Ink(tool))
+            #expect(mark.handleKind == .endpoints)
+
+            let movedStart = mark.updatingEndpoint(0, to: CGPoint(x: 40, y: 55))
+            #expect(movedStart.a == CGPoint(x: 40, y: 55))
+            #expect(movedStart.b == CGPoint(x: 110, y: 120))
+
+            let movedEnd = mark.updatingEndpoint(1, to: CGPoint(x: 200, y: 90))
+            #expect(movedEnd.a == CGPoint(x: 10, y: 20))
+            #expect(movedEnd.b == CGPoint(x: 200, y: 90))
+        }
+
+        for tool in [DrawingTool.rect, .oval, .mosaic, .magnify] {
+            let mark = Mark(tool: tool, a: .zero, b: CGPoint(x: 50, y: 50), ink: Ink(tool))
+            #expect(mark.handleKind == .corners)
+        }
+
+        for tool in [DrawingTool.text, .number, .pen, .marker] {
+            let mark = Mark(tool: tool, a: .zero, b: CGPoint(x: 50, y: 50), ink: Ink(tool))
+            #expect(mark.handleKind == .none)
+        }
+    }
+
+    @Test("Text and number marks support [ / ] sizing while selected")
+    @MainActor func textAndNumberStyleSizing() throws {
+        let img = try #require(Artwork.bitmap(200, 200)?.makeImage())
+        let model = EditorModel(Artwork(img), name: "size-test") { _ in }
+        let textMark = Mark(tool: .text, a: CGPoint(x: 100, y: 100), b: .zero, ink: Ink(.text), text: "Note")
+        model.put(textMark)
+        model.choose(.select)
+        model.selection = 0
+        let initialFont = try #require(model.selected?.ink.fontSize)
+        #expect(model.adjustStyleSize(by: 1))
+        #expect((model.selected?.ink.fontSize ?? 0) > initialFont)
+        #expect(model.adjustStyleSize(by: -1))
+        #expect(model.selected?.ink.fontSize == initialFont)
+    }
+
+    @Test("RecordBar avoids overlapping the recorded region and stays on screen")
+    func recordBarSmartAvoidance() {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 40, width: 1440, height: 836)
+        let barSize = CGSize(width: 554, height: 86)
+
+        // Upper region does not overlap default bottom-center bar.
+        let topRegion = CGRect(x: 300, y: 60, width: 600, height: 300) // screen y: 540...840
+        let topOrigin = RecordOverlayLayout.barOrigin(
+            barSize: barSize, region: topRegion, screenFrame: screen, visibleFrame: visible
+        )
+        #expect(topOrigin.y == visible.minY + RecordOverlayLayout.defaultBottomInset)
+
+        // Lower region overlaps default bottom-center bar -> moves above region.
+        let bottomRegion = CGRect(x: 360, y: 650, width: 700, height: 220) // screen y: 30...250
+        let bottomScreen = ScrollOverlayLayout.screenRect(for: bottomRegion, on: screen)
+        let movedOrigin = RecordOverlayLayout.barOrigin(
+            barSize: barSize, region: bottomRegion, screenFrame: screen, visibleFrame: visible
+        )
+        let movedRect = CGRect(origin: movedOrigin, size: barSize)
+        #expect(!movedRect.intersects(bottomScreen))
+        #expect(visible.contains(movedRect))
+
+        // Fullscreen region clamps safely inside visibleFrame.
+        let fullOrigin = RecordOverlayLayout.barOrigin(
+            barSize: barSize, region: screen, screenFrame: screen, visibleFrame: visible
+        )
+        #expect(visible.contains(CGRect(origin: fullOrigin, size: barSize)))
+    }
+
+    @Test("CapturePhase state machine enforces legal transitions")
+    func capturePhaseTransitions() {
+        #expect(CapturePhase.idle.canTransition(to: .picking))
+        #expect(!CapturePhase.idle.canTransition(to: .reviewing))
+        #expect(!CapturePhase.idle.canTransition(to: .scrolling))
+
+        #expect(CapturePhase.picking.canTransition(to: .reviewing))
+        #expect(CapturePhase.picking.canTransition(to: .scrolling))
+        #expect(CapturePhase.picking.canTransition(to: .recording))
+        #expect(CapturePhase.picking.canTransition(to: .idle))
+
+        #expect(CapturePhase.reviewing.canTransition(to: .picking))
+        #expect(CapturePhase.reviewing.canTransition(to: .scrolling))
+        #expect(CapturePhase.reviewing.canTransition(to: .recording))
+        #expect(CapturePhase.reviewing.canTransition(to: .idle))
+
+        #expect(CapturePhase.scrolling.canTransition(to: .idle))
+        #expect(CapturePhase.scrolling.canTransition(to: .picking))
+        #expect(!CapturePhase.scrolling.canTransition(to: .reviewing))
+        #expect(!CapturePhase.scrolling.canTransition(to: .recording))
+
+        #expect(CapturePhase.recording.canTransition(to: .idle))
+        #expect(CapturePhase.recording.canTransition(to: .picking))
+        #expect(!CapturePhase.recording.canTransition(to: .reviewing))
+        #expect(!CapturePhase.recording.canTransition(to: .scrolling))
+    }
+
+    @Test("Recording preferences in ScreenshotSettings match legacy UserDefaults keys 100%")
+    @MainActor func recordingPreferencesKeyCompatibility() throws {
+        let suite = "com.modashot.wave3b2.recprefs.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set(20, forKey: "gifFPS")
+        defaults.set(60, forKey: "videoFPS")
+        defaults.set(800, forKey: "gifSize")
+        defaults.set(1920, forKey: "videoSize")
+        defaults.set(true, forKey: "mic")
+        defaults.set(true, forKey: "systemAudio")
+        defaults.set(true, forKey: "hideCursor")
+        defaults.set(true, forKey: "clicks")
+        defaults.set(false, forKey: "recordingPreview")
+        defaults.set(true, forKey: "autoSaveRecordings")
+
+        let settings = ScreenshotSettings(defaults: defaults)
+        #expect(settings.gifFPS == 20)
+        #expect(settings.videoFPS == 60)
+        #expect(settings.gifSize == 800)
+        #expect(settings.videoSize == 1920)
+        #expect(settings.recordMic == true)
+        #expect(settings.recordSystemAudio == true)
+        #expect(settings.recordHideCursor == true)
+        #expect(settings.recordClicks == true)
+        #expect(settings.recordingPreview == false)
+        #expect(settings.autoSaveRecordings == true)
+
+        // Updating via ScreenshotSettings writes back to the exact legacy keys.
+        settings.gifFPS = 15
+        settings.videoFPS = 24
+        settings.recordMic = false
+        settings.recordingPreview = true
+        settings.autoSaveRecordings = false
+        #expect(defaults.integer(forKey: "gifFPS") == 15)
+        #expect(defaults.integer(forKey: "videoFPS") == 24)
+        #expect(defaults.bool(forKey: "mic") == false)
+        #expect(defaults.bool(forKey: "recordingPreview") == true)
+        #expect(defaults.bool(forKey: "autoSaveRecordings") == false)
+
+        let videoOpts = RecordingOptions(.video, defaults: defaults)
+        #expect(videoOpts.fps == 24)
+        #expect(videoOpts.mic == false)
+        #expect(videoOpts.systemAudio == true)
+        #expect(videoOpts.cursor == false)
+    }
+
+    @Test("Quitting with unexported recordings does not block and markConsumed preserves cache files")
+    @MainActor func quitDoesNotBlockOnUnsavedRecordings() throws {
+        let suite = "com.modashot.wave3b2.quit.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("modaShot-quit-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = RecordingStore(root: root)
+        let studio = Studio(defaults: defaults, recordings: store)
+        let folder = try store.create(name: "quit-test", mode: .video, fps: 30)
+        let file = folder.appendingPathComponent("000000.mp4")
+        try Data("clip".utf8).write(to: file)
+        let clip = Clip(files: [file], mode: .video, fps: 30, name: "quit-test")
+        studio.completeRecording(folder: folder, clip: clip, error: nil, cancelled: false, screen: nil)
+        #expect(studio.hasUnsavedRecordings)
+
+        let reply = studio.applicationShouldTerminate(NSApplication.shared)
+        #expect(reply == .terminateNow)
+
+        studio.markConsumed(clip)
+        #expect(!studio.hasUnsavedRecordings)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test("Editor toolbar centers annotation tools and moves capture actions into left menu")
+    @MainActor func editorToolbarLayout() throws {
+        let img = try #require(Artwork.bitmap(200, 150)?.makeImage())
+        let model = EditorModel(Artwork(img), name: "toolbar-test") { _ in }
+        let win = MainWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 960, height: 640),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.editor = model
+        win.configureToolbar()
+        let bar = try #require(win.toolbar)
+        #expect(bar.centeredItemIdentifiers.contains(.annotationTools))
+        let ids = win.toolbarDefaultItemIdentifiers(bar)
+        #expect(ids.first == .newCapture)
+        #expect(ids.contains(.annotationTools))
+        #expect(ids.contains(.copyImage))
+        #expect(ids.contains(.saveImage))
+        let newMenu = try #require(bar.items.first { $0.itemIdentifier == .newCapture } as? NSMenuToolbarItem)
+        let titles = newMenu.menu.items.map(\.title)
+        #expect(titles.contains(tr("录制 GIF")))
+        #expect(titles.contains(tr("录视频")))
+    }
+
+    @Test("Wave 3 Batch 2 localized strings exist in English catalog")
+    func localizationCoverage() throws {
+        let stringsURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/en.lproj/Localizable.strings")
+        let table = try #require(NSDictionary(contentsOf: stringsURL) as? [String: String])
+
+        let requiredKeys = [
+            "输入标注，↩ 确认，⇧↩ 换行",
+            "新建",
+            "新建截图 / GIF / 录视频",
+            "新建捕捉",
+            "标注工具",
+            "录制 GIF",
+            "点选标注可调整端点或属性",
+            "滚太快了，慢一点",
+            "接缝微调",
+            "清空当前标注并开始滚动长图？",
+            "选区上的内联标注在滚动长图中无法保留。",
+            "继续滚动",
+            "支持松手后微调选区",
+            "录完自动保存到默认文件夹",
+            "历史与存储",
+            "管理已编辑草稿、截图历史与录制缓存。",
+            "后台安全保留未导出片段，按需清理已导出文件。",
+        ]
+        for key in requiredKeys {
+            let translated = try #require(table[key], "Missing English translation for key: \(key)")
+            #expect(!translated.isEmpty)
+            #expect(translated != key, "Untranslated English value for key: \(key)")
+        }
+    }
+
+    @Test("CaptureBar and RecordingPreferences no longer use scattered @AppStorage")
+    func noScatteredRecordingAppStorage() throws {
+        let sources = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/modaShot")
+        for file in ["Selection.swift", "Settings.swift"] {
+            let content = try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
+            #expect(!content.contains("@AppStorage("), "Found remaining @AppStorage in \(file)")
+        }
+    }
+}
+
+private final class MarkedTextStubView: NSTextView {
+    override func hasMarkedText() -> Bool { true }
+}

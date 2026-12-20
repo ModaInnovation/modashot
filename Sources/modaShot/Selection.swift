@@ -159,17 +159,48 @@ final class DisplayCaptureCache {
     }
 }
 
+enum CapturePhase: Equatable {
+    case idle
+    case picking
+    case reviewing
+    case scrolling
+    case recording
+
+    func canTransition(to next: CapturePhase) -> Bool {
+        if self == next { return true }
+        switch self {
+        case .idle:
+            return next == .picking
+        case .picking:
+            return next == .idle || next == .reviewing || next == .scrolling || next == .recording
+        case .reviewing:
+            return next == .idle || next == .picking || next == .scrolling || next == .recording
+        case .scrolling:
+            return next == .idle || next == .picking
+        case .recording:
+            return next == .idle || next == .picking
+        }
+    }
+}
+
 @MainActor
 final class SelectionSession: ObservableObject {
+    @Published private(set) var phase: CapturePhase = .picking
+    var confirmDiscardAnnotations: (() -> Bool)?
     @Published var mode: Mode {
         didSet {
             if mode != oldValue {
                 if mode.isMovie { onLiveCapture?() }
+                syncPhase()
                 refreshFrames()
             }
         }
     }
-    @Published var scope: Scope
+    @Published var scope: Scope {
+        didSet {
+            if scope != oldValue { syncPhase() }
+        }
+    }
     @Published var delay = 0 {
         didSet {
             clearWindowFrames()
@@ -180,6 +211,7 @@ final class SelectionSession: ObservableObject {
         didSet {
             let filterChanged = oldValue.includeCursor != shot.includeCursor || oldValue.hideDesktopIcons != shot.hideDesktopIcons
             let windowCaptureChanged = oldValue.windowShadow != shot.windowShadow || oldValue.windowClear != shot.windowClear
+            if oldValue.scroll != shot.scroll { syncPhase() }
             if filterChanged || oldValue.scroll != shot.scroll || windowCaptureChanged {
                 if oldValue.scroll == nil && shot.scroll != nil { onLiveCapture?() }
                 clearWindowFrames()
@@ -195,11 +227,15 @@ final class SelectionSession: ObservableObject {
     @Published private(set) var collected: [FrozenRegion] = []
     var canCollect: Bool { canInspect && quickCommand == nil && collected.count < FrozenRegion.limit }
     var batchCount: Int { collected.count + (hasArea ? 1 : 0) }
-    private let settings: ScreenshotSettings
+    let settings: ScreenshotSettings
     @Published private(set) var inlineEditor: EditorModel? {
         didSet { observeInlineEditor() }
     }
-    @Published private(set) var hasArea = false
+    @Published private(set) var hasArea = false {
+        didSet {
+            if hasArea != oldValue { syncPhase() }
+        }
+    }
     @Published private(set) var hasHoveredWindow = false
     @Published var annotating = false
     @Published private(set) var hasAnnotations = false
@@ -213,7 +249,24 @@ final class SelectionSession: ObservableObject {
             active?.needsDisplay = true
         }
     }
-    var reviewing: Bool { hasArea && scope == .area && mode == .shot && shot.scroll == nil }
+    var reviewing: Bool { phase == .reviewing }
+
+    @discardableResult
+    func transition(to next: CapturePhase) -> Bool {
+        guard phase.canTransition(to: next) else { return false }
+        if phase != next { phase = next }
+        return true
+    }
+
+    private func syncPhase() {
+        if closed {
+            transition(to: .idle)
+        } else if hasArea && scope == .area && mode == .shot && shot.scroll == nil {
+            transition(to: .reviewing)
+        } else if phase == .reviewing || phase == .idle {
+            transition(to: .picking)
+        }
+    }
     var canQuickWindowAction: Bool {
         scope == .window && mode == .shot && shot.scroll == nil && !shot.isPrivate && !multiArea
             && quickCommand == nil && active?.hovered != nil
@@ -310,6 +363,10 @@ final class SelectionSession: ObservableObject {
     func startScroll(_ axis: ScrollAxis = .down) {
         guard !closed, !multiArea, !shot.isPrivate, let view = active, scope == .area,
             view.selection.width >= 4, view.selection.height >= 4 else { return }
+        if hasAnnotations {
+            let confirmed = confirmDiscardAnnotations?() ?? Self.presentDiscardAnnotationsAlert()
+            guard confirmed else { return }
+        }
         annotating = false
         inspecting = false
         inlineEditor?.canvas?.finishEditing(cancel: true)
@@ -320,7 +377,18 @@ final class SelectionSession: ObservableObject {
         onLiveCapture?()
         shot.scroll = axis
         if mode != .shot { mode = .shot }
+        transition(to: .scrolling)
         confirm()
+    }
+
+    private static func presentDiscardAnnotationsAlert() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = tr("清空当前标注并开始滚动长图？")
+        alert.informativeText = tr("选区上的内联标注在滚动长图中无法保留。")
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: tr("继续滚动"))
+        alert.addButton(withTitle: tr("取消"))
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     private func detachEditor() {
@@ -659,6 +727,7 @@ final class SelectionSession: ObservableObject {
     func cancel() { close(source: nil) }
     func abandon() {
         closed = true
+        transition(to: .idle)
         annotating = false
         active?.installEditor(nil)
         inlineEditor = nil
@@ -822,6 +891,13 @@ final class SelectionSession: ObservableObject {
     }
     private func close(source: CaptureSource?) {
         guard !closed else { return }
+        if source != nil {
+            if mode.isMovie {
+                transition(to: .recording)
+            } else if shot.scroll != nil {
+                transition(to: .scrolling)
+            }
+        }
         let screen = active?.screen
         abandon()
         completion(source, mode, screen, delay, shot)
@@ -1476,16 +1552,15 @@ struct CaptureBarTrailing: Equatable {
 
 struct CaptureBar: View {
     @ObservedObject var session: SelectionSession
+    @ObservedObject var settings: ScreenshotSettings
     let availableWidth: CGFloat
-    @AppStorage("gifFPS") var gifFPS = 12
-    @AppStorage("videoFPS") var videoFPS = 30
-    @AppStorage("gifSize") var gifSize = 960
-    @AppStorage("videoSize") var videoSize = 2560
-    @AppStorage("hideCursor") var hideCursor = false
-    @AppStorage("clicks") var clicks = false
-    @AppStorage("mic") var mic = false
-    @AppStorage("systemAudio") var systemAudio = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(session: SelectionSession, availableWidth: CGFloat) {
+        self.session = session
+        self.settings = session.settings
+        self.availableWidth = availableWidth
+    }
 
     private var compactBar: Bool { availableWidth < 860 }
     private var trailing: CaptureBarTrailing { CaptureBarTrailing.resolve(for: session.shot.action, compact: compactBar) }
@@ -1565,11 +1640,13 @@ struct CaptureBar: View {
                 scopes.labelsHidden().pickerStyle(.segmented).controlSize(.large).fixedSize()
                 Separator()
                 if session.mode == .video {
-                    ToolButton(symbol: mic ? "mic.fill" : "mic.slash", title: tr("麦克风"), active: mic) { mic.toggle() }
+                    ToolButton(symbol: settings.recordMic ? "mic.fill" : "mic.slash", title: tr("麦克风"), active: settings.recordMic) {
+                        settings.recordMic.toggle()
+                    }
                     ToolButton(
-                        symbol: systemAudio ? "speaker.wave.2.fill" : "speaker.slash", title: tr("系统声音"),
-                        active: systemAudio
-                    ) { systemAudio.toggle() }
+                        symbol: settings.recordSystemAudio ? "speaker.wave.2.fill" : "speaker.slash", title: tr("系统声音"),
+                        active: settings.recordSystemAudio
+                    ) { settings.recordSystemAudio.toggle() }
                 }
                 overflowMenu
             }
@@ -1781,7 +1858,7 @@ struct CaptureBar: View {
                 Image(systemName: session.reviewing ? "ellipsis.circle" : "slider.horizontal.3")
                 if !session.reviewing {
                     if session.mode.isMovie {
-                        Text("\(session.mode == .gif ? gifFPS : videoFPS) fps")
+                        Text("\(session.mode == .gif ? settings.gifFPS : settings.videoFPS) fps")
                     } else if availableWidth >= 780 {
                         Text(session.shot.action.title)
                     }
@@ -1809,10 +1886,14 @@ struct CaptureBar: View {
         }
         if session.mode.isMovie {
             let gif = session.mode == .gif
-            RecordingQuality(gif: gif, fps: gif ? $gifFPS : $videoFPS, size: gif ? $gifSize : $videoSize)
+            RecordingQuality(
+                gif: gif,
+                fps: gif ? $settings.gifFPS : $settings.videoFPS,
+                size: gif ? $settings.gifSize : $settings.videoSize
+            )
             Divider()
-            Toggle(tr("显示指针"), isOn: Binding(get: { !hideCursor }, set: { hideCursor = !$0 }))
-            Toggle(tr("突出显示点击"), isOn: $clicks).disabled(hideCursor)
+            Toggle(tr("显示指针"), isOn: Binding(get: { !settings.recordHideCursor }, set: { settings.recordHideCursor = !$0 }))
+            Toggle(tr("突出显示点击"), isOn: $settings.recordClicks).disabled(settings.recordHideCursor)
         } else {
             Divider()
             Picker(tr("仅本次截图"), selection: $session.shot.action) {

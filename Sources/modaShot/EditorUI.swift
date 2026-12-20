@@ -94,11 +94,44 @@ private struct FloatingActionStyle: ButtonStyle {
     }
 }
 
+struct EditorToolbarTools: View {
+    @ObservedObject var model: EditorModel
+
+    var body: some View {
+        HStack(spacing: 1) {
+            ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销　⌘Z"), size: 13, buttonSize: 28) {
+                model.undo()
+            }.disabled(!model.canUndo)
+            ToolButton(symbol: "arrow.uturn.forward", title: tr("重做　⇧⌘Z"), size: 13, buttonSize: 28) {
+                model.undo(true)
+            }.disabled(!model.canRedo)
+            Divider().frame(height: 16).padding(.horizontal, 4)
+            ForEach(DrawingTool.allCases, id: \.self) { tool in
+                if tool == .pen || tool == .text {
+                    Divider().frame(height: 16).padding(.horizontal, 2)
+                }
+                ToolButton(
+                    symbol: tool.symbol,
+                    title: tr(tool.rawValue) + "　" + tool.key.uppercased(),
+                    active: model.tool == tool,
+                    size: 14,
+                    buttonSize: 28
+                ) {
+                    model.choose(tool)
+                }
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+    }
+}
+
 struct ToolButton: View {
     let symbol: String?
     let title: String
     var active = false
     var size: CGFloat = 17
+    var buttonSize: CGFloat = 35
     let perform: () -> Void
     @ViewState private var hover = false
     @Environment(\.isEnabled) private var enabled
@@ -108,14 +141,15 @@ struct ToolButton: View {
         Button(action: perform) {
             Group {
                 if symbol == "textformat" {
-                    Text("T").font(.system(size: 19, weight: .semibold, design: .serif))
+                    Text("T").font(.system(size: buttonSize < 32 ? 15 : 19, weight: .semibold, design: .serif))
                 } else if let symbol {
                     Image(systemName: symbol).font(.system(size: size, weight: .medium))
                 } else {
                     MosaicIcon()
+                        .scaleEffect(buttonSize < 32 ? 0.78 : 1.0)
                 }
             }
-            .frame(width: 35, height: 35).contentShape(Circle())
+            .frame(width: buttonSize, height: buttonSize).contentShape(Circle())
             .foregroundStyle(active ? Color.white : (colorScheme == .dark ? Color.white.opacity(0.92) : Theme.ink))
             .opacity(enabled ? 1 : 0.33)
             .background(
@@ -136,20 +170,25 @@ struct EditorView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
+            ZStack(alignment: .trailing) {
                 ImageCanvas(model: model)
                     .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
-                    .overlay(alignment: .bottom) { feedback.padding(.bottom, 24) }
+                    .overlay(alignment: .bottom) { feedback.padding(.bottom, 18) }
                 if model.inspectorVisible {
-                    Inspector(model: model).frame(width: 272).padding(.trailing, 18).padding(.vertical, 12)
+                    Inspector(model: model).frame(width: 272).padding(.trailing, 14).padding(.vertical, 10)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
-            }.animation(reduceMotion ? nil : .snappy(duration: 0.23), value: model.inspectorVisible)
-            annotationBar.padding(.horizontal, 19).padding(.bottom, 17)
-        }.background(Color(nsColor: Theme.workspace).ignoresSafeArea())
-            .sheet(item: $model.rangeAction) { action in ImageRangeSheet(model: model, action: action) }
-            .sheet(isPresented: $model.reporting) { ReportSheet(model: model) }
-            .tint(Theme.accent)
+            }
+            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: model.inspectorVisible)
+            bottomStrip
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+                .padding(.top, 6)
+        }
+        .background(Color(nsColor: Theme.workspace).ignoresSafeArea())
+        .sheet(item: $model.rangeAction) { action in ImageRangeSheet(model: model, action: action) }
+        .sheet(isPresented: $model.reporting) { ReportSheet(model: model) }
+        .tint(Theme.accent)
     }
 
     @ViewBuilder private var feedback: some View {
@@ -159,63 +198,184 @@ struct EditorView: View {
         }
     }
 
-    private var annotationBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 1) {
-                ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销　⌘Z"), size: 15) { model.undo() }.disabled(
-                    !model.canUndo)
-                ToolButton(symbol: "arrow.uturn.forward", title: tr("重做　⇧⌘Z"), size: 15) { model.undo(true) }.disabled(
-                    !model.canRedo)
-            }.padding(6).floatingSurface(Capsule()).frame(maxWidth: .infinity, alignment: .leading)
+    private var bottomStrip: some View {
+        HStack(spacing: 10) {
+            zoomBar
             if let area = model.cropping {
-                HStack(spacing: 14) {
-                    Text("\(Int(area.width)) × \(Int(area.height)) px").monospacedDigit()
+                HStack(spacing: 12) {
+                    Text("\(Int(area.width)) × \(Int(area.height)) px").font(.callout.monospacedDigit())
                     Button(tr("取消")) { model.choose(.select) }.buttonStyle(.plain)
                     Button(tr("完成裁剪")) { model.applyCrop() }.primaryAction().disabled(area.width < 2 || area.height < 2)
-                }.padding(.leading, 17).padding([.vertical, .trailing], 6).floatingSurface(Capsule()).fixedSize()
+                }
+                .padding(.leading, 14).padding([.vertical, .trailing], 4)
+                .floatingSurface(Capsule()).fixedSize()
             } else {
-                drawingTools
+                compactPropertiesBar
             }
-            zoomBar.frame(maxWidth: .infinity, alignment: .trailing)
-        }.frame(height: 47)
+            Spacer(minLength: 0)
+            inspectorToggle
+        }
+        .frame(height: 36)
     }
 
-    private var drawingTools: some View {
-        HStack(spacing: 3) {
-            ForEach(DrawingTool.allCases, id: \.self) { tool in
-                if tool == .pen || tool == .text { Separator() }
-                ToolButton(
-                    symbol: tool.symbol, title: tr(tool.rawValue) + "　" + tool.key.uppercased(),
-                    active: model.tool == tool
-                ) {
-                    model.choose(tool)
+    private var compactPropertiesBar: some View {
+        let tool = model.activeTool
+        return HStack(spacing: 6) {
+            if ![.select, .crop, .mosaic].contains(tool) {
+                HStack(spacing: 5) {
+                    ForEach([0, 1, 2, 3, 5, 6, 8, 10], id: \.self) { i in
+                        let color = Ink.palette[i]
+                        let isSelected = model.ink.color == color
+                        Button {
+                            var ink = model.ink
+                            ink.color = color
+                            model.updateInk(ink)
+                        } label: {
+                            Circle().fill(Color(nsColor: color)).frame(width: 15, height: 15)
+                                .overlay(Circle().stroke(Theme.rule, lineWidth: 0.7))
+                                .overlay(
+                                    Circle().stroke(
+                                        isSelected ? (i == 10 ? Theme.accent : Color(nsColor: color)) : .clear,
+                                        lineWidth: 1.8
+                                    ).padding(-2.5)
+                                )
+                                .frame(width: 20, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(tr("颜色"))
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                Divider().frame(height: 14)
+            }
+            if ![.select, .crop].contains(tool) {
+                let isText = [.text, .number].contains(tool)
+                let presets: [CGFloat] = {
+                    switch tool {
+                    case .mosaic: return [6, 12, 20]
+                    case .text, .number: return [16, 24, 36]
+                    case .marker: return [10, 18, 28]
+                    default: return [2, 4, 7]
+                    }
+                }()
+                let current = isText ? model.ink.fontSize : model.ink.width
+                HStack(spacing: 2) {
+                    ForEach(Array(presets.enumerated()), id: \.offset) { idx, val in
+                        let dot: CGFloat = idx == 0 ? 5 : (idx == 1 ? 8 : 11)
+                        let active = abs(current - val) <= (idx == 0 ? 3 : 5)
+                        Button {
+                            var ink = model.ink
+                            if isText { ink.fontSize = val } else { ink.width = val }
+                            model.updateInk(ink)
+                        } label: {
+                            Circle()
+                                .fill(active ? Theme.accent : Color.primary.opacity(0.65))
+                                .frame(width: dot, height: dot)
+                                .frame(width: 22, height: 24)
+                                .background(active ? Theme.accent.opacity(0.15) : .clear, in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help((isText ? tr("字号") : tr("粗细")) + " \(Int(val)) px　[ / ]")
+                        .accessibilityLabel((isText ? tr("字号") : tr("粗细")) + " \(Int(val)) px")
+                        .accessibilityAddTraits(active ? .isSelected : [])
+                    }
                 }
             }
-            Separator()
-            Button {
-                model.inspectorVisible.toggle()
-            } label: {
-                HStack(spacing: 9) {
-                    if model.activeTool == .mosaic {
-                        MosaicIcon()
-                    } else if [.select, .crop].contains(model.activeTool) {
-                        Image(systemName: "square.on.square.dashed").font(.system(size: 16)).frame(width: 23)
-                    } else {
-                        Circle().fill(Color(nsColor: model.ink.color)).frame(width: 15, height: 15)
-                            .overlay(Circle().stroke(Theme.rule, lineWidth: 0.7)).padding(4)
-                            .overlay(Circle().stroke(Theme.spectrum, lineWidth: 2.2))
+            if tool == .arrow {
+                Divider().frame(height: 14)
+                HStack(spacing: 2) {
+                    ForEach(ArrowShape.allCases, id: \.self) { shape in
+                        let selected = model.ink.arrow == shape
+                        Button {
+                            var ink = model.ink
+                            ink.arrow = shape
+                            model.updateInk(ink)
+                        } label: {
+                            Canvas { context, _ in
+                                var ink = Ink(.arrow)
+                                ink.arrow = shape
+                                let path = Path(
+                                    Mark(tool: .arrow, a: CGPoint(x: 2, y: 12), b: CGPoint(x: 16, y: 2), ink: ink).path(0.2)
+                                )
+                                let c = GraphicsContext.Shading.color(selected ? Theme.accent : Theme.text)
+                                if [.curved, .filled].contains(shape) {
+                                    context.fill(path, with: c)
+                                } else {
+                                    context.stroke(
+                                        path, with: c,
+                                        style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+                                }
+                            }
+                            .frame(width: 18, height: 14)
+                            .frame(width: 26, height: 24)
+                            .background(selected ? Theme.accent.opacity(0.15) : .clear, in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(tr(shape.rawValue + "箭头"))
+                        .accessibilityLabel(tr(shape.rawValue + "箭头"))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
-                    Image(systemName: "slider.horizontal.3").font(.system(size: 16, weight: .medium))
-                }.padding(.horizontal, 10).frame(height: 35).contentShape(Capsule())
-                    .foregroundStyle(model.inspectorVisible ? Theme.accent : .primary)
-                    .background(Theme.accent.opacity(model.inspectorVisible ? 0.13 : 0), in: Capsule())
-            }.buttonStyle(.plain).accessibilityLabel(tr("样式与背景")).help(tr("显示或隐藏样式与背景　I"))
-        }.padding(6).floatingSurface(Capsule()).fixedSize()
+                }
+            }
+            if tool == .text {
+                Divider().frame(height: 14)
+                Button {
+                    var ink = model.ink
+                    ink.label.toggle()
+                    model.updateInk(ink)
+                } label: {
+                    Text(tr("底色标签"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .foregroundStyle(model.ink.label ? Theme.accent : .primary)
+                        .background(model.ink.label ? Theme.accent.opacity(0.15) : .clear, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(model.ink.label ? .isSelected : [])
+            }
+            if tool == .select {
+                Text(tr("点选标注可调整端点或属性"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.secondary)
+                    .padding(.horizontal, 6)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .floatingSurface(Capsule())
+        .fixedSize()
+    }
+
+    private var inspectorToggle: some View {
+        Button {
+            model.inspectorVisible.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "slider.horizontal.3").font(.system(size: 12.5, weight: .medium))
+                Text(tr("样式与背景")).font(.system(size: 12, weight: .medium))
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .foregroundStyle(model.inspectorVisible ? Theme.accent : .primary)
+            .background(model.inspectorVisible ? Theme.accent.opacity(0.14) : .clear, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .floatingSurface(Capsule())
+        .accessibilityLabel(tr("样式与背景"))
+        .accessibilityAddTraits(model.inspectorVisible ? .isSelected : [])
+        .help(tr("显示或隐藏样式与背景　I"))
     }
 
     private var zoomBar: some View {
         HStack(spacing: 0) {
-            ToolButton(symbol: "minus", title: tr("缩小　⌘−"), size: 13) { model.setZoom(model.scale / 1.25) }
+            ToolButton(symbol: "minus", title: tr("缩小　⌘−"), size: 11, buttonSize: 26) {
+                model.setZoom(model.scale / 1.25)
+            }
             Menu {
                 Button(tr("适合窗口　⌘0")) { model.setZoom(0) }
                 Divider()
@@ -223,10 +383,19 @@ struct EditorView: View {
                     Button("\(n)%") { model.setZoom(CGFloat(n) / 100) }
                 }
             } label: {
-                Text("\(Int((model.scale*100).rounded()))%").monospacedDigit().foregroundStyle(.primary)
-            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 45).help(tr("缩放比例与适合窗口"))
-            ToolButton(symbol: "plus", title: tr("放大　⌘+"), size: 13) { model.setZoom(model.scale * 1.25) }
-        }.padding(6).floatingSurface(Capsule()).fixedSize()
+                Text("\(Int((model.scale*100).rounded()))%")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 42).help(tr("缩放比例与适合窗口"))
+            ToolButton(symbol: "plus", title: tr("放大　⌘+"), size: 11, buttonSize: 26) {
+                model.setZoom(model.scale * 1.25)
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .floatingSurface(Capsule())
+        .fixedSize()
     }
 }
 

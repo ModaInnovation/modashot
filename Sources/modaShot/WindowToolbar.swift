@@ -1,8 +1,11 @@
 import AppKit
 import Combine
+import SwiftUI
 import UniformTypeIdentifiers
 
 extension NSToolbarItem.Identifier {
+    static let newCapture = Self("newCapture")
+    static let annotationTools = Self("annotationTools")
     static let shot = Self("capture")
     static let gif = Self("gif")
     static let movie = Self("movie")
@@ -29,7 +32,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         bar.displayMode = .iconOnly
         if let editor {
             title = editor.name
-            bar.centeredItemIdentifiers = [.shot, .gif, .movie]
+            bar.centeredItemIdentifiers = [.annotationTools]
             editor.$edits.map { $0.output.size }.removeDuplicates().combineLatest(editor.$format)
                 .sink { [weak self] size, format in
                     let name = (format.preferredFilenameExtension ?? "png").uppercased()
@@ -48,7 +51,8 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         if editor != nil {
             return [
-                .flexibleSpace, .shot, .gif, .movie, .flexibleSpace, .scanText, .pinImage, .photoTools, .recent, .space,
+                .newCapture, .flexibleSpace, .annotationTools, .flexibleSpace,
+                .scanText, .pinImage, .photoTools, .recent, .space,
                 .copyImage, .saveImage,
             ]
         }
@@ -63,14 +67,23 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
+        if id == .annotationTools, let editor {
+            let item = NSToolbarItem(itemIdentifier: id)
+            item.label = tr("标注工具")
+            let host = NSHostingView(rootView: EditorToolbarTools(model: editor).appLocale())
+            host.setFrameSize(host.fittingSize)
+            item.view = host
+            item.visibilityPriority = .high
+            return item
+        }
         let item: NSToolbarItem
-        if [.shot, .recent, .copyImage, .saveImage, .photoTools].contains(id) {
+        if [.newCapture, .shot, .recent, .copyImage, .saveImage, .photoTools].contains(id) {
             let button = NSMenuToolbarItem(itemIdentifier: id)
             button.menu = NSMenu()
             button.menu.identifier = NSUserInterfaceItemIdentifier(id.rawValue)
             button.menu.delegate = self
             menuNeedsUpdate(button.menu)
-            button.showsIndicator = id == .shot || id == .saveImage || id == .copyImage
+            button.showsIndicator = id == .newCapture || id == .shot || id == .saveImage || id == .copyImage
             item = button
         } else {
             item = NSToolbarItem(itemIdentifier: id)
@@ -78,7 +91,9 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         item.isBordered = true
         item.autovalidates = false
         item.target = self
-        if id != .recent && id != .photoTools { item.action = #selector(performToolbarAction(_:)) }
+        if id != .newCapture && id != .recent && id != .photoTools {
+            item.action = #selector(performToolbarAction(_:))
+        }
         func set(_ name: String, _ symbol: String? = nil, help: String? = nil) {
             item.label = name
             item.toolTip = help ?? name
@@ -89,6 +104,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             }
         }
         switch id {
+        case .newCapture: set(tr("新建"), "plus.viewfinder", help: tr("新建截图 / GIF / 录视频"))
         case .shot: set(tr("截图"), Mode.shot.symbol)
         case .gif: set("GIF")
         case .movie: set(tr("录视频"), Mode.video.symbol)
@@ -153,6 +169,18 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         menu.removeAllItems()
         let studio = Studio.shared
         switch NSToolbarItem.Identifier(key) {
+        case .newCapture:
+            menu.addItem(.sectionHeader(title: tr("新建捕捉")))
+            for scope in Scope.allCases {
+                menu.addItem(MenuAction(tr(scope.rawValue + "截图"), scope.symbol) { studio.begin(.shot, scope: scope) })
+            }
+            menu.addItem(MenuAction(Shortcut.multiArea.title, "rectangle.stack.badge.plus") { studio.handle(.multiArea) })
+            for axis in ScrollAxis.allCases {
+                menu.addItem(MenuAction(tr(axis.rawValue + "截图"), axis.symbol) { studio.begin(.shot, scroll: axis) })
+            }
+            menu.addItem(.separator())
+            menu.addItem(MenuAction(tr("录制 GIF"), Mode.gif.symbol) { studio.begin(.gif) })
+            menu.addItem(MenuAction(tr("录视频"), Mode.video.symbol) { studio.begin(.video) })
         case .shot:
             for scope in Scope.allCases {
                 menu.addItem(MenuAction(tr(scope.rawValue + "截图"), scope.symbol) { studio.begin(.shot, scope: scope) })
