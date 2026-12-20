@@ -6,7 +6,7 @@ let package = Package(
     defaultLocalization: "en",
     platforms: [.macOS(.v15)],
     dependencies: [
-        .package(url: "https://github.com/ModaInnovation/ModaKit.git", exact: "0.2.0"),
+        .package(url: "https://github.com/ModaInnovation/ModaKit.git", exact: "0.3.0"),
     ],
     targets: [
         .executableTarget(
@@ -17,6 +17,7 @@ let package = Package(
                 .product(name: "ModaUpdate", package: "ModaKit"),
                 .product(name: "ModaHotKey", package: "ModaKit"),
                 .product(name: "ModaPermissions", package: "ModaKit"),
+                .product(name: "ModaDiagnostics", package: "ModaKit"),
             ],
             path: "Sources/modaShot"
         ),
@@ -29,6 +30,7 @@ let package = Package(
                 .product(name: "ModaUpdate", package: "ModaKit"),
                 .product(name: "ModaHotKey", package: "ModaKit"),
                 .product(name: "ModaPermissions", package: "ModaKit"),
+                .product(name: "ModaDiagnostics", package: "ModaKit"),
             ],
             path: "Tests",
             exclude: ["run.sh"]

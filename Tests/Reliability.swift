@@ -3,6 +3,7 @@ import AVFoundation
 import Carbon.HIToolbox
 import ModaAppCore
 import ModaDesign
+import ModaDiagnostics
 import ModaHotKey
 import ModaPermissions
 import ModaUpdate
@@ -25,6 +26,7 @@ extension Smoke {
         try await checkEditorToolbarPinAndLoupe()
         try await checkRecordingCancelSettingsAndGuide()
         try checkModaKitIntegration()
+        try checkModaDiagnosticsIntegration()
         settings.privateKeywords = "internal.example\nProject Phoenix"
         let rules = ScreenshotSettings(defaults: defaults).privateKeywords
         let samples = ["hello@example.com", "182 0000 0000", "10.2.3.4", "/Users/test/Documents/",
@@ -957,6 +959,196 @@ extension Smoke {
         let cmdShiftC = KeyCombo(code: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey | shiftKey), name: "C")
         try check(GlobalKeys.validationPolicy.isBlockedForEditing(cmdShiftC),
             "GlobalKeys 未保留 ⇧⌘C 编辑快捷键拦截策略。")
-        print("ModaKit 0.2.0 字体/侧边栏/updateBlocker/单实例锁/权限与快捷键策略通过")
+        print("ModaKit 0.3.0 字体/侧边栏/updateBlocker/单实例锁/权限与快捷键策略通过")
+    }
+
+    @MainActor static func checkModaDiagnosticsIntegration() throws {
+        // 1. 验证 FeedbackConfig 指向 ModaInnovation/modashot 与 support@modainnovation.com
+        let config = ModaShotDiagnostics.feedbackConfig
+        try check(
+            config.appName == "modaShot"
+                && config.issueURL.absoluteString == "https://github.com/ModaInnovation/modashot/issues/new"
+                && config.supportEmail == "support@modainnovation.com",
+            "FeedbackConfig 配置不正确：\(config.issueURL.absoluteString) / \(config.supportEmail ?? "nil")")
+
+        // 2. 验证 DiagnosticCenter 挂接 UpdateCenter.onEvent、HotKeyCenter.onFailure 与关键错误记录
+        let suite = "modaShot.diagnostics." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("modaShot-diag-" + UUID().uuidString, isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        let diagCenter = DiagnosticCenter(directoryURL: tempRoot, appName: "modaShot", homeDirectory: "/Users/alice")
+        let studio = Studio(defaults: defaults, recordings: RecordingStore(root: tempRoot), diagnostics: diagCenter)
+
+        let updateCenter = UpdateCenter()
+        studio.configureUpdateCenter(updateCenter)
+        let privacyReview = PrivacyReview(image: Artwork.bitmap(16, 16)!.makeImage()!, scale: 1, settings: studio.settings)
+        studio.privacy = privacyReview
+        updateCenter.showReady { _ in }
+        updateCenter.cancel()
+        studio.privacy = nil
+        let updaterEvents = diagCenter.recentEntries(category: "updater")
+        try check(updaterEvents.contains(where: { $0.event == "blocked" }),
+            "UpdateCenter.onEvent 未转发到 DiagnosticCenter。")
+
+        final class FailingHotKeyBackend: HotKeyRegistrationBackend {
+            func installHandler(onHotKey: @escaping @MainActor (UInt32) -> Void) -> OSStatus { noErr }
+            func removeHandler() {}
+            func isReservedBySystem(_ combo: KeyCombo) -> Bool { false }
+            func register(_ combo: KeyCombo) -> Result<HotKeyRegistrationToken, HotKeyFailureReason> {
+                .failure(.registrationFailed(-9876))
+            }
+            func unregister(_ token: HotKeyRegistrationToken) {}
+        }
+        let failingKeys = GlobalKeys(defaults: defaults, backend: FailingHotKeyBackend(), diagnostics: diagCenter)
+        failingKeys.start()
+        failingKeys.stop()
+        let hotKeyEvents = diagCenter.recentEntries(category: "hotkey")
+        try check(
+            hotKeyEvents.contains(where: {
+                $0.event == "registration_failed" && $0.fields["reason"] == "registration_failed"
+                    && $0.fields["osStatus"] == "-9876"
+            }),
+            "HotKeyCenter.onFailure 未记录到 DiagnosticCenter。")
+
+        // 3. 验证 ModaShotDiagnosticContributor 脱敏上下文与隐私红线（严禁泄漏私有关键词、路径、文件名、OCR 原文或默认附带截图）
+        studio.settings.privateKeywords = "secret-corp.internal\nProject-TopSecret"
+        studio.settings.folder = URL(fileURLWithPath: "/Users/alice/SecretFolder")
+        studio.settings.nameTemplate = "SecretClient-{日期}"
+
+        let bitmap = Artwork.bitmap(120, 80)!
+        bitmap.setFillColor(NSColor.systemBlue.cgColor)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 120, height: 80))
+        var artwork = Artwork(bitmap.makeImage()!)
+        var textMark = Mark(tool: .text, a: CGPoint(x: 10, y: 10), b: CGPoint(x: 100, y: 30), ink: Ink(.text))
+        textMark.text = "OCR_SECRET_TEXT_12345"
+        artwork.edits.marks = [textMark]
+        let editor = EditorModel(artwork, name: "Confidential-Salary-alice@corp.com", settings: studio.settings) { _ in }
+        editor.sourceScale = 2
+
+        let defaultContributor = ModaShotDiagnosticContributor(
+            settings: studio.settings,
+            keys: failingKeys,
+            loginItem: studio.loginItem,
+            editor: editor,
+            attachScreenshot: false,
+            screenCaptureGranted: true,
+            microphoneStatus: .denied
+        )
+        let sections = defaultContributor.diagnosticSections()
+        try check(sections.map(\.id) == ["permissions", "preferences", "editor"],
+            "DiagnosticContributor 区块缺失：\(sections.map(\.id))")
+        for section in sections {
+            try check(section.sanitized(home: "/Users/alice").items.count == section.items.count,
+                "DiagnosticSection \(section.id) 包含被 Redactor 过滤的敏感键名。")
+        }
+        try check(defaultContributor.diagnosticAttachments().isEmpty,
+            "未经用户显式附加时不应自动附带截图附件。")
+
+        let defaultMarkdown = sections.map { $0.markdown(home: "/Users/alice") }.joined(separator: "\n\n")
+        for forbidden in ["secret-corp.internal", "Project-TopSecret", "SecretFolder", "/Users/alice",
+                          "SecretClient", "Confidential-Salary", "alice@corp.com", "OCR_SECRET_TEXT_12345"] {
+            try check(!defaultMarkdown.contains(forbidden),
+                "诊断上下文泄漏敏感内容：\(forbidden)")
+        }
+        try check(
+            defaultMarkdown.contains("screenCapture: granted")
+                && defaultMarkdown.contains("micAccess: denied")
+                && defaultMarkdown.contains("privateKeywordsConfigured: true")
+                && defaultMarkdown.contains("pixelSize: 120x80")
+                && defaultMarkdown.contains("annotationCount: 1"),
+            "诊断上下文缺少必要脱敏字段。")
+
+        // 验证默认 ZIP 诊断包不含 screenshot.png 且通过敏感信息防泄漏校验
+        let defaultZip = tempRoot.appendingPathComponent("default-diag.zip")
+        try DiagnosticBundleExporter.exportArchive(
+            center: diagCenter,
+            extraSectionsProvider: { defaultContributor.diagnosticSections() },
+            extraAttachmentsProvider: { defaultContributor.diagnosticAttachments() },
+            to: defaultZip,
+            homeDirectory: "/Users/alice"
+        )
+        let listProcess = Process()
+        let listPipe = Pipe()
+        listProcess.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        listProcess.arguments = ["-Z1", defaultZip.path]
+        listProcess.standardOutput = listPipe
+        try listProcess.run()
+        listProcess.waitUntilExit()
+        let defaultEntries = String(decoding: listPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        try check(
+            listProcess.terminationStatus == 0
+                && defaultEntries.contains("environment.json")
+                && defaultEntries.contains("sections.json")
+                && defaultEntries.contains("runtime.log")
+                && defaultEntries.contains("report.md")
+                && !defaultEntries.contains("screenshot.png"),
+            "默认诊断包结构异常或意外附带了截图：\(defaultEntries)")
+
+        // 验证用户显式开启 attachScreenshot 后，诊断包附带有效 PNG
+        let optedInContributor = ModaShotDiagnosticContributor(
+            settings: studio.settings,
+            keys: failingKeys,
+            loginItem: studio.loginItem,
+            editor: editor,
+            attachScreenshot: true,
+            screenCaptureGranted: true,
+            microphoneStatus: .denied
+        )
+        let attachments = optedInContributor.diagnosticAttachments()
+        try check(
+            attachments.count == 1
+                && attachments[0].fileName == "screenshot.png"
+                && attachments[0].data.starts(with: [0x89, 0x50, 0x4E, 0x47]),
+            "显式附加截图时未生成有效 PNG 附件。")
+
+        // 4. 验证 IssueReport 脱敏 Markdown 与 GitHub Issue URL 长度保护
+        let leakyReport = IssueReport(
+            title: "Crash for alice@corp.com",
+            steps: "Open /Users/alice/Desktop/shot.png",
+            expected: "Works",
+            actual: String(repeating: "details ", count: 1200)
+        )
+        let rendered = leakyReport.markdown(attachment: false, homeDirectory: "/Users/alice")
+        try check(!rendered.contains("/Users/alice") && !rendered.contains("alice@corp.com")
+            && !rendered.contains("screenshot.png"),
+            "IssueReport.markdown 未正确脱敏或意外包含附件链接。")
+        let launchPlan = IssueReportBuilder.buildGitHubIssuePlan(
+            config: config,
+            draft: leakyReport.draft,
+            fullMarkdown: rendered,
+            homeDirectory: "/Users/alice"
+        )
+        try check(
+            launchPlan.wasTruncated
+                && launchPlan.url.absoluteString.utf8.count <= config.maxGitHubURLLength
+                && launchPlan.url.absoluteString.hasPrefix("https://github.com/ModaInnovation/modashot/issues/new"),
+            "GitHub Issue URL 长度保护未生效。")
+
+        // 5. 验证菜单栏反馈/诊断入口与独立反馈窗口关闭行为
+        let menu = NSMenu()
+        studio.menuNeedsUpdate(menu)
+        guard let helpMenu = menu.item(withTitle: modaShot.tr("帮助"))?.submenu else {
+            throw ShotError("菜单栏缺少帮助子菜单。")
+        }
+        try check(
+            helpMenu.item(withTitle: modaShot.tr("反馈问题…")) != nil
+                && helpMenu.item(withTitle: modaShot.tr("导出诊断包…")) != nil,
+            "菜单栏帮助子菜单缺少反馈问题或导出诊断包入口。")
+        studio.showFeedback()
+        try check(studio.feedbackWindow != nil && studio.feedbackWindow?.isVisible == true,
+            "反馈窗口未正常打开。")
+        let cmdWEvent = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: studio.feedbackWindow?.windowNumber ?? 0,
+            context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false,
+            keyCode: UInt16(kVK_ANSI_W))!
+        try check(studio.feedbackWindow?.performKeyEquivalent(with: cmdWEvent) == true && studio.feedbackWindow == nil,
+            "反馈窗口按 ⌘W 未关闭。")
+        print("ModaDiagnostics 0.3.0 诊断日志/脱敏上下文/隐私红线/URL保护与反馈入口通过")
     }
 }

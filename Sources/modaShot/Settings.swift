@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import ModaAppCore
 import ModaDesign
+import ModaDiagnostics
 import ModaUpdate
 import SwiftUI
 import UniformTypeIdentifiers
@@ -352,6 +353,8 @@ struct SettingsView: View {
     @ObservedObject var settings: ScreenshotSettings
     let keys: GlobalKeys
     let loginItem: LoginItemController
+    let diagnostics: DiagnosticCenter
+    let diagnosticSections: () -> [DiagnosticSection]
     @ObservedObject private var updates = UpdateCenter.shared
     @Bindable private var appLocale = ModaLocale.shared
 
@@ -369,7 +372,12 @@ struct SettingsView: View {
             }
         ) {
             switch settings.page {
-            case .general: GeneralPreferences(loginItem: loginItem).id(settings.generalPageID)
+            case .general:
+                GeneralPreferences(
+                    loginItem: loginItem,
+                    diagnostics: diagnostics,
+                    diagnosticSections: diagnosticSections
+                ).id(settings.generalPageID)
             case .screenshot: ScreenshotSettingsView(settings: settings)
             case .output: OutputSettings(settings: settings)
             case .recording: RecordingPreferences()
@@ -403,44 +411,54 @@ struct UpdateSettings: View {
 struct GeneralPreferences: View {
     @Bindable private var appLocale = ModaLocale.shared
     @ObservedObject var loginItem: LoginItemController
+    let diagnostics: DiagnosticCenter
+    let diagnosticSections: () -> [DiagnosticSection]
 
     var body: some View {
-        ModaSettingsSection(tr("应用"), subtitle: tr("语言和登录启动行为。")) {
-            ModaSettingRow(tr("语言"), "globe") {
-                Picker(tr("语言"), selection: $appLocale.preference) {
-                    Text(tr("跟随系统")).tag(ModaLanguage.system)
-                    Text(verbatim: "简体中文").tag(ModaLanguage.chinese)
-                    Text(verbatim: "English").tag(ModaLanguage.english)
+        VStack(alignment: .leading, spacing: 16) {
+            ModaSettingsSection(tr("应用"), subtitle: tr("语言和登录启动行为。")) {
+                ModaSettingRow(tr("语言"), "globe") {
+                    Picker(tr("语言"), selection: $appLocale.preference) {
+                        Text(tr("跟随系统")).tag(ModaLanguage.system)
+                        Text(verbatim: "简体中文").tag(ModaLanguage.chinese)
+                        Text(verbatim: "English").tag(ModaLanguage.english)
+                    }
+                    .labelsHidden()
+                    .fixedSize()
                 }
-                .labelsHidden()
-                .fixedSize()
-            }
-            ModaSettingsDivider()
-            ModaSettingRow(
-                tr("登录时启动 modaShot"),
-                "power",
-                detail: loginItem.isAvailable ? nil : tr("请从应用程序文件夹打开 modaShot.app。")
-            ) {
-                Toggle(
+                ModaSettingsDivider()
+                ModaSettingRow(
                     tr("登录时启动 modaShot"),
-                    isOn: Binding(get: { loginItem.isEnabled }, set: loginItem.setEnabled)
-                )
-                .labelsHidden()
-                .disabled(!loginItem.isAvailable || loginItem.requiresApproval)
-            }
-            if loginItem.requiresApproval || (loginItem.lastError?.isEmpty == false) {
-                HStack(spacing: 10) {
-                    Text(loginItem.requiresApproval ? tr("等待系统批准") : (loginItem.lastError ?? ""))
-                        .font(.system(size: 12))
-                        .foregroundStyle(ModaTheme.quiet)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Button(tr("打开登录项…"), action: loginItem.openSystemSettings)
-                        .buttonStyle(ActionStyle())
+                    "power",
+                    detail: loginItem.isAvailable ? nil : tr("请从应用程序文件夹打开 modaShot.app。")
+                ) {
+                    Toggle(
+                        tr("登录时启动 modaShot"),
+                        isOn: Binding(get: { loginItem.isEnabled }, set: loginItem.setEnabled)
+                    )
+                    .labelsHidden()
+                    .disabled(!loginItem.isAvailable || loginItem.requiresApproval)
                 }
-                .padding(.leading, 35)
-                .padding(.bottom, 10)
+                if loginItem.requiresApproval || (loginItem.lastError?.isEmpty == false) {
+                    HStack(spacing: 10) {
+                        Text(loginItem.requiresApproval ? tr("等待系统批准") : (loginItem.lastError ?? ""))
+                            .font(.system(size: 12))
+                            .foregroundStyle(ModaTheme.quiet)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button(tr("打开登录项…"), action: loginItem.openSystemSettings)
+                            .buttonStyle(ActionStyle())
+                    }
+                    .padding(.leading, 35)
+                    .padding(.bottom, 10)
+                }
             }
+            ModaDiagnosticsSection(
+                config: ModaShotDiagnostics.feedbackConfig,
+                center: diagnostics,
+                locale: .shared,
+                extraSectionsProvider: diagnosticSections
+            )
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             loginItem.refresh()

@@ -1,24 +1,217 @@
+import AVFoundation
+import AppKit
+import Carbon.HIToolbox
+import ImageIO
+import ModaAppCore
+import ModaDesign
+import ModaDiagnostics
+import ModaHotKey
+import ModaPermissions
 import SwiftUI
+import UniformTypeIdentifiers
+
+enum ModaShotDiagnostics {
+    static let center = DiagnosticCenter(appName: "modaShot", subsystem: "com.modashot.capture")
+
+    static let feedbackConfig = FeedbackConfig(
+        appName: "modaShot",
+        issueURL: ProductLinks.issues,
+        supportEmail: FeedbackConfig.defaultSupportEmail
+    )
+
+    static func recordHotKeyFailure(
+        center: DiagnosticCenter,
+        action: Shortcut?,
+        combo: KeyCombo?,
+        reason: HotKeyFailureReason
+    ) {
+        var fields: [String: String] = ["action": action?.rawValue ?? "handler"]
+        if let combo { fields["combo"] = combo.display }
+        let level: DiagnosticLevel
+        switch reason {
+        case .handlerInstallFailed(let status):
+            level = .error
+            fields["reason"] = "handler_install_failed"
+            fields["osStatus"] = String(status)
+        case .reservedBySystem:
+            level = .warning
+            fields["reason"] = "reserved_by_system"
+        case .registrationFailed(let status):
+            level = .error
+            fields["reason"] = "registration_failed"
+            fields["osStatus"] = String(status)
+        }
+        center.record(level: level, category: "hotkey", event: "registration_failed", fields: fields)
+    }
+
+    static func microphoneStatusLabel(_ status: AVAuthorizationStatus) -> String {
+        switch status {
+        case .authorized: "authorized"
+        case .denied: "denied"
+        case .restricted: "restricted"
+        case .notDetermined: "not_determined"
+        @unknown default: "unknown"
+        }
+    }
+
+    @MainActor
+    static func loginItemLabel(_ loginItem: LoginItemController) -> String {
+        if loginItem.isEnabled { return "enabled" }
+        if loginItem.requiresApproval { return "requires_approval" }
+        return loginItem.isAvailable ? "disabled" : "unavailable"
+    }
+
+    static func pngData(for artwork: Artwork) -> Data? {
+        guard let image = try? artwork.render() else { return nil }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            data, UTType.png.identifier as CFString, 1, nil
+        ) else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return data as Data
+    }
+}
+
+struct ModaShotDiagnosticContributor: DiagnosticContributor {
+    let permissionsPairs: [(String, String)]
+    let preferencesPairs: [(String, String)]
+    let editorPairs: [(String, String)]?
+    private let attachedArtwork: Artwork?
+
+    @MainActor
+    init(
+        settings: ScreenshotSettings,
+        keys: GlobalKeys,
+        loginItem: LoginItemController,
+        editor: EditorModel? = nil,
+        attachScreenshot: Bool = false,
+        screenCaptureGranted: Bool = ScreenCaptureAccess.preflight(),
+        microphoneStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+    ) {
+        permissionsPairs = [
+            ("screenCapture", screenCaptureGranted ? "granted" : "not_granted"),
+            ("micAccess", ModaShotDiagnostics.microphoneStatusLabel(microphoneStatus)),
+            ("loginItem", ModaShotDiagnostics.loginItemLabel(loginItem)),
+        ]
+
+        let video = RecordingOptions(.video, defaults: settings.defaults)
+        let gif = RecordingOptions(.gif, defaults: settings.defaults)
+        let recordingPreview = settings.defaults.object(forKey: "recordingPreview") as? Bool ?? true
+        let failedHotKeys = keys.failed.map(\.rawValue).sorted().joined(separator: ",")
+        let hasPrivateKeywords = !settings.privateKeywords.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        preferencesPairs = [
+            ("instantShot", String(settings.instantShot)),
+            ("afterCapture", "\(settings.action.destination.rawValue) (copy=\(settings.action.copies), save=\(settings.action.saves))"),
+            ("freezeScreen", String(settings.freezeScreen)),
+            ("allowReframe", String(settings.allowReframe)),
+            ("includeCursor", String(settings.includeCursor)),
+            ("windowShadow", String(settings.windowShadow)),
+            ("windowTransparent", String(settings.windowClear)),
+            ("hideDesktopIcons", String(settings.hideDesktopIcons)),
+            ("format", settings.format.rawValue),
+            ("copyAt1x", String(settings.output.copyAtOne)),
+            ("saveAt1x", String(settings.output.saveAtOne)),
+            ("historyRetention", "\(settings.output.days)d / max \(settings.output.count) / \(settings.output.megabytes)MB"),
+            ("draftRetention", "\(settings.drafts.days)d / \(settings.drafts.megabytes)MB"),
+            ("privateKeywordsConfigured", String(hasPrivateKeywords)),
+            ("recordingPreview", String(recordingPreview)),
+            ("videoConfig", "\(video.fps)fps / \(video.maxEdge)px / mic=\(video.mic) / sysAudio=\(video.systemAudio)"),
+            ("gifConfig", "\(gif.fps)fps / \(gif.maxEdge)px"),
+            ("recordingCursor", "visible=\(video.cursor), clicks=\(video.clicks)"),
+            ("failedHotKeys", failedHotKeys.isEmpty ? "none" : failedHotKeys),
+        ]
+
+        if let editor {
+            let fullRect = CGRect(x: 0, y: 0, width: editor.source.width, height: editor.source.height)
+            let scaleText = editor.sourceScale.truncatingRemainder(dividingBy: 1) == 0
+                ? "\(Int(editor.sourceScale))x"
+                : String(format: "%.2gx", editor.sourceScale)
+            editorPairs = [
+                ("pixelSize", "\(editor.source.width)x\(editor.source.height)"),
+                ("sourceScale", scaleText),
+                ("outputFormat", (editor.format.preferredFilenameExtension ?? "png").uppercased()),
+                ("cropped", String(editor.edits.crop != fullRect)),
+                ("annotationCount", String(editor.edits.marks.count)),
+                ("hasBorder", String(editor.edits.border.index != 0)),
+                ("hasPendingEdits", String(editor.hasPendingEdits)),
+            ]
+            attachedArtwork = attachScreenshot ? editor.artwork : nil
+        } else {
+            editorPairs = nil
+            attachedArtwork = nil
+        }
+    }
+
+    func diagnosticSections() -> [DiagnosticSection] {
+        var sections: [DiagnosticSection] = [
+            DiagnosticSection(id: "permissions", title: "Permissions", pairs: permissionsPairs),
+            DiagnosticSection(id: "preferences", title: "Capture & Recording Preferences", pairs: preferencesPairs),
+        ]
+        if let editorPairs {
+            sections.append(DiagnosticSection(id: "editor", title: "Editor Snapshot", pairs: editorPairs))
+        }
+        return sections
+    }
+
+    func diagnosticAttachments() -> [DiagnosticAttachment] {
+        guard let attachedArtwork, let data = ModaShotDiagnostics.pngData(for: attachedArtwork) else { return [] }
+        return [.binary(fileName: "screenshot.png", data: data)]
+    }
+}
 
 struct IssueReport {
-    var title = ""
-    var steps = ""
-    var expected = ""
-    var actual = ""
+    var draft: IssueReportDraft
 
-    func markdown(attachment: Bool) -> String {
-        let heading = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        var parts = ["# " + (heading.isEmpty ? tr("问题报告") : heading)]
-        for (label, value) in [(tr("复现步骤"), steps), (tr("预期结果"), expected), (tr("实际结果"), actual)] {
-            let body = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !body.isEmpty { parts.append("## \(label)\n\n\(body)") }
+    init(
+        title: String = "",
+        steps: String = "",
+        expected: String = "",
+        actual: String = "",
+        category: IssueCategory = .bug,
+        includeEnvironment: Bool = true,
+        includeRecentErrors: Bool = false,
+        includeExtraSections: Bool = true
+    ) {
+        draft = IssueReportDraft(
+            title: title,
+            category: category,
+            steps: steps,
+            expected: expected,
+            actual: actual,
+            includeEnvironment: includeEnvironment,
+            includeRecentErrors: includeRecentErrors,
+            includeExtraSections: includeExtraSections
+        )
+    }
+
+    func markdown(
+        attachment: Bool,
+        environment: DiagnosticEnvironment = .current(appName: "modaShot"),
+        recentErrors: [DiagnosticLogEntry] = [],
+        extraSections: [DiagnosticSection] = [],
+        locale: ModaLocale = .shared,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> String {
+        var sections = extraSections
+        if attachment {
+            sections.append(DiagnosticSection(title: tr("附件"), markdownBody: "![\(tr("截图"))](screenshot.png)"))
         }
-        if attachment { parts.append("![\(tr("截图"))](screenshot.png)") }
-        return parts.joined(separator: "\n\n") + "\n"
+        var effectiveDraft = draft
+        if attachment { effectiveDraft.includeExtraSections = true }
+        return IssueReportBuilder.buildMarkdown(
+            draft: effectiveDraft,
+            environment: environment,
+            recentErrors: recentErrors,
+            extraSections: sections,
+            locale: locale,
+            homeDirectory: homeDirectory
+        )
     }
 
     func export(_ artwork: Artwork, in directory: URL) async throws -> URL {
-        let name = CaptureName.sanitized(title, fallback: tr("问题报告"))
+        let name = CaptureName.sanitized(draft.title, fallback: tr("问题报告"))
         let text = markdown(attachment: true)
         return try ExportFolder.write(in: directory, name: name) { folder in
             try Artwork.write(try artwork.render(), to: folder.appendingPathComponent("screenshot.png"))
@@ -29,49 +222,83 @@ struct IssueReport {
 
 struct ReportSheet: View {
     @ObservedObject var model: EditorModel
-    @ViewState private var report = IssueReport()
-    @ViewState private var message = ""
-    @FocusState private var focused: Bool
+    var studio: Studio = .shared
+    @Bindable private var appLocale = ModaLocale.shared
+    @ViewState private var attachScreenshot = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(tr("问题报告")).font(.title2.weight(.semibold))
-            TextField(tr("问题标题"), text: $report.title).focused($focused)
-            TextField(tr("复现步骤"), text: $report.steps, axis: .vertical).lineLimit(3...6)
-            TextField(tr("预期结果"), text: $report.expected, axis: .vertical).lineLimit(2...4)
-            TextField(tr("实际结果"), text: $report.actual, axis: .vertical).lineLimit(2...4)
-            if !message.isEmpty { Text(message).foregroundStyle(.secondary).lineLimit(3) }
-            HStack {
-                Button(tr("取消")) { model.reporting = false }.keyboardShortcut(.cancelAction)
-                Spacer()
-                if model.busy { ProgressView().controlSize(.small) }
-                Button(tr("复制 Markdown")) {
-                    do {
-                        try ClipboardRequest().write([report.markdown(attachment: false) as NSString])
-                        message = tr("已复制报告正文")
-                    } catch { message = error.localizedDescription }
-                }
-                Button(tr("导出报告和截图…"), action: save).buttonStyle(.borderedProminent)
+        let _ = appLocale.language
+        VStack(spacing: 0) {
+            ModaFeedbackView(
+                config: ModaShotDiagnostics.feedbackConfig,
+                center: studio.diagnostics,
+                locale: .shared,
+                extraSectionsProvider: {
+                    studio.makeDiagnosticContributor(editor: model, settingsOverride: model.settings)
+                        .diagnosticSections()
+                },
+                extraAttachmentsProvider: {
+                    studio.makeDiagnosticContributor(
+                        editor: model,
+                        settingsOverride: model.settings,
+                        attachScreenshot: attachScreenshot
+                    ).diagnosticAttachments()
+                },
+                onDismiss: { model.reporting = false }
+            )
+            Divider()
+            ModaSettingRow(
+                tr("导出诊断包时附加当前标注截图"),
+                "photo",
+                detail: tr("默认不附带截图图像或 OCR 原文，开启后仅在手动导出诊断包时附带当前标注图。")
+            ) {
+                Toggle(tr("导出诊断包时附加当前标注截图"), isOn: $attachScreenshot)
+                    .labelsHidden()
+                    .accessibilityLabel(tr("导出诊断包时附加当前标注截图"))
             }
-        }.textFieldStyle(.roundedBorder).padding(22).frame(width: 490)
-            .disabled(model.busy).interactiveDismissDisabled(model.busy).onAppear { focused = true }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 6)
+            .background(ModaTheme.canvas)
+        }
+        .background(ModaTheme.canvas)
+        .foregroundStyle(ModaTheme.ink)
+        .tint(ModaTheme.accent)
+        .preferredColorScheme(.light)
+    }
+}
+
+final class FeedbackWindow: NSWindow {
+    init(studio: Studio) {
+        super.init(
+            contentRect: CGRect(x: 0, y: 0, width: 600, height: 580),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        title = tr("反馈与问题报告")
+        appearance = NSAppearance(named: .aqua)
+        backgroundColor = NSColor(ModaTheme.canvas)
+        isReleasedWhenClosed = false
+        minSize = NSSize(width: 560, height: 480)
+        let view = ModaFeedbackView(
+            config: ModaShotDiagnostics.feedbackConfig,
+            center: studio.diagnostics,
+            locale: .shared,
+            extraSectionsProvider: { studio.makeDiagnosticContributor().diagnosticSections() },
+            onDismiss: { [weak self] in self?.performClose(nil) }
+        ).appLocale()
+        contentView = NSHostingView(rootView: view)
+        center()
     }
 
-    private func save() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let folder = panel.url else { return }
-        let art = model.artwork
-        model.busy = true
-        Task {
-            defer { model.busy = false }
-            do {
-                let result = try await report.export(art, in: folder)
-                model.reporting = false
-                model.notify(tr("已保存 %@", result.lastPathComponent))
-            } catch { message = error.localizedDescription }
+    override func cancelOperation(_ sender: Any?) { performClose(nil) }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if mods == .command, event.keyCode == kVK_ANSI_W {
+            performClose(nil)
+            return true
         }
+        return super.performKeyEquivalent(with: event)
     }
 }
