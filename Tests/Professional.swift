@@ -580,7 +580,9 @@ extension Smoke {
             "关闭选区调整后缓存或偏好未更新。")
         prefs.allowReframe = true
         recall.keep(frame, region: region, for: UUID(), lifetime: .milliseconds(15))
-        try await Task.sleep(for: .milliseconds(65))
+        for _ in 0..<40 where recall.frame != nil || recall.id != nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
         try check(recall.frame == nil && recall.id == nil, "冻结画面超时未释放。")
 
         let band = CGRect(x: 50, y: 40, width: 140, height: 90)

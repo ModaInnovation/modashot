@@ -127,7 +127,6 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private var recorder: Recorder?
     let recordings: RecordingStore
     let drafts: DraftLibrary
-    private var discardOnQuit = false
     private(set) var previews: [PreviewCard] = []
     private(set) var pins: [PinnedImage] = []
     private(set) var clipPreview: RecordingPreview?
@@ -1220,9 +1219,6 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     func applicationWillTerminate(_ notification: Notification) {
         keys.stop()
-        if discardOnQuit {
-            for folder in Set(unsaved.map { $0.deletingLastPathComponent() }) { try? recordings.remove(folder) }
-        }
         _ = recordings.cleanExported(excluding: [])
         try? FileManager.default.removeItem(at: sessionURL)
     }

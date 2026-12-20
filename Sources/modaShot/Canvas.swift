@@ -136,8 +136,8 @@ final class AnnotationTextView: NSTextView {
 @MainActor
 final class AnnotationTextOverlay: NSView {
     let ink: Ink
-    let cornerRadius: CGFloat
-    let outlineWidth: CGFloat
+    var cornerRadius: CGFloat
+    var outlineWidth: CGFloat
     let textView: AnnotationTextView
 
     init(ink: Ink, cornerRadius: CGFloat, outlineWidth: CGFloat, textView: AnnotationTextView) {
@@ -422,8 +422,10 @@ final class DrawingView: NSView, NSTextViewDelegate {
     private var boxDrag: BoxDrag?
     private var endpointIndex: Int?
     private var originalBox: CGRect?
+    static let endpointHitRadius: CGFloat = 14
     var isEditingText: Bool { editing != nil }
     var editingTextView: NSTextView? { editing?.overlay.textView }
+    var editingOverlay: AnnotationTextOverlay? { editing?.overlay }
     var isTextInputActive: Bool {
         isEditingText || MainWindow.isTextResponder(window?.firstResponder)
     }
@@ -596,7 +598,8 @@ final class DrawingView: NSView, NSTextViewDelegate {
         if let mark = model.selected {
             switch mark.handleKind {
             case .endpoints:
-                if mark.a.distance(to: pixel) < 13 / scale || mark.b.distance(to: pixel) < 13 / scale { return self }
+                let radius = Self.endpointHitRadius / scale
+                if mark.a.distance(to: pixel) < radius || mark.b.distance(to: pixel) < radius { return self }
             case .corners:
                 if mark.bounds(unit).handles.enumerated().contains(where: {
                     $0.offset % 2 == 0 && $0.element.distance(to: pixel) < 13 / scale
@@ -629,7 +632,7 @@ final class DrawingView: NSView, NSTextViewDelegate {
             case .endpoints:
                 let distA = mark.a.distance(to: q)
                 let distB = mark.b.distance(to: q)
-                let hitRadius = 14 / scale
+                let hitRadius = Self.endpointHitRadius / scale
                 if min(distA, distB) < hitRadius {
                     endpointIndex = distA <= distB ? 0 : 1
                     original = mark
@@ -789,9 +792,13 @@ final class DrawingView: NSView, NSTextViewDelegate {
         textView.drawsBackground = false
         textView.isRichText = false
         textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
+        textView.isHorizontallyResizable = true
         textView.textContainerInset = .zero
         textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = false
+        textView.textContainer?.containerSize = CGSize(
+            width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude
+        )
         textView.defaultParagraphStyle = style
         textView.alignment = .center
         textView.typingAttributes = [
@@ -821,45 +828,72 @@ final class DrawingView: NSView, NSTextViewDelegate {
         needsDisplay = true
     }
 
-    private func layoutTextOverlay() {
+    func layoutTextOverlay() {
         guard let edit = editing else { return }
         let host: NSView = capture ?? self
         let ink = edit.ink
         let fontSize = ink.fontSize * model.artwork.unit * scale
         let font = ink.font.font(size: fontSize, bold: ink.bold)
+        let textColor = ink.label ? ink.color.readableText : ink.color
         let tv = edit.overlay.textView
-        let padX: CGFloat = ink.label ? fontSize * 0.66 : max(6, fontSize * 0.25)
-        let padY: CGFloat = ink.label ? fontSize * 0.28 : max(4, fontSize * 0.16)
-        let maxOverlayWidth = max(80, host.bounds.width - 12)
-        let maxTextWidth = max(40, maxOverlayWidth - padX * 2)
-
-        let measureText = tv.string.isEmpty ? tv.placeholder : tv.string
         let style = NSMutableParagraphStyle()
         style.alignment = .center
+
+        if tv.font != font {
+            tv.font = font
+        }
+        tv.typingAttributes = [
+            .font: font,
+            .foregroundColor: textColor,
+            .paragraphStyle: style,
+        ]
+        if let storage = tv.textStorage, storage.length > 0 {
+            let fullRange = NSRange(location: 0, length: storage.length)
+            let currentFont = storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+            if currentFont != font {
+                let selected = tv.selectedRange()
+                storage.beginEditing()
+                storage.addAttribute(.font, value: font, range: fullRange)
+                storage.endEditing()
+                tv.setSelectedRange(selected)
+            }
+        }
+
+        edit.overlay.cornerRadius = fontSize * 0.46
+        edit.overlay.outlineWidth = ink.outline ? max(1, model.artwork.unit * scale * 2) : 0
+
+        let padX: CGFloat = ink.label ? fontSize * 0.66 : max(6, fontSize * 0.25)
+        let padY: CGFloat = ink.label ? fontSize * 0.28 : max(4, fontSize * 0.16)
+        // 与 Mark.textSize / Artwork.draw 保持完全一致：仅在显式换行符处换行，避免长单行提交瞬间跳变。
+        let measureText = tv.string.isEmpty ? tv.placeholder : tv.string
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: style]
         let rect = (measureText as NSString).boundingRect(
-            with: CGSize(width: maxTextWidth, height: CGFloat.greatestFiniteMagnitude),
+            with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: attrs
         )
         let lineHeight = ceil(font.ascender - font.descender + font.leading)
         let extraTrailingLine: CGFloat = tv.string.hasSuffix("\n") ? lineHeight : 0
-        let textW = min(maxTextWidth, max(ceil(rect.width) + 6, tv.string.isEmpty ? ceil(rect.width) + 6 : 28))
+        let textW = max(ceil(rect.width) + 6, tv.string.isEmpty ? ceil(rect.width) + 6 : 28)
         let textH = max(lineHeight, ceil(rect.height) + extraTrailingLine)
 
-        let overlayW = min(maxOverlayWidth, textW + padX * 2)
-        let overlayH = min(max(32, host.bounds.height - 8), textH + padY * 2)
+        let overlayW = textW + padX * 2
+        let overlayH = textH + padY * 2
         let center = convert(imageOffset.offset(edit.point.x * scale, edit.point.y * scale), to: host)
-        let x = max(4, min(host.bounds.width - overlayW - 4, center.x - overlayW / 2))
-        let y = max(4, min(host.bounds.height - overlayH - 4, center.y - overlayH / 2))
-        edit.overlay.frame = CGRect(x: x, y: y, width: overlayW, height: overlayH)
+        let x = center.x - overlayW / 2
+        let y = center.y - overlayH / 2
+        let clampedX = overlayW <= host.bounds.width - 8 ? max(4, min(host.bounds.width - overlayW - 4, x)) : x
+        let clampedY = overlayH <= host.bounds.height - 8 ? max(4, min(host.bounds.height - overlayH - 4, y)) : y
+        edit.overlay.frame = CGRect(x: clampedX, y: clampedY, width: overlayW, height: overlayH)
         tv.frame = CGRect(
             x: (overlayW - textW) / 2,
             y: max(padY, (overlayH - textH) / 2),
             width: textW,
             height: max(lineHeight, overlayH - padY * 2)
         )
-        tv.textContainer?.containerSize = CGSize(width: textW, height: CGFloat.greatestFiniteMagnitude)
+        tv.textContainer?.containerSize = CGSize(
+            width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude
+        )
         edit.overlay.needsDisplay = true
     }
 
@@ -969,10 +1003,11 @@ final class DrawingView: NSView, NSTextViewDelegate {
     }
     override func keyDown(with event: NSEvent) {
         if let capture {
-            if event.keyCode == 53 && (draft != nil || boxDrag != nil) {
+            if event.keyCode == 53 && (draft != nil || boxDrag != nil || endpointIndex != nil) {
                 draft = nil
                 original = nil
                 boxDrag = nil
+                endpointIndex = nil
                 needsDisplay = true
                 return
             }
@@ -996,10 +1031,14 @@ final class DrawingView: NSView, NSTextViewDelegate {
                 window?.invalidateCursorRects(for: self)
                 return
             case 53:
-                let outcome = model.resolveEscape(isEditingText: false, hasDraftOrDrag: draft != nil || boxDrag != nil)
+                let outcome = model.resolveEscape(
+                    isEditingText: false,
+                    hasDraftOrDrag: draft != nil || boxDrag != nil || endpointIndex != nil
+                )
                 draft = nil
                 original = nil
                 boxDrag = nil
+                endpointIndex = nil
                 switch outcome {
                 case .exitedTextEdit:
                     needsDisplay = true

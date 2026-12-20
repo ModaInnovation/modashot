@@ -381,13 +381,22 @@ final class SelectionSession: ObservableObject {
         confirm()
     }
 
-    private static func presentDiscardAnnotationsAlert() -> Bool {
-        let alert = NSAlert()
+    static let discardAlertLevel = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
+
+    static func configureDiscardAnnotationsAlert(_ alert: NSAlert) {
         alert.messageText = tr("清空当前标注并开始滚动长图？")
         alert.informativeText = tr("选区上的内联标注在滚动长图中无法保留。")
         alert.alertStyle = .warning
         alert.addButton(withTitle: tr("继续滚动"))
         alert.addButton(withTitle: tr("取消"))
+        alert.window.level = discardAlertLevel
+        alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    }
+
+    private static func presentDiscardAnnotationsAlert() -> Bool {
+        let alert = NSAlert()
+        configureDiscardAnnotationsAlert(alert)
+        NSApplication.shared.activate(ignoringOtherApps: true)
         return alert.runModal() == .alertFirstButtonReturn
     }
 

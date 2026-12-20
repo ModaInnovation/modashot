@@ -4,7 +4,7 @@ import ModaAppCore
 import Testing
 @testable import modaShot
 
-@Suite("Wave 3 Batch 2")
+@Suite("Wave 3 Batch 2", .serialized)
 struct Wave3Batch2Tests {
     @Test("Multiline text measures taller bounds and renders without truncation")
     func multilineTextBoundsAndRender() throws {
@@ -304,6 +304,88 @@ struct Wave3Batch2Tests {
             let content = try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
             #expect(!content.contains("@AppStorage("), "Found remaining @AppStorage in \(file)")
         }
+    }
+
+    @Test("Recorder keeps process-level SCContentFilter exclusion")
+    @MainActor func recorderUsesProcessLevelExclusion() {
+        #expect(Recorder.excludeOwnAppForRecording == true)
+        let decision = ScrollCapture.overlayExclusionDecision(
+            overlayIDs: [101, 102],
+            foundWindowIDs: [],
+            hasOwnApp: true,
+            excludeOwnApp: Recorder.excludeOwnAppForRecording
+        )
+        #expect(decision == .excludeApp)
+    }
+
+    @Test("Discard-annotations alert sits above fullscreen SelectionPanel")
+    @MainActor func discardAnnotationsAlertLevel() {
+        let panelLevel = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
+        let alert = NSAlert()
+        SelectionSession.configureDiscardAnnotationsAlert(alert)
+        #expect(alert.window.level.rawValue > panelLevel.rawValue)
+        #expect(alert.window.collectionBehavior.contains(.canJoinAllSpaces))
+        #expect(alert.window.collectionBehavior.contains(.fullScreenAuxiliary))
+    }
+
+    @Test("Long single-line text does not soft-wrap during editing and matches committed height")
+    @MainActor func longSingleLineTextWrapParity() throws {
+        let img = try #require(Artwork.bitmap(320, 240)?.makeImage())
+        let model = EditorModel(Artwork(img), name: "wrap-test") { _ in }
+        let canvas = DrawingView(model: model)
+        canvas.frame = CGRect(x: 0, y: 0, width: 320, height: 240)
+        model.setZoom(1.0)
+
+        let longText = "这是一段非常非常非常长的单行文字标注用来验证编辑态与提交后不会发生折行跳变"
+        canvas.beginText(at: CGPoint(x: 160, y: 120), index: nil)
+        let tv = try #require(canvas.editingTextView)
+        tv.string = longText
+        canvas.layoutTextOverlay()
+
+        #expect(tv.isHorizontallyResizable)
+        #expect(tv.textContainer?.widthTracksTextView == false)
+        let overlayBeforeCommit = try #require(canvas.editingOverlay)
+        let editHeight = overlayBeforeCommit.frame.height
+        let editWidth = overlayBeforeCommit.frame.width
+
+        canvas.finishEditing(cancel: false)
+        let mark = try #require(model.edits.marks.first)
+        let committedBounds = mark.bounds(model.artwork.unit)
+        #expect(abs(editWidth - committedBounds.width) < 10)
+        #expect(abs(editHeight - committedBounds.height) < 6)
+    }
+
+    @Test("Zooming canvas updates active AnnotationTextOverlay font, cornerRadius, and outlineWidth")
+    @MainActor func textOverlaySyncsOnZoom() throws {
+        let img = try #require(Artwork.bitmap(400, 300)?.makeImage())
+        let model = EditorModel(Artwork(img), name: "zoom-text-test") { _ in }
+        var ink = Ink(.text)
+        ink.outline = true
+        model.updateInk(ink)
+        let canvas = DrawingView(model: model)
+        canvas.frame = CGRect(x: 0, y: 0, width: 400, height: 300)
+
+        model.setZoom(1.0)
+        canvas.beginText(at: CGPoint(x: 200, y: 150), index: nil)
+        let tv = try #require(canvas.editingTextView)
+        let overlay = try #require(canvas.editingOverlay)
+        tv.string = "Zoom Test"
+        canvas.layoutTextOverlay()
+
+        let size1x = try #require(tv.font?.pointSize)
+        let radius1x = overlay.cornerRadius
+        let outline1x = overlay.outlineWidth
+
+        model.setZoom(2.0)
+        canvas.refresh()
+
+        let size2x = try #require(tv.font?.pointSize)
+        let storageFont2x = try #require(tv.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        #expect(abs(size2x - size1x * 2) < 0.01)
+        #expect(abs(storageFont2x.pointSize - size2x) < 0.01)
+        #expect(abs(overlay.cornerRadius - radius1x * 2) < 0.01)
+        #expect(abs(overlay.outlineWidth - outline1x * 2) < 0.01)
+        canvas.finishEditing(cancel: true)
     }
 }
 

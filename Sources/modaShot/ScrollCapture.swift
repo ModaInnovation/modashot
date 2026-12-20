@@ -552,6 +552,7 @@ final class ScrollCapture: ObservableObject {
         controlPanel = bar
         let hotKeyIDs = keys.map { registerHotKeys(on: $0) } ?? []
         defer {
+            showSeamTools = false
             if let keys { keys.unregisterTemporary(hotKeyIDs) }
             borderPanel?.orderOut(nil)
             borderPanel?.contentView = nil
@@ -682,6 +683,9 @@ struct ScrollControls: View {
                 }
                 .padding(10)
                 .disabled(!session.canUndo || session.edit != nil)
+                .foregroundStyle(Color.white.opacity(0.95))
+                .environment(\.colorScheme, .dark)
+                .preferredColorScheme(.dark)
             }
             ToolButton(symbol: session.paused ? "play.fill" : "pause.fill", title: session.paused ? tr("继续") : tr("暂停")) {
                 session.paused.toggle()

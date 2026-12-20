@@ -150,6 +150,7 @@ final class Recorder: ObservableObject {
     private var timer: Timer?
     private var started: TimeInterval = 0
     private var previous: Double = 0
+    static let excludeOwnAppForRecording = true
     static let cancelConfirmThreshold: TimeInterval = 5
     static func shouldConfirmCancel(elapsed: TimeInterval) -> Bool { elapsed > cancelConfirmThreshold }
     private var done = false
@@ -237,7 +238,7 @@ final class Recorder: ObservableObject {
                 if initialSource.filter.style == .display, let displayID = screen?.displayID, !overlayIDs.isEmpty {
                     captureSource = await ScrollCapture.excludingOwnOverlays(
                         from: initialSource, displayID: displayID, overlayIDs: overlayIDs,
-                        hideDesktopIcons: false, excludeOwnApp: false
+                        hideDesktopIcons: false, excludeOwnApp: Self.excludeOwnAppForRecording
                     )
                     activeSource = captureSource
                 } else {
