@@ -180,6 +180,30 @@ struct Mark: Equatable, Codable {
     var trail: [CGPoint] = []
     var text = ""
 
+    enum HandleKind: Equatable {
+        case endpoints
+        case corners
+        case none
+    }
+
+    var handleKind: HandleKind {
+        switch tool {
+        case .arrow, .line, .measure: return .endpoints
+        case .rect, .oval, .mosaic, .magnify: return .corners
+        case .text, .number, .pen, .marker, .select, .crop: return .none
+        }
+    }
+
+    func updatingEndpoint(_ index: Int, to point: CGPoint) -> Mark {
+        var copy = self
+        if index == 0 {
+            copy.a = point
+        } else if index == 1 {
+            copy.b = point
+        }
+        return copy
+    }
+
     func moved(_ dx: CGFloat, _ dy: CGFloat) -> Mark {
         var mark = self
         mark.a = a.offset(dx, dy)
@@ -190,14 +214,29 @@ struct Mark: Equatable, Codable {
     func textLabel(_ unit: CGFloat) -> NSAttributedString {
         let numbered = tool == .number
         let font = ink.font.font(size: ink.fontSize * unit * (numbered ? 0.56 : 1), bold: ink.bold)
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
         return NSAttributedString(
             string: text,
-            attributes: [.font: font, .foregroundColor: ink.label || numbered ? ink.color.readableText : ink.color])
+            attributes: [
+                .font: font,
+                .foregroundColor: ink.label || numbered ? ink.color.readableText : ink.color,
+                .paragraphStyle: style,
+            ])
+    }
+    func textSize(_ unit: CGFloat) -> CGSize {
+        let attr = textLabel(unit)
+        guard !attr.string.isEmpty else { return .zero }
+        let rect = attr.boundingRect(
+            with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        )
+        return CGSize(width: ceil(rect.width), height: ceil(rect.height))
     }
     func bounds(_ unit: CGFloat) -> CGRect {
         switch tool {
         case .text, .number:
-            let size = textLabel(unit).size()
+            let size = textSize(unit)
             let r = ink.fontSize * unit
             let w = tool == .number ? r : size.width + (ink.label ? r * 1.32 : 0)
             let h = tool == .number ? r : size.height + (ink.label ? r * 0.56 : 0)
@@ -414,8 +453,14 @@ struct Artwork {
                 }
             }
             let text = mark.textLabel(unit)
-            let size = text.size()
-            text.draw(at: mark.a.offset(-size.width / 2, -size.height / 2))
+            let size = mark.textSize(unit)
+            let textRect = CGRect(
+                x: mark.a.x - size.width / 2,
+                y: mark.a.y - size.height / 2,
+                width: size.width,
+                height: size.height
+            )
+            text.draw(with: textRect, options: [.usesLineFragmentOrigin, .usesFontLeading])
         case .mosaic:
             let r = CGRect(mark.a, mark.b).integral.intersection(
                 CGRect(x: 0, y: 0, width: source.width, height: source.height))

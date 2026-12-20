@@ -45,7 +45,9 @@ struct BoxDrag {
     }
 }
 
-func drawSelection(_ box: CGRect, within mask: CGRect? = nil, knob: CGFloat = 7, selected: Bool = false) {
+func drawSelection(
+    _ box: CGRect, within mask: CGRect? = nil, knob: CGFloat = 7, selected: Bool = false, showHandles: Bool = true
+) {
     if let mask {
         let p = NSBezierPath(rect: mask)
         p.appendRect(box)
@@ -63,6 +65,7 @@ func drawSelection(_ box: CGRect, within mask: CGRect? = nil, knob: CGFloat = 7,
     NSColor.white.withAlphaComponent(0.95).setStroke()
     innerBorder.lineWidth = 1
     innerBorder.stroke()
+    guard showHandles, knob > 0 else { return }
     for (i, p) in box.handles.enumerated() where !selected || i % 2 == 0 {
         let r = CGRect(x: p.x - knob / 2, y: p.y - knob / 2, width: knob, height: knob)
         let handle = NSBezierPath(roundedRect: r, xRadius: 2.5, yRadius: 2.5)
@@ -71,6 +74,114 @@ func drawSelection(_ box: CGRect, within mask: CGRect? = nil, knob: CGFloat = 7,
         NSColor.white.setStroke()
         handle.lineWidth = 1.25
         handle.stroke()
+    }
+}
+
+func drawEndpointHandles(_ a: CGPoint, _ b: CGPoint, knob: CGFloat = 10) {
+    for p in [a, b] {
+        let r = CGRect(x: p.x - knob / 2, y: p.y - knob / 2, width: knob, height: knob)
+        let outer = NSBezierPath(ovalIn: r.insetBy(dx: -1, dy: -1))
+        NSColor.black.withAlphaComponent(0.35).setFill()
+        outer.fill()
+        let handle = NSBezierPath(ovalIn: r)
+        Theme.tint.setFill()
+        handle.fill()
+        NSColor.white.setStroke()
+        handle.lineWidth = 1.8
+        handle.stroke()
+    }
+}
+
+@MainActor
+final class AnnotationTextView: NSTextView {
+    var placeholder: String = "" { didSet { needsDisplay = true } }
+    var onCommit: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        if !hasMarkedText(),
+            event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter
+        {
+            let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            if mods == .command {
+                onCommit?()
+                return
+            }
+        }
+        super.keyDown(with: event)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard string.isEmpty, !placeholder.isEmpty, let font else { return }
+        let color = (textColor ?? .white).withAlphaComponent(0.55)
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+            .paragraphStyle: style,
+        ]
+        let rect = CGRect(origin: .zero, size: bounds.size)
+        let size = (placeholder as NSString).size(withAttributes: attrs)
+        let drawRect = CGRect(
+            x: rect.minX,
+            y: max(0, (rect.height - size.height) / 2),
+            width: rect.width,
+            height: size.height
+        )
+        (placeholder as NSString).draw(in: drawRect, withAttributes: attrs)
+    }
+}
+
+@MainActor
+final class AnnotationTextOverlay: NSView {
+    let ink: Ink
+    var cornerRadius: CGFloat
+    var outlineWidth: CGFloat
+    let textView: AnnotationTextView
+
+    init(ink: Ink, cornerRadius: CGFloat, outlineWidth: CGFloat, textView: AnnotationTextView) {
+        self.ink = ink
+        self.cornerRadius = cornerRadius
+        self.outlineWidth = outlineWidth
+        self.textView = textView
+        super.init(frame: .zero)
+        wantsLayer = true
+        addSubview(textView)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard ink.label, let g = NSGraphicsContext.current?.cgContext else { return }
+        let inset = ink.outline ? max(1, outlineWidth) : 0
+        let pillRect = bounds.insetBy(dx: inset, dy: inset)
+        guard pillRect.width > 1, pillRect.height > 1 else { return }
+        let path = CGPath(
+            roundedRect: pillRect,
+            cornerWidth: min(cornerRadius, pillRect.width / 2),
+            cornerHeight: min(cornerRadius, pillRect.height / 2),
+            transform: nil
+        )
+        g.saveGState()
+        g.setAlpha(ink.opacity)
+        if ink.shadow {
+            g.setShadow(
+                offset: CGSize(width: 0, height: -1.5),
+                blur: 4,
+                color: NSColor.black.withAlphaComponent(0.3).cgColor
+            )
+        }
+        g.setFillColor(ink.color.cgColor)
+        g.addPath(path)
+        g.fillPath()
+        g.setShadow(offset: .zero, blur: 0, color: nil)
+        if ink.outline {
+            g.setStrokeColor(NSColor.white.cgColor)
+            g.setLineWidth(outlineWidth)
+            g.addPath(path)
+            g.strokePath()
+        }
+        g.restoreGState()
     }
 }
 
@@ -296,7 +407,7 @@ struct ImageCanvas: NSViewRepresentable {
 }
 
 @MainActor
-final class DrawingView: NSView, NSTextFieldDelegate {
+final class DrawingView: NSView, NSTextViewDelegate {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -309,12 +420,17 @@ final class DrawingView: NSView, NSTextFieldDelegate {
     private var panOrigin: CGPoint?
     private var spaceDown = false
     private var boxDrag: BoxDrag?
+    private var endpointIndex: Int?
     private var originalBox: CGRect?
+    static let endpointHitRadius: CGFloat = 14
     var isEditingText: Bool { editing != nil }
+    var editingTextView: NSTextView? { editing?.overlay.textView }
+    var editingOverlay: AnnotationTextOverlay? { editing?.overlay }
     var isTextInputActive: Bool {
         isEditingText || MainWindow.isTextResponder(window?.firstResponder)
     }
-    private var editing: (field: NSTextField, point: CGPoint, index: Int?)?
+    private var editing: (overlay: AnnotationTextOverlay, point: CGPoint, index: Int?, ink: Ink)?
+    private var insertingNewline = false
     private var cachedTool: DrawingTool?
     private let mosaicCache = NSCache<NSString, CGImage>()
     private weak var capture: SelectionView?
@@ -377,6 +493,9 @@ final class DrawingView: NSView, NSTextFieldDelegate {
             x: imageOffset.x + r.minX * scale, y: imageOffset.y + r.minY * scale, width: r.width * scale,
             height: r.height * scale)
     }
+    private func toScreen(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: imageOffset.x + p.x * scale, y: imageOffset.y + p.y * scale)
+    }
     private func sourcePoint(_ event: NSEvent) -> CGPoint {
         let q = convert(event.locationInWindow, from: nil)
         return CGPoint(x: (q.x - imageOffset.x) / scale, y: (q.y - imageOffset.y) / scale)
@@ -386,6 +505,7 @@ final class DrawingView: NSView, NSTextFieldDelegate {
             cachedTool = model.tool
             window?.invalidateCursorRects(for: self)
         }
+        if editing != nil { layoutTextOverlay() }
         needsDisplay = true
         guard capture == nil else { return }
         if model.zoom == 0 { pan = .zero }
@@ -439,6 +559,9 @@ final class DrawingView: NSView, NSTextFieldDelegate {
                 artwork.edits.marks.append(draft)
             }
         }
+        if let editingIndex = editing?.index, artwork.edits.marks.indices.contains(editingIndex) {
+            artwork.edits.marks.remove(at: editingIndex)
+        }
         if let capture {
             if let frame = capture.session?.frame(for: capture.display) {
                 var frozen = Artwork(frame.image)
@@ -454,8 +577,15 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         }
         g.restoreGState()
         if let box = model.cropping { drawSelection(toScreen(box), within: toScreen(model.edits.crop)) }
-        if model.tool == .select, let mark = draft ?? model.selected {
-            drawSelection(toScreen(mark.bounds(artwork.unit)).insetBy(dx: -5, dy: -5), selected: true)
+        if editing == nil, model.tool == .select, let mark = draft ?? model.selected {
+            switch mark.handleKind {
+            case .endpoints:
+                drawEndpointHandles(toScreen(mark.a), toScreen(mark.b))
+            case .corners:
+                drawSelection(toScreen(mark.bounds(artwork.unit)).insetBy(dx: -5, dy: -5), selected: true, showHandles: true)
+            case .none:
+                drawSelection(toScreen(mark.bounds(artwork.unit)).insetBy(dx: -5, dy: -5), selected: true, showHandles: false)
+            }
         }
     }
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -465,8 +595,18 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         guard model.tool == .select else { return self }
         let pixel = point.applying(CGAffineTransform(scaleX: model.sourceScale, y: model.sourceScale))
         let unit = model.artwork.unit
-        if let mark = model.selected, mark.bounds(unit).handles.contains(where: { $0.distance(to: pixel) < 13 / scale }) {
-            return self
+        if let mark = model.selected {
+            switch mark.handleKind {
+            case .endpoints:
+                let radius = Self.endpointHitRadius / scale
+                if mark.a.distance(to: pixel) < radius || mark.b.distance(to: pixel) < radius { return self }
+            case .corners:
+                if mark.bounds(unit).handles.enumerated().contains(where: {
+                    $0.offset % 2 == 0 && $0.element.distance(to: pixel) < 13 / scale
+                }) { return self }
+            case .none:
+                break
+            }
         }
         return model.edits.marks.contains { $0.hit(pixel, unit: unit, radius: 5 / scale) } ? self : nil
     }
@@ -486,15 +626,30 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         start = q
         original = nil
         draft = nil
-        if model.tool == .select, let mark = model.selected, ![.text, .number, .pen, .marker].contains(mark.tool) {
-            let box = mark.bounds(unit)
-            if box.handles.enumerated().contains(where: {
-                $0.offset % 2 == 0 && $0.element.distance(to: q) < 13 / scale
-            }) {
-                boxDrag = BoxDrag(q, selection: box, radius: 14 / scale)
-                original = mark
-                originalBox = box
-                return
+        endpointIndex = nil
+        if model.tool == .select, let mark = model.selected {
+            switch mark.handleKind {
+            case .endpoints:
+                let distA = mark.a.distance(to: q)
+                let distB = mark.b.distance(to: q)
+                let hitRadius = Self.endpointHitRadius / scale
+                if min(distA, distB) < hitRadius {
+                    endpointIndex = distA <= distB ? 0 : 1
+                    original = mark
+                    return
+                }
+            case .corners:
+                let box = mark.bounds(unit)
+                if box.handles.enumerated().contains(where: {
+                    $0.offset % 2 == 0 && $0.element.distance(to: q) < 13 / scale
+                }) {
+                    boxDrag = BoxDrag(q, selection: box, radius: 14 / scale)
+                    original = mark
+                    originalBox = box
+                    return
+                }
+            case .none:
+                break
             }
         }
         guard drawingBounds.contains(q) else {
@@ -533,7 +688,24 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         default: previous = draft ?? original
         }
         var q = sourcePoint(event).bounded(drawingBounds)
-        if let boxDrag {
+        if let endpointIndex, let original {
+            var target = q
+            if event.modifierFlags.contains(.shift), [.arrow, .line].contains(original.tool) {
+                let anchor = endpointIndex == 0 ? original.b : original.a
+                let dx = target.x - anchor.x
+                let dy = target.y - anchor.y
+                let angle = (atan2(dy, dx) * 4 / .pi).rounded() * .pi / 4
+                let d = hypot(dx, dy)
+                target = anchor.offset(d * cos(angle), d * sin(angle)).bounded(drawingBounds)
+            } else if original.tool == .measure {
+                let anchor = endpointIndex == 0 ? original.b : original.a
+                let dx = abs(target.x - anchor.x), dy = abs(target.y - anchor.y)
+                if event.modifierFlags.contains(.shift) || min(dx, dy) * scale < 4 {
+                    if dx >= dy { target.y = anchor.y } else { target.x = anchor.x }
+                }
+            }
+            draft = original.updatingEndpoint(endpointIndex, to: target)
+        } else if let boxDrag {
             let r = boxDrag.updated(q, in: drawingBounds)
             if model.tool == .crop {
                 model.cropping = r
@@ -590,6 +762,7 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         defer {
             panOrigin = nil
             boxDrag = nil
+            endpointIndex = nil
             originalBox = nil
             draft = nil
             original = nil
@@ -601,36 +774,142 @@ final class DrawingView: NSView, NSTextFieldDelegate {
         if let crop = model.cropping, crop.width < 2 || crop.height < 2 { model.cropping = nil }
     }
     func beginText(at point: CGPoint, index: Int?) {
-        let input = NSTextField(string: index.map { model.edits.marks[$0].text } ?? "")
+        finishEditing()
+        let initialText = index.map { model.edits.marks[$0].text } ?? ""
         let ink = index.map { model.edits.marks[$0].ink } ?? model.newInk
-        input.font = ink.font.font(size: 17, bold: ink.bold)
-        input.placeholderString = tr("输入标注，回车确认")
-        input.isBezeled = true
-        input.bezelStyle = .roundedBezel
-        input.delegate = self
-        input.maximumNumberOfLines = 1
+        let fontSize = ink.fontSize * model.artwork.unit * scale
+        let font = ink.font.font(size: fontSize, bold: ink.bold)
+        let textColor = ink.label ? ink.color.readableText : ink.color
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+
+        let textView = AnnotationTextView(frame: .zero)
+        textView.string = initialText
+        textView.font = font
+        textView.textColor = textColor
+        textView.insertionPointColor = textColor
+        textView.backgroundColor = .clear
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = true
+        textView.textContainerInset = .zero
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = false
+        textView.textContainer?.containerSize = CGSize(
+            width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude
+        )
+        textView.defaultParagraphStyle = style
+        textView.alignment = .center
+        textView.typingAttributes = [
+            .font: font,
+            .foregroundColor: textColor,
+            .paragraphStyle: style,
+        ]
+        textView.placeholder = tr("输入标注，↩ 确认，⇧↩ 换行")
+        textView.delegate = self
+        textView.onCommit = { [weak self] in
+            self?.finishEditing(cancel: false)
+        }
+
+        let outlineWidth = ink.outline ? max(1, model.artwork.unit * scale * 2) : 0
+        let cornerRadius = fontSize * 0.46
+        let overlay = AnnotationTextOverlay(
+            ink: ink, cornerRadius: cornerRadius, outlineWidth: outlineWidth, textView: textView
+        )
         let host: NSView = capture ?? self
-        let center = convert(imageOffset.offset(point.x * scale, point.y * scale), to: host)
-        input.frame = CGRect(
-            x: max(4, min(host.bounds.width - 256, center.x - 125)), y: max(4, min(host.bounds.height - 36, center.y - 17)),
-            width: max(1, min(250, host.bounds.width - 8)), height: 32)
-        editing = (input, point, index)
-        host.addSubview(input)
-        window?.makeFirstResponder(input)
-        input.currentEditor()?.selectAll(nil)
+        editing = (overlay, point, index, ink)
+        host.addSubview(overlay)
+        layoutTextOverlay()
+        window?.makeFirstResponder(textView)
+        if !initialText.isEmpty {
+            textView.selectAll(nil)
+        }
+        needsDisplay = true
     }
+
+    func layoutTextOverlay() {
+        guard let edit = editing else { return }
+        let host: NSView = capture ?? self
+        let ink = edit.ink
+        let fontSize = ink.fontSize * model.artwork.unit * scale
+        let font = ink.font.font(size: fontSize, bold: ink.bold)
+        let textColor = ink.label ? ink.color.readableText : ink.color
+        let tv = edit.overlay.textView
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+
+        if tv.font != font {
+            tv.font = font
+        }
+        tv.typingAttributes = [
+            .font: font,
+            .foregroundColor: textColor,
+            .paragraphStyle: style,
+        ]
+        if let storage = tv.textStorage, storage.length > 0 {
+            let fullRange = NSRange(location: 0, length: storage.length)
+            let currentFont = storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+            if currentFont != font {
+                let selected = tv.selectedRange()
+                storage.beginEditing()
+                storage.addAttribute(.font, value: font, range: fullRange)
+                storage.endEditing()
+                tv.setSelectedRange(selected)
+            }
+        }
+
+        edit.overlay.cornerRadius = fontSize * 0.46
+        edit.overlay.outlineWidth = ink.outline ? max(1, model.artwork.unit * scale * 2) : 0
+
+        let padX: CGFloat = ink.label ? fontSize * 0.66 : max(6, fontSize * 0.25)
+        let padY: CGFloat = ink.label ? fontSize * 0.28 : max(4, fontSize * 0.16)
+        // 与 Mark.textSize / Artwork.draw 保持完全一致：仅在显式换行符处换行，避免长单行提交瞬间跳变。
+        let measureText = tv.string.isEmpty ? tv.placeholder : tv.string
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: style]
+        let rect = (measureText as NSString).boundingRect(
+            with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attrs
+        )
+        let lineHeight = ceil(font.ascender - font.descender + font.leading)
+        let extraTrailingLine: CGFloat = tv.string.hasSuffix("\n") ? lineHeight : 0
+        let textW = max(ceil(rect.width) + 6, tv.string.isEmpty ? ceil(rect.width) + 6 : 28)
+        let textH = max(lineHeight, ceil(rect.height) + extraTrailingLine)
+
+        let overlayW = textW + padX * 2
+        let overlayH = textH + padY * 2
+        let center = convert(imageOffset.offset(edit.point.x * scale, edit.point.y * scale), to: host)
+        let x = center.x - overlayW / 2
+        let y = center.y - overlayH / 2
+        let clampedX = overlayW <= host.bounds.width - 8 ? max(4, min(host.bounds.width - overlayW - 4, x)) : x
+        let clampedY = overlayH <= host.bounds.height - 8 ? max(4, min(host.bounds.height - overlayH - 4, y)) : y
+        edit.overlay.frame = CGRect(x: clampedX, y: clampedY, width: overlayW, height: overlayH)
+        tv.frame = CGRect(
+            x: (overlayW - textW) / 2,
+            y: max(padY, (overlayH - textH) / 2),
+            width: textW,
+            height: max(lineHeight, overlayH - padY * 2)
+        )
+        tv.textContainer?.containerSize = CGSize(
+            width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude
+        )
+        edit.overlay.needsDisplay = true
+    }
+
     func finishEditing(cancel: Bool = false) {
         guard let edit = editing else { return }
         editing = nil
-        let text = (edit.field.currentEditor()?.string ?? edit.field.stringValue).trimmingCharacters(
-            in: .whitespacesAndNewlines)
-        edit.field.delegate = nil
-        edit.field.removeFromSuperview()
+        let rawText = edit.overlay.textView.string
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        edit.overlay.textView.delegate = nil
+        edit.overlay.textView.onCommit = nil
+        edit.overlay.removeFromSuperview()
         window?.makeFirstResponder(self)
         if !cancel && !text.isEmpty {
             var mark =
                 edit.index.map { model.edits.marks[$0] }
-                ?? Mark(tool: .text, a: edit.point, b: edit.point, ink: model.newInk)
+                ?? Mark(tool: .text, a: edit.point, b: edit.point, ink: edit.ink)
             mark.text = text
             let box = mark.bounds(model.artwork.unit)
             let crop = drawingBounds
@@ -638,12 +917,49 @@ final class DrawingView: NSView, NSTextFieldDelegate {
             let dy = max(crop.minY - box.minY, min(0, crop.maxY - box.maxY))
             model.put(mark.moved(dx, dy), at: edit.index)
         }
+        needsDisplay = true
     }
-    func controlTextDidEndEditing(_ notification: Notification) { finishEditing() }
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if commandSelector == #selector(cancelOperation(_:)) || commandSelector == #selector(insertNewline(_:)) {
-            finishEditing(cancel: commandSelector == #selector(cancelOperation(_:)))
-            window?.makeFirstResponder(self)
+
+    func textDidChange(_ notification: Notification) {
+        layoutTextOverlay()
+    }
+
+    func textDidEndEditing(_ notification: Notification) {
+        guard !insertingNewline,
+            let tv = notification.object as? NSTextView,
+            tv === editing?.overlay.textView
+        else { return }
+        if tv.hasMarkedText() { return }
+        finishEditing()
+    }
+
+    private func insertLiteralNewline(in textView: NSTextView) {
+        let range = textView.selectedRange()
+        guard textView.shouldChangeText(in: range, replacementString: "\n") else { return }
+        insertingNewline = true
+        defer { insertingNewline = false }
+        textView.textStorage?.replaceCharacters(in: range, with: "\n")
+        textView.setSelectedRange(NSRange(location: range.location + 1, length: 0))
+        textView.didChangeText()
+        layoutTextOverlay()
+    }
+
+    func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard !textView.hasMarkedText() else { return false }
+        if commandSelector == #selector(cancelOperation(_:)) {
+            finishEditing(cancel: true)
+            return true
+        }
+        if commandSelector == #selector(insertNewline(_:)) {
+            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
+                insertLiteralNewline(in: textView)
+                return true
+            }
+            finishEditing(cancel: false)
+            return true
+        }
+        if commandSelector == #selector(insertLineBreak(_:)) {
+            insertLiteralNewline(in: textView)
             return true
         }
         return false
@@ -687,10 +1003,11 @@ final class DrawingView: NSView, NSTextFieldDelegate {
     }
     override func keyDown(with event: NSEvent) {
         if let capture {
-            if event.keyCode == 53 && (draft != nil || boxDrag != nil) {
+            if event.keyCode == 53 && (draft != nil || boxDrag != nil || endpointIndex != nil) {
                 draft = nil
                 original = nil
                 boxDrag = nil
+                endpointIndex = nil
                 needsDisplay = true
                 return
             }
@@ -714,10 +1031,14 @@ final class DrawingView: NSView, NSTextFieldDelegate {
                 window?.invalidateCursorRects(for: self)
                 return
             case 53:
-                let outcome = model.resolveEscape(isEditingText: false, hasDraftOrDrag: draft != nil || boxDrag != nil)
+                let outcome = model.resolveEscape(
+                    isEditingText: false,
+                    hasDraftOrDrag: draft != nil || boxDrag != nil || endpointIndex != nil
+                )
                 draft = nil
                 original = nil
                 boxDrag = nil
+                endpointIndex = nil
                 switch outcome {
                 case .exitedTextEdit:
                     needsDisplay = true

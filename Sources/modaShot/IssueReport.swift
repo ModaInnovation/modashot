@@ -97,7 +97,7 @@ struct ModaShotDiagnosticContributor: DiagnosticContributor {
 
         let video = RecordingOptions(.video, defaults: settings.defaults)
         let gif = RecordingOptions(.gif, defaults: settings.defaults)
-        let recordingPreview = settings.defaults.object(forKey: "recordingPreview") as? Bool ?? true
+        let recordingPreview = settings.recordingPreview
         let failedHotKeys = keys.failed.map(\.rawValue).sorted().joined(separator: ",")
         let hasPrivateKeywords = !settings.privateKeywords.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 

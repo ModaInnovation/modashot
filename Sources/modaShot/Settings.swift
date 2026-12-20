@@ -240,6 +240,20 @@ final class ScreenshotSettings: ObservableObject {
         sound.play()
     }
     @Published var includeCursor: Bool { didSet { defaults.set(includeCursor, forKey: "shotCursor") } }
+    @Published var recordingPreview: Bool {
+        didSet { defaults.set(recordingPreview, forKey: "recordingPreview") }
+    }
+    @Published var autoSaveRecordings: Bool {
+        didSet { defaults.set(autoSaveRecordings, forKey: "autoSaveRecordings") }
+    }
+    @Published var recordMic: Bool { didSet { defaults.set(recordMic, forKey: "mic") } }
+    @Published var recordSystemAudio: Bool { didSet { defaults.set(recordSystemAudio, forKey: "systemAudio") } }
+    @Published var recordHideCursor: Bool { didSet { defaults.set(recordHideCursor, forKey: "hideCursor") } }
+    @Published var recordClicks: Bool { didSet { defaults.set(recordClicks, forKey: "clicks") } }
+    @Published var videoFPS: Int { didSet { defaults.set(videoFPS, forKey: "videoFPS") } }
+    @Published var videoSize: Int { didSet { defaults.set(videoSize, forKey: "videoSize") } }
+    @Published var gifFPS: Int { didSet { defaults.set(gifFPS, forKey: "gifFPS") } }
+    @Published var gifSize: Int { didSet { defaults.set(gifSize, forKey: "gifSize") } }
     @Published var hasCompletedOnboarding: Bool {
         didSet { defaults.set(hasCompletedOnboarding, forKey: "hasCompletedOnboarding") }
     }
@@ -345,6 +359,20 @@ final class ScreenshotSettings: ObservableObject {
         let volume = defaults.object(forKey: "captureSoundVolume") as? Double ?? 1
         soundVolume = min(1, max(0, volume))
         includeCursor = defaults.bool(forKey: "shotCursor")
+        recordingPreview = defaults.object(forKey: "recordingPreview") as? Bool ?? true
+        autoSaveRecordings = defaults.bool(forKey: "autoSaveRecordings")
+        recordMic = defaults.bool(forKey: "mic")
+        recordSystemAudio = defaults.bool(forKey: "systemAudio")
+        recordHideCursor = defaults.bool(forKey: "hideCursor")
+        recordClicks = defaults.bool(forKey: "clicks")
+        let storedVideoFPS = defaults.integer(forKey: "videoFPS")
+        videoFPS = storedVideoFPS > 0 ? storedVideoFPS : 30
+        let storedVideoSize = defaults.integer(forKey: "videoSize")
+        videoSize = storedVideoSize > 0 ? storedVideoSize : 2560
+        let storedGifFPS = defaults.integer(forKey: "gifFPS")
+        gifFPS = storedGifFPS > 0 ? storedGifFPS : 12
+        let storedGifSize = defaults.integer(forKey: "gifSize")
+        gifSize = storedGifSize > 0 ? storedGifSize : 960
         let toolKey = defaults.string(forKey: "firstTool")
         firstTool = DrawingTool.allCases.first { $0.key == toolKey } ?? .arrow
     }
@@ -392,7 +420,7 @@ struct SettingsView: View {
                 ).id(settings.generalPageID)
             case .screenshot: ScreenshotSettingsView(settings: settings)
             case .output: OutputSettings(settings: settings)
-            case .recording: RecordingPreferences()
+            case .recording: RecordingPreferences(settings: settings)
             case .shortcuts: ShortcutPreferences(keys: keys, settings: settings)
             case .updates: UpdateSettings()
             }
@@ -582,8 +610,8 @@ struct ScreenshotSettingsView: View {
                 }
                 if settings.freezeScreen {
                     ModaSettingsDivider()
-                    ModaSettingRow(tr("在内存中保留冻结画面 30 秒以调整选区"), "crop") {
-                        Toggle(tr("在内存中保留冻结画面 30 秒以调整选区"), isOn: $settings.allowReframe).labelsHidden()
+                    ModaSettingRow(tr("支持松手后微调选区"), "crop") {
+                        Toggle(tr("支持松手后微调选区"), isOn: $settings.allowReframe).labelsHidden()
                     }
                 }
                 ModaSettingsDivider()
@@ -654,21 +682,13 @@ struct ScreenshotSettingsView: View {
 }
 
 struct RecordingPreferences: View {
-    @AppStorage("recordingPreview") private var recordingPreview = true
-    @AppStorage("mic") private var mic = false
-    @AppStorage("systemAudio") private var systemAudio = false
-    @AppStorage("hideCursor") private var hideCursor = false
-    @AppStorage("clicks") private var clicks = false
-    @AppStorage("videoFPS") private var videoFPS = 30
-    @AppStorage("videoSize") private var videoSize = 2560
-    @AppStorage("gifFPS") private var gifFPS = 12
-    @AppStorage("gifSize") private var gifSize = 960
+    @ObservedObject var settings: ScreenshotSettings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             ModaSettingsSection(tr("录制结束后")) {
                 ModaSettingRow(tr("完成后打开"), "arrow.right.to.line") {
-                    Picker(tr("录制结束后"), selection: $recordingPreview) {
+                    Picker(tr("录制结束后"), selection: $settings.recordingPreview) {
                         Text(tr("预览浮窗")).tag(true)
                         Text(tr("打开编辑器")).tag(false)
                     }
@@ -676,29 +696,33 @@ struct RecordingPreferences: View {
                     .pickerStyle(.segmented)
                     .fixedSize()
                 }
+                ModaSettingsDivider()
+                ModaSettingRow(tr("录完自动保存到默认文件夹"), "square.and.arrow.down") {
+                    Toggle(tr("录完自动保存到默认文件夹"), isOn: $settings.autoSaveRecordings).labelsHidden()
+                }
             }
             ModaSettingsSection(tr("视频")) {
-                RecordingQuality(gif: false, fps: $videoFPS, size: $videoSize)
+                RecordingQuality(gif: false, fps: $settings.videoFPS, size: $settings.videoSize)
                 ModaSettingsDivider()
                 ModaSettingRow(tr("录制麦克风"), "mic") {
-                    Toggle(tr("录制麦克风"), isOn: $mic).labelsHidden()
+                    Toggle(tr("录制麦克风"), isOn: $settings.recordMic).labelsHidden()
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("录制系统声音"), "speaker.wave.2") {
-                    Toggle(tr("录制系统声音"), isOn: $systemAudio).labelsHidden()
+                    Toggle(tr("录制系统声音"), isOn: $settings.recordSystemAudio).labelsHidden()
                 }
             }
             ModaSettingsSection(tr("GIF")) {
-                RecordingQuality(gif: true, fps: $gifFPS, size: $gifSize)
+                RecordingQuality(gif: true, fps: $settings.gifFPS, size: $settings.gifSize)
             }
             ModaSettingsSection(tr("指针")) {
                 ModaSettingRow(tr("显示鼠标指针"), "cursorarrow") {
-                    Toggle(tr("显示鼠标指针"), isOn: Binding(get: { !hideCursor }, set: { hideCursor = !$0 }))
+                    Toggle(tr("显示鼠标指针"), isOn: Binding(get: { !settings.recordHideCursor }, set: { settings.recordHideCursor = !$0 }))
                         .labelsHidden()
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("突出显示点击"), "cursorarrow.click") {
-                    Toggle(tr("突出显示点击"), isOn: $clicks).labelsHidden().disabled(hideCursor)
+                    Toggle(tr("突出显示点击"), isOn: $settings.recordClicks).labelsHidden().disabled(settings.recordHideCursor)
                 }
             }
         }

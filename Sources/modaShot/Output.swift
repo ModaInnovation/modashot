@@ -127,7 +127,8 @@ struct OutputSettings: View {
                 ModaSettingsDivider()
                 resolutionRow(tr("保存与拖出"), $settings.output.saveAtOne)
             }
-            ModaSettingsSection(tr("编辑草稿"), subtitle: tr("在本机保留已编辑截图的原图和标注。")) {
+            ModaSettingsSection(tr("历史与存储"), subtitle: tr("管理已编辑草稿、截图历史与录制缓存。")) {
+                storageGroupHeader(tr("编辑草稿"), detail: tr("在本机保留已编辑截图的原图和标注。"))
                 ModaSettingRow(tr("跨次保留"), "doc.badge.clock") {
                     Picker(tr("跨次保留"), selection: $settings.drafts.days) {
                         Text(tr("关闭")).tag(0)
@@ -148,8 +149,8 @@ struct OutputSettings: View {
                         .fixedSize()
                     }
                 }
-            }
-            ModaSettingsSection(tr("截图原图历史"), subtitle: tr("控制最近捕捉中原图的保留时间和数量。")) {
+                ModaSettingsDivider()
+                storageGroupHeader(tr("截图原图历史"), detail: tr("控制最近捕捉中原图的保留时间和数量。"))
                 ModaSettingRow(tr("保留时间"), "clock") {
                     Picker(tr("保留时间"), selection: $settings.output.days) {
                         Text(tr("仅本次运行")).tag(0)
@@ -178,9 +179,25 @@ struct OutputSettings: View {
                         .fixedSize()
                     }
                 }
+                ModaSettingsDivider()
+                storageGroupHeader(tr("录制缓存"), detail: tr("后台安全保留未导出片段，按需清理已导出文件。"))
+                RecordingStorageSettings(embedded: true)
             }
-            RecordingStorageSettings()
         }
+    }
+
+    private func storageGroupHeader(_ title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(ModaTheme.ink)
+            Text(detail)
+                .font(.system(size: 11.5))
+                .foregroundStyle(ModaTheme.quiet)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, 10)
+        .padding(.bottom, 2)
     }
 
     private func chooseFolder() {

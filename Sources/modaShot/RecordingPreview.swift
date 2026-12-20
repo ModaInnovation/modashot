@@ -37,6 +37,7 @@ struct ClipTransfer {
                 do {
                     let url = try await file { progress.completedUnitCount = Int64($0 * 100) }
                     progress.completedUnitCount = 100
+                    Studio.shared.markConsumed(clip)
                     done(url, false, nil)
                 } catch { done(nil, false, error) }
             }
@@ -77,11 +78,18 @@ final class RecordingPreview {
         let size = CGSize(width: 290, height: 208)
         let frame = screen.visibleFrame
         let origin = CGPoint(x: settings.onLeft ? frame.minX + 20 : frame.maxX - 20 - size.width, y: frame.minY + 20)
-        let view = RecordingCard(model: model, duration: settings.duration, close: { [weak self] in self?.close() },
+        let view = RecordingCard(
+            model: model,
+            duration: settings.duration,
+            close: { [weak self] in
+                if let clip = self?.model.clip { Studio.shared.markConsumed(clip) }
+                self?.close()
+            },
             edit: { [weak self] in
                 guard let self else { return }
                 Studio.shared.reopen(entry, clipFormat: model.format)
-            })
+            }
+        )
         panel = floatingPanel(view, size: size, origin: origin)
         model.prepare(preview: true)
     }

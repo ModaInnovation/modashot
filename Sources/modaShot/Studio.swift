@@ -127,7 +127,6 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private var recorder: Recorder?
     let recordings: RecordingStore
     let drafts: DraftLibrary
-    private var discardOnQuit = false
     private(set) var previews: [PreviewCard] = []
     private(set) var pins: [PinnedImage] = []
     private(set) var clipPreview: RecordingPreview?
@@ -1057,7 +1056,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     func presentRecording(_ entry: Recent, screen: NSScreen) {
         guard case .recording(let clip) = entry.media else { return }
-        guard settings.defaults.object(forKey: "recordingPreview") as? Bool != false,
+        guard settings.recordingPreview,
             clipPreview?.model.progress == nil else {
             reopen(entry)
             return
@@ -1142,6 +1141,35 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             unsaved.subtract(clip.files)
         } catch { self.error(error) }
     }
+    func markConsumed(_ clip: Clip) {
+        unsaved.subtract(clip.files)
+    }
+    private func autoSaveRecording(_ clip: Clip, screen: NSScreen?) {
+        let folder = settings.folder
+        let base = CaptureName.sanitized(clip.name, fallback: "modaShot")
+        let ext = clip.fileExtension
+        var target = folder.appendingPathComponent(base + "." + ext)
+        var counter = 2
+        while FileManager.default.fileExists(atPath: target.path) {
+            target = folder.appendingPathComponent("\(base) \(counter).\(ext)")
+            counter += 1
+        }
+        savingScreenshots += 1
+        Task {
+            defer { savingScreenshots -= 1 }
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let asset = try await clip.asset()
+                let duration = try await asset.load(.duration)
+                guard duration.isNumeric, duration.seconds > 0 else { return }
+                try await MediaExport.export(clip, from: 0, to: duration.seconds, url: target) { _ in }
+                markExported(clip)
+                if let screen { showScanNotice(tr("已保存 %@", target.lastPathComponent), on: screen) }
+            } catch {
+                reportError(error, category: "recording", event: "auto_save_failed")
+            }
+        }
+    }
     func cleanRecordings() {
         let openFiles = windows.compactMap { $0.clip?.clip.files.first }
         let files = openFiles + Array(unsaved) + Array(transferring.values) + (clipPreview?.model.clip.files ?? [])
@@ -1178,17 +1206,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             error(ShotError(tr("正在写入文件，请完成或取消导出后退出。")))
             return .terminateCancel
         }
-        if !unsaved.isEmpty {
-            let a = NSAlert()
-            a.messageText = tr("还有未导出的录制")
-            a.informativeText = tr("保留后，下次启动可在最近捕捉中继续导出。")
-            a.addButton(withTitle: tr("保留并退出"))
-            a.addButton(withTitle: tr("取消"))
-            a.addButton(withTitle: tr("放弃并退出"))
-            let response = a.runModal()
-            if response == .alertSecondButtonReturn { return .terminateCancel }
-            discardOnQuit = response == .alertThirdButtonReturn
-        }
+        // 未导出录制保留在录制缓存中，下次启动自动恢复，不再阻塞退出。
         if settings.drafts.days > 0 { finishOpenEdits() }
         if drafts.busy {
             Task {
@@ -1201,9 +1219,6 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     func applicationWillTerminate(_ notification: Notification) {
         keys.stop()
-        if discardOnQuit {
-            for folder in Set(unsaved.map { $0.deletingLastPathComponent() }) { try? recordings.remove(folder) }
-        }
         _ = recordings.cleanExported(excluding: [])
         try? FileManager.default.removeItem(at: sessionURL)
     }
@@ -1313,7 +1328,8 @@ extension Studio {
             startWindow == nil, onboardingWindow == nil, settingsWindow == nil, shortcutGuideWindow == nil, feedbackWindow == nil,
             windows.isEmpty, libraryWindow == nil, batchWindow == nil, comparisonWindow == nil,
             privacyWindow == nil else { return }
-        if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
+        guard let app = NSApp else { return }
+        if app.activationPolicy() != .accessory { app.setActivationPolicy(.accessory) }
     }
     func hideOwnWindowsForLiveCapture() {
         startWindow?.close()
@@ -1556,6 +1572,9 @@ extension Studio {
             unsaved.formUnion(clip.files)
             let entry = Recent(media: .recording(clip))
             remember(entry)
+            if settings.autoSaveRecordings {
+                autoSaveRecording(clip, screen: screen)
+            }
             if let screen { presentRecording(entry, screen: screen) }
         }
         if !cancelled, let error { reportError(error, category: "recording", event: "recording_failed") }
