@@ -39,8 +39,8 @@ jobs:
       keychain_base64_secret: MODASHOT_KEYCHAIN_BASE64
       keychain_password_secret: MODASHOT_KEYCHAIN_PASSWORD
       sparkle_private_key_secret: SPARKLE_PRIVATE_KEY
-      # 待在 macos-release 环境补配正式签名证书 SHA-256 指纹后改为 true
-      require_signing_cert_sha256: false
+      signing_cert_sha256: '1C:19:0B:E8:9E:4A:6E:CE:3A:2C:28:EE:E6:17:7B:B4:4D:3A:04:95:00:D5:78:D3:F4:71:D1:AB:A8:48:FA:05'
+      require_signing_cert_sha256: true
       infra_ref: 31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     secrets: inherit
 
