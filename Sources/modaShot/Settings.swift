@@ -281,6 +281,14 @@ final class ScreenshotSettings: ObservableObject {
         self.soundDirectory = soundDirectory
         let imported = CaptureTone.custom(in: soundDirectory)
         customSounds = imported
+        if defaults.object(forKey: "hasCompletedOnboarding") == nil {
+            let isExistingUser = defaults.integer(forKey: Self.defaultsSchemaVersionKey) > 0
+                || defaults.object(forKey: "screenshotWorkflow") != nil
+                || defaults.object(forKey: GlobalKeys.storageKey) != nil
+            if isExistingUser {
+                defaults.set(true, forKey: "hasCompletedOnboarding")
+            }
+        }
         hasCompletedOnboarding = defaults.bool(forKey: "hasCompletedOnboarding")
         windowShadow = defaults.object(forKey: "windowShadow") as? Bool ?? true
         windowClear = defaults.object(forKey: "windowClear") as? Bool ?? true

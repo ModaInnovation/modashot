@@ -183,7 +183,7 @@ final class SelectionSession: ObservableObject {
             if filterChanged || oldValue.scroll != shot.scroll || windowCaptureChanged {
                 if oldValue.scroll == nil && shot.scroll != nil { onLiveCapture?() }
                 clearWindowFrames()
-                if windowCaptureChanged, let hovered = active?.hovered { prepareWindowFrame(for: hovered) }
+                if windowCaptureChanged, !suppressWindowFrameRefresh, let hovered = active?.hovered { prepareWindowFrame(for: hovered) }
                 refreshFrames(invalidate: filterChanged)
             }
         }
@@ -335,6 +335,7 @@ final class SelectionSession: ObservableObject {
     // 窗口模式按窗口 ID 缓存独立窗口帧，保留透明／阴影导出语义。
     // 切换悬停窗口时取消前一个任务，避免确认消费其他窗口或过期帧。
     private var windowFrames: [CGWindowID: Task<CGImage?, Never>] = [:]
+    private var suppressWindowFrameRefresh = false
     private var refresh: Task<Void, Never>?
     var freezes: Bool { (freezeScreen || shot.isPrivate) && mode == .shot && delay == 0 && shot.scroll == nil }
     private var panels: [SelectionPanel] = []
@@ -717,6 +718,27 @@ final class SelectionSession: ObservableObject {
         active?.needsDisplay = true
     }
 
+    static func resolveWindowFrame(
+        cached: Task<CGImage?, Never>?,
+        shadowOverridden: Bool
+    ) -> Task<CGImage?, Never>? {
+        if shadowOverridden {
+            cached?.cancel()
+            return nil
+        }
+        return cached
+    }
+
+    func resolveWindowFrameTask(
+        for windowID: CGWindowID,
+        shadowOverridden: Bool
+    ) -> Task<CGImage?, Never>? {
+        Self.resolveWindowFrame(
+            cached: windowFrames.removeValue(forKey: windowID),
+            shadowOverridden: shadowOverridden
+        )
+    }
+
     func confirm(action: ScreenshotAction? = nil, command: SelectionCommand? = nil, windowShadow: Bool? = nil) {
         let allowsOverride = (reviewing && !shot.isPrivate) || canQuickWindowAction
         guard let view = active, !closed,
@@ -728,7 +750,12 @@ final class SelectionSession: ObservableObject {
             }
             return
         }
-        if let windowShadow { shot.windowShadow = windowShadow }
+        let shadowOverridden = windowShadow != nil && windowShadow != shot.windowShadow
+        if let windowShadow {
+            suppressWindowFrameRefresh = true
+            shot.windowShadow = windowShadow
+            suppressWindowFrameRefresh = false
+        }
         if multiArea {
             guard command == nil, action == nil, canInspect else { return }
             if hasArea { collect() }
@@ -750,12 +777,11 @@ final class SelectionSession: ObservableObject {
             }
             let frozen = frame(for: view.display)
             let filter = frozen == nil ? SCContentFilter(desktopIndependentWindow: window) : displayFilter(view.display)
-            let triggerWindowFrame = windowFrames[window.windowID]
+            let triggerWindowFrame = resolveWindowFrameTask(for: window.windowID, shadowOverridden: shadowOverridden)
             let globalRect = cocoaRect(for: window.frame, on: view.screen, display: view.display)
             let source = CaptureSource(
                 filter: filter, region: nil, frozen: frozen, windowFrame: triggerWindowFrame,
                 windowBounds: view.selection, window: window, screenRect: globalRect)
-            windowFrames.removeValue(forKey: window.windowID)
             close(source: source)
         } else {
             if scope == .area && (view.selection.width < 4 || view.selection.height < 4) {
@@ -851,6 +877,7 @@ final class SelectionView: NSView {
                 window?.invalidateCursorRects(for: self)
             }
         let v = NSHostingView(rootView: controls.appLocale())
+        v.appearance = NSAppearance(named: .darkAqua)
         v.sizingOptions = []
         v.setFrameSize(v.fittingSize)
         v.isHidden = true

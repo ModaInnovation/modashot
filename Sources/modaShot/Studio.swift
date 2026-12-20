@@ -772,6 +772,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             return
         }
         if let window = notification.object as? OnboardingWindow, window === onboardingWindow {
+            permissionMonitor.stopPolling(for: .screenCapture)
+            window.contentView = nil
             onboardingWindow = nil
             return
         }
@@ -1449,7 +1451,8 @@ extension Studio {
                 .foregroundStyle(Color.white.opacity(0.95))
                 .environment(\.colorScheme, .dark),
             size: CGSize(width: width, height: 38),
-            origin: CGPoint(x: frame.midX - width / 2, y: frame.minY + 42)
+            origin: CGPoint(x: frame.midX - width / 2, y: frame.minY + 42),
+            darkHUD: true
         )
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
         panel.ignoresMouseEvents = true

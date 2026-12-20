@@ -5,7 +5,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor
-func floatingPanel<Content: View>(_ content: Content, size: CGSize, origin: CGPoint) -> NSPanel {
+func floatingPanel<Content: View>(_ content: Content, size: CGSize, origin: CGPoint, darkHUD: Bool = false) -> NSPanel {
     let panel = NSPanel(
         contentRect: CGRect(origin: origin, size: size), styleMask: [.borderless, .nonactivatingPanel],
         backing: .buffered, defer: false)
@@ -17,7 +17,13 @@ func floatingPanel<Content: View>(_ content: Content, size: CGSize, origin: CGPo
     panel.level = .floating
     panel.isMovableByWindowBackground = true
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    if darkHUD {
+        panel.appearance = NSAppearance(named: .darkAqua)
+    }
     let view = NSHostingView(rootView: content.appLocale())
+    if darkHUD {
+        view.appearance = NSAppearance(named: .darkAqua)
+    }
     view.sizingOptions = []
     panel.contentView = view
     panel.setFrame(CGRect(origin: origin, size: size), display: true)
@@ -92,7 +98,7 @@ final class Recorder: ObservableObject {
         let visible = screen.visibleFrame
         let width: CGFloat = mode == .gif ? 388 : 554
         let origin = CGPoint(x: visible.midX - width / 2, y: visible.minY + 28)
-        panel = floatingPanel(RecordBar(recorder: self), size: CGSize(width: width, height: 86), origin: origin)
+        panel = floatingPanel(RecordBar(recorder: self), size: CGSize(width: width, height: 86), origin: origin, darkHUD: true)
         resume()
     }
     private func resume() {

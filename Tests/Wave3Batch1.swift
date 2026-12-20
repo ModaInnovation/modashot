@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ModaAppCore
 import Testing
 @testable import modaShot
 
@@ -102,6 +103,74 @@ struct Wave3Batch1Tests {
         #expect(clamped.height <= visible.height)
         #expect(abs(clamped.width - 1440) < 0.01)
         #expect(abs(clamped.height - 450) < 0.01)
+
+        // Shadowed window capture: logical larger than screenRect centers on screenRect without shrinking.
+        let windowRect = CGRect(x: 200, y: 150, width: 500, height: 400)
+        let shadowed = PinnedImage.initialFrame(
+            imageSize: CGSize(width: 1120, height: 920), // 560x460 logical @2x (+60pt shadow margin)
+            backingScale: 2,
+            visibleFrame: visible,
+            screenRect: windowRect
+        )
+        #expect(shadowed.size == CGSize(width: 560, height: 460))
+        #expect(shadowed.midX == windowRect.midX)
+        #expect(shadowed.midY == windowRect.midY)
+    }
+
+    @Test("Legacy user config migrates hasCompletedOnboarding to true")
+    @MainActor func legacyOnboardingMigration() throws {
+        // 1. defaultsSchemaVersion > 0
+        let suite1 = "com.modashot.wave3.legacy1.\(UUID().uuidString)"
+        let d1 = try #require(UserDefaults(suiteName: suite1))
+        defer { d1.removePersistentDomain(forName: suite1) }
+        d1.set(1, forKey: ScreenshotSettings.defaultsSchemaVersionKey)
+        #expect(ScreenshotSettings(defaults: d1).hasCompletedOnboarding == true)
+
+        // 2. screenshotWorkflow present
+        let suite2 = "com.modashot.wave3.legacy2.\(UUID().uuidString)"
+        let d2 = try #require(UserDefaults(suiteName: suite2))
+        defer { d2.removePersistentDomain(forName: suite2) }
+        d2.set(try JSONEncoder().encode(ScreenshotAction.clipboard), forKey: "screenshotWorkflow")
+        #expect(ScreenshotSettings(defaults: d2).hasCompletedOnboarding == true)
+
+        // 3. globalShortcuts present
+        let suite3 = "com.modashot.wave3.legacy3.\(UUID().uuidString)"
+        let d3 = try #require(UserDefaults(suiteName: suite3))
+        defer { d3.removePersistentDomain(forName: suite3) }
+        d3.set(try JSONEncoder().encode(GlobalKeys.standard), forKey: GlobalKeys.storageKey)
+        #expect(ScreenshotSettings(defaults: d3).hasCompletedOnboarding == true)
+
+        // 4. Explicit false is preserved
+        let suite4 = "com.modashot.wave3.legacy4.\(UUID().uuidString)"
+        let d4 = try #require(UserDefaults(suiteName: suite4))
+        defer { d4.removePersistentDomain(forName: suite4) }
+        d4.set(2, forKey: ScreenshotSettings.defaultsSchemaVersionKey)
+        d4.set(false, forKey: "hasCompletedOnboarding")
+        #expect(ScreenshotSettings(defaults: d4).hasCompletedOnboarding == false)
+    }
+
+    @Test("Window shadow override skips and cancels cached windowFrame")
+    @MainActor func windowShadowOverrideSkipsCache() {
+        let cachedTask = Task<CGImage?, Never> {
+            try? await Task.sleep(for: .seconds(10))
+            return nil
+        }
+        let overridden = SelectionSession.resolveWindowFrame(cached: cachedTask, shadowOverridden: true)
+        #expect(overridden == nil)
+        #expect(cachedTask.isCancelled)
+
+        let keptTask = Task<CGImage?, Never> { nil }
+        let kept = SelectionSession.resolveWindowFrame(cached: keptTask, shadowOverridden: false)
+        #expect(kept != nil)
+        #expect(!keptTask.isCancelled)
+    }
+
+    @Test("English localization contains Application entry")
+    func applicationEnglishLocalization() throws {
+        let previous = ModaLocale.shared.preference
+        defer { ModaLocale.shared.preference = previous }
+        ModaLocale.shared.preference = .english
+        #expect(tr("应用") == "Application")
     }
 
     @Test("Studio tracks and clears pinned images")

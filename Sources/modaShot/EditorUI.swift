@@ -102,6 +102,7 @@ struct ToolButton: View {
     let perform: () -> Void
     @ViewState private var hover = false
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Button(action: perform) {
@@ -115,10 +116,10 @@ struct ToolButton: View {
                 }
             }
             .frame(width: 35, height: 35).contentShape(Circle())
-            .foregroundStyle(active ? Color.white : Theme.ink)
+            .foregroundStyle(active ? Color.white : (colorScheme == .dark ? Color.white.opacity(0.92) : Theme.ink))
             .opacity(enabled ? 1 : 0.33)
             .background(
-                active ? Theme.accent : Color.primary.opacity(hover && enabled ? 0.07 : 0),
+                active ? Theme.accent : (colorScheme == .dark ? Color.white.opacity(hover && enabled ? 0.12 : 0) : Color.primary.opacity(hover && enabled ? 0.07 : 0)),
                 in: Circle())
         }.buttonStyle(.plain).help(title).accessibilityLabel(title)
             .accessibilityAddTraits(active ? .isSelected : [])

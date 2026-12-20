@@ -674,6 +674,7 @@
 "完成后直接试截一张" = "Take a test screenshot when finished";
 "更多选项（捕捉方案、快速启动器、外观）可随时在菜单栏或设置中打开。" = "More options (Capture Plans, Quick Launcher, Appearance) are always available from the menu bar or Settings.";
 "外观、语言和登录启动行为。" = "Appearance, language, and login launch behavior.";
+"应用" = "Application";
 "复制　⌘C" = "Copy  ⌘C";
 "保存　⌘S" = "Save  ⌘S";
 "OCR 识别文字" = "OCR Recognize Text";

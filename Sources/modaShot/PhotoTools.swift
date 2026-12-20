@@ -162,10 +162,16 @@ final class PinnedImage: ObservableObject {
         let targetSize: CGSize
         var origin: CGPoint
         if let screenRect, screenRect.width >= 1, screenRect.height >= 1 {
-            // 来自选区截屏时直接按原选区坐标 1:1 原位钉图，仅在超出屏幕可用范围时等比约束。
-            let fit = min(1, visibleFrame.width / screenRect.width, visibleFrame.height / screenRect.height)
-            targetSize = CGSize(width: screenRect.width * fit, height: screenRect.height * fit)
-            origin = screenRect.origin
+            // 带阴影窗口图的 logical 尺寸通常大于窗口 frame（含透明阴影边距），超出容差时按 logical 居中定位避免缩小留白。
+            let sizeDiff = max(abs(logical.width - screenRect.width), abs(logical.height - screenRect.height))
+            let preferredSize = sizeDiff > 2 ? logical : screenRect.size
+            let fit = min(1, visibleFrame.width / preferredSize.width, visibleFrame.height / preferredSize.height)
+            targetSize = CGSize(width: preferredSize.width * fit, height: preferredSize.height * fit)
+            if sizeDiff > 2 {
+                origin = CGPoint(x: screenRect.midX - targetSize.width / 2, y: screenRect.midY - targetSize.height / 2)
+            } else {
+                origin = screenRect.origin
+            }
         } else {
             // 无选区来源时以 1:1 逻辑尺寸居中展示，仅在超过可用屏幕时等比缩小。
             let fit = min(1, visibleFrame.width / logical.width, visibleFrame.height / logical.height)
