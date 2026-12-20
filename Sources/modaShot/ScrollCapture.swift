@@ -519,7 +519,7 @@ final class ScrollCapture: ObservableObject {
         }
         let origin = ScrollOverlayLayout.controlOrigin(
             barSize: size, region: source.region, axis: axis, screenFrame: screen.frame, visibleFrame: screen.visibleFrame)
-        let bar = floatingPanel(ScrollControls(session: self), size: size, origin: origin)
+        let bar = floatingPanel(ScrollControls(session: self), size: size, origin: origin, darkHUD: true)
         bar.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         bar.animationBehavior = .none
         controlPanel = bar
@@ -605,7 +605,7 @@ struct ScrollControls: View {
                     .scaledToFill()
                     .frame(width: 52, height: 52, alignment: previewAlignment)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.rule, lineWidth: 0.75))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.16), lineWidth: 0.75))
             }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
@@ -632,9 +632,9 @@ struct ScrollControls: View {
             }.primaryAction(Theme.accent).disabled(!session.ready || session.edit != nil)
                 .help(tr("完成　↩"))
         }.padding(.horizontal, 10).padding(.vertical, 8)
-            .solidFloatingSurface(RoundedRectangle(cornerRadius: 20))
-            .foregroundStyle(Theme.ink)
+            .darkHUDSurface(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .foregroundStyle(Color.white.opacity(0.95))
             .environment(\.appearsActive, true)
-            .preferredColorScheme(.light)
+            .environment(\.colorScheme, .dark)
     }
 }

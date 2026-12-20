@@ -240,6 +240,9 @@ final class ScreenshotSettings: ObservableObject {
         sound.play()
     }
     @Published var includeCursor: Bool { didSet { defaults.set(includeCursor, forKey: "shotCursor") } }
+    @Published var hasCompletedOnboarding: Bool {
+        didSet { defaults.set(hasCompletedOnboarding, forKey: "hasCompletedOnboarding") }
+    }
     @Published var windowShadow: Bool { didSet { defaults.set(windowShadow, forKey: "windowShadow") } }
     @Published var windowClear: Bool { didSet { defaults.set(windowClear, forKey: "windowClear") } }
     @Published var firstTool: DrawingTool { didSet { defaults.set(firstTool.key, forKey: "firstTool") } }
@@ -278,7 +281,16 @@ final class ScreenshotSettings: ObservableObject {
         self.soundDirectory = soundDirectory
         let imported = CaptureTone.custom(in: soundDirectory)
         customSounds = imported
-        windowShadow = defaults.bool(forKey: "windowShadow")
+        if defaults.object(forKey: "hasCompletedOnboarding") == nil {
+            let isExistingUser = defaults.integer(forKey: Self.defaultsSchemaVersionKey) > 0
+                || defaults.object(forKey: "screenshotWorkflow") != nil
+                || defaults.object(forKey: GlobalKeys.storageKey) != nil
+            if isExistingUser {
+                defaults.set(true, forKey: "hasCompletedOnboarding")
+            }
+        }
+        hasCompletedOnboarding = defaults.bool(forKey: "hasCompletedOnboarding")
+        windowShadow = defaults.object(forKey: "windowShadow") as? Bool ?? true
         windowClear = defaults.object(forKey: "windowClear") as? Bool ?? true
         folders = defaults.dictionary(forKey: "workflowFolders") as? [String: String] ?? [:]
         plans = defaults.data(forKey: "capturePlans").flatMap {
@@ -315,13 +327,13 @@ final class ScreenshotSettings: ObservableObject {
             load("screenshotWorkflow") ?? previous[defaults.string(forKey: "screenshotAction") ?? ""] ?? .copyAndPreview
         action = saved
         custom = ScreenshotAction.presets.contains(saved) ? load("customWorkflow") : saved
-        folder = defaults.url(forKey: "screenshotFolder") ?? URL.picturesDirectory
+        folder = defaults.url(forKey: "screenshotFolder") ?? URL.desktopDirectory
         format = ScreenshotFormat(rawValue: defaults.string(forKey: "screenshotFormat") ?? "") ?? .png
         onLeft = defaults.bool(forKey: "previewOnLeft")
         let seconds = defaults.object(forKey: "previewSeconds") as? Int ?? 10
         duration = Self.durations.contains(seconds) ? seconds : 10
         alwaysShowTools = defaults.bool(forKey: "previewTools")
-        dismissAfterAction = defaults.bool(forKey: "previewDismiss")
+        dismissAfterAction = defaults.object(forKey: "previewDismiss") as? Bool ?? true
         instantShot = defaults.object(forKey: "instantShot") as? Bool ?? false
         freezeScreen = defaults.object(forKey: "freezeScreen") as? Bool ?? true
         privateKeywords = defaults.string(forKey: "privateKeywords") ?? ""
@@ -416,7 +428,9 @@ struct GeneralPreferences: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            ModaSettingsSection(tr("应用"), subtitle: tr("语言和登录启动行为。")) {
+            ModaSettingsSection(tr("应用"), subtitle: tr("外观、语言和登录启动行为。")) {
+                ModaAppearanceRow(preference: .shared, locale: .shared, symbol: "circle.lefthalf.filled")
+                ModaSettingsDivider()
                 ModaSettingRow(tr("语言"), "globe") {
                     Picker(tr("语言"), selection: $appLocale.preference) {
                         Text(tr("跟随系统")).tag(ModaLanguage.system)

@@ -5,7 +5,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor
-func floatingPanel<Content: View>(_ content: Content, size: CGSize, origin: CGPoint) -> NSPanel {
+func floatingPanel<Content: View>(_ content: Content, size: CGSize, origin: CGPoint, darkHUD: Bool = false) -> NSPanel {
     let panel = NSPanel(
         contentRect: CGRect(origin: origin, size: size), styleMask: [.borderless, .nonactivatingPanel],
         backing: .buffered, defer: false)
@@ -17,7 +17,13 @@ func floatingPanel<Content: View>(_ content: Content, size: CGSize, origin: CGPo
     panel.level = .floating
     panel.isMovableByWindowBackground = true
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-    let view = NSHostingView(rootView: content.appLocale().preferredColorScheme(.light))
+    if darkHUD {
+        panel.appearance = NSAppearance(named: .darkAqua)
+    }
+    let view = NSHostingView(rootView: content.appLocale())
+    if darkHUD {
+        view.appearance = NSAppearance(named: .darkAqua)
+    }
     view.sizingOptions = []
     panel.contentView = view
     panel.setFrame(CGRect(origin: origin, size: size), display: true)
@@ -92,7 +98,7 @@ final class Recorder: ObservableObject {
         let visible = screen.visibleFrame
         let width: CGFloat = mode == .gif ? 388 : 554
         let origin = CGPoint(x: visible.midX - width / 2, y: visible.minY + 28)
-        panel = floatingPanel(RecordBar(recorder: self), size: CGSize(width: width, height: 86), origin: origin)
+        panel = floatingPanel(RecordBar(recorder: self), size: CGSize(width: width, height: 86), origin: origin, darkHUD: true)
         resume()
     }
     private func resume() {
@@ -371,12 +377,18 @@ struct RecordBar: View {
                 Label(tr("停止"), systemImage: "stop.fill")
             }.primaryAction(.red).disabled(recorder.changing).help(tr("停止　") + Studio.shared.keys.hint(.stop))
         }.padding(.leading, 20).padding(.trailing, 10).frame(maxWidth: .infinity).frame(height: 56)
-            .floatingSurface(Capsule()).environment(\.appearsActive, true)
+            .darkHUDSurface(Capsule())
+            .foregroundStyle(Color.white.opacity(0.95))
+            .environment(\.appearsActive, true)
+            .environment(\.colorScheme, .dark)
             .frame(maxHeight: .infinity, alignment: .bottom)
             .overlay(alignment: .top) {
                 if !recorder.warning.isEmpty {
                     Label(recorder.warning, systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout).lineLimit(1).padding(.horizontal, 12).padding(.vertical, 4).floatingSurface(Capsule())
+                        .font(.callout).lineLimit(1).padding(.horizontal, 12).padding(.vertical, 4)
+                        .darkHUDSurface(Capsule())
+                        .foregroundStyle(Color.white.opacity(0.95))
+                        .environment(\.colorScheme, .dark)
                 }
             }
     }
@@ -655,7 +667,6 @@ struct ClipView: View {
                 Text(model.note).lineLimit(2).padding(14).floatingSurface(Capsule()).padding(.bottom, 118)
                     .allowsHitTesting(false)
             }
-        }.background(Color(nsColor: Theme.workspace).ignoresSafeArea()).tint(Theme.accent).preferredColorScheme(
-            .light)
+        }.background(Color(nsColor: Theme.workspace).ignoresSafeArea()).tint(Theme.accent)
     }
 }

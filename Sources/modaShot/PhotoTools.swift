@@ -100,7 +100,7 @@ extension EditorModel {
             defer { busy = false }
             do {
                 let image = try await Task.detached(priority: .userInitiated) { try snapshot.render() }.value
-                if let screen = canvas?.window?.screen { PinnedImage(image: image).show(screen) }
+                if let screen = canvas?.window?.screen { Studio.shared.showPin(image, on: screen) }
             } catch { Studio.shared.error(error) }
         }
     }
@@ -131,13 +131,14 @@ final class PinnedImage: ObservableObject {
     private var feedbackTask: Task<Void, Never>?
     var pasteboard: NSPasteboard = .general
     var chooseDestination: (String, UTType) -> ExportDestination? = ExportDestination.choose
+    var onClose: (() -> Void)?
     @Published private(set) var notice = ""
     @Published private(set) var working = false
     @Published var zoom: CGFloat = 1 {
         didSet {
             guard let panel, base.width > 0, base.height > 0, let bounds = panel.screen?.visibleFrame else { return }
             let factor = min(zoom, bounds.width / base.width, bounds.height / base.height)
-            let size = CGSize(width: max(210, base.width * factor), height: max(70, base.height * factor))
+            let size = CGSize(width: max(24, base.width * factor), height: max(24, base.height * factor))
             var frame = CGRect(origin: panel.frame.origin, size: size)
             frame.origin.x = max(bounds.minX, min(frame.minX, bounds.maxX - frame.width))
             frame.origin.y = max(bounds.minY, min(frame.minY, bounds.maxY - frame.height))
@@ -146,6 +147,41 @@ final class PinnedImage: ObservableObject {
     }
     @Published var opacity: CGFloat = 1 { didSet { panel?.alphaValue = opacity } }
     init(image: CGImage) { self.image = image }
+
+    static func initialFrame(
+        imageSize: CGSize,
+        backingScale: CGFloat,
+        visibleFrame: CGRect,
+        screenRect: CGRect? = nil
+    ) -> CGRect {
+        let scale = max(1, backingScale)
+        let logical = CGSize(
+            width: max(1, imageSize.width / scale),
+            height: max(1, imageSize.height / scale)
+        )
+        let targetSize: CGSize
+        var origin: CGPoint
+        if let screenRect, screenRect.width >= 1, screenRect.height >= 1 {
+            // 带阴影窗口图的 logical 尺寸通常大于窗口 frame（含透明阴影边距），超出容差时按 logical 居中定位避免缩小留白。
+            let sizeDiff = max(abs(logical.width - screenRect.width), abs(logical.height - screenRect.height))
+            let preferredSize = sizeDiff > 2 ? logical : screenRect.size
+            let fit = min(1, visibleFrame.width / preferredSize.width, visibleFrame.height / preferredSize.height)
+            targetSize = CGSize(width: preferredSize.width * fit, height: preferredSize.height * fit)
+            if sizeDiff > 2 {
+                origin = CGPoint(x: screenRect.midX - targetSize.width / 2, y: screenRect.midY - targetSize.height / 2)
+            } else {
+                origin = screenRect.origin
+            }
+        } else {
+            // 无选区来源时以 1:1 逻辑尺寸居中展示，仅在超过可用屏幕时等比缩小。
+            let fit = min(1, visibleFrame.width / logical.width, visibleFrame.height / logical.height)
+            targetSize = CGSize(width: logical.width * fit, height: logical.height * fit)
+            origin = CGPoint(x: visibleFrame.midX - targetSize.width / 2, y: visibleFrame.midY - targetSize.height / 2)
+        }
+        origin.x = max(visibleFrame.minX, min(origin.x, visibleFrame.maxX - targetSize.width))
+        origin.y = max(visibleFrame.minY, min(origin.y, visibleFrame.maxY - targetSize.height))
+        return CGRect(origin: origin, size: targetSize)
+    }
     func setZoom(_ value: CGFloat) { zoom = min(Self.maxZoom, max(Self.minZoom, value)) }
     func zoomIn() { setZoom(zoom * 1.2) }
     func zoomOut() { setZoom(zoom / 1.2) }
@@ -216,15 +252,42 @@ final class PinnedImage: ObservableObject {
         if code == kVK_ANSI_0 || code == kVK_ANSI_Keypad0 || key == "0" { resetZoom(); return true }
         return false
     }
-    func show(_ screen: NSScreen) {
-        let frame = screen.visibleFrame
-        let scale = min(
-            0.5 * frame.width / CGFloat(image.width), 0.5 * frame.height / CGFloat(image.height),
-            1 / screen.backingScaleFactor)
-        base = CGSize(width: max(210, CGFloat(image.width) * scale), height: max(70, CGFloat(image.height) * scale))
-        let origin = CGPoint(x: frame.midX - base.width / 2, y: frame.midY - base.height / 2)
+    func ocrText(pasteboard: NSPasteboard? = nil) {
+        guard !working else { return }
+        working = true
+        let image = image
+        let request = ClipboardRequest(pasteboard ?? self.pasteboard)
+        Task {
+            defer { working = false }
+            do {
+                let text = try await Task.detached(priority: .userInitiated) {
+                    try TextScan.content(image, qr: false)
+                }.value
+                guard !text.isEmpty else {
+                    notify(tr("未识别到内容"))
+                    return
+                }
+                try request.write([text as NSString])
+                notify(tr("已复制到剪贴板"))
+            } catch is CancellationError { return }
+            catch { Studio.shared.error(error) }
+        }
+    }
+    func editInEditor() {
+        let scale = panel?.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+        Studio.shared.addImage(image, name: Studio.shared.settings.fileName(tr("置顶图片")), scale: scale)
+        close()
+    }
+    func show(_ screen: NSScreen, screenRect: CGRect? = nil) {
+        let targetFrame = Self.initialFrame(
+            imageSize: CGSize(width: image.width, height: image.height),
+            backingScale: screen.backingScaleFactor,
+            visibleFrame: screen.visibleFrame,
+            screenRect: screenRect
+        )
+        base = targetFrame.size
         let panel = PinPanel(
-            contentRect: CGRect(origin: origin, size: base), styleMask: [.borderless],
+            contentRect: targetFrame, styleMask: [.borderless],
             backing: .buffered, defer: false)
         panel.pin = self
         panel.title = tr("置顶图片")
@@ -236,19 +299,25 @@ final class PinnedImage: ObservableObject {
         panel.level = .floating
         panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        let view = NSHostingView(rootView: PinView(pin: self).appLocale().preferredColorScheme(.light))
+        let view = NSHostingView(rootView: PinView(pin: self).appLocale())
         view.sizingOptions = []
         panel.contentView = view
-        panel.setFrame(CGRect(origin: origin, size: base), display: true)
+        panel.setFrame(targetFrame, display: true)
         panel.orderFrontRegardless()
         self.panel = panel
+        Studio.shared.registerPin(self)
     }
     func close() {
+        guard panel != nil || onClose != nil else { return }
         feedbackTask?.cancel()
         panel?.pin = nil
         panel?.contentView = nil
         panel?.close()
         panel = nil
+        let callback = onClose
+        onClose = nil
+        callback?()
+        Studio.shared.unregisterPin(self)
     }
 }
 
@@ -322,26 +391,73 @@ struct PinView: View {
     @ObservedObject var pin: PinnedImage
     @ViewState private var hover = false
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         Image(decorative: pin.image, scale: 1).resizable().scaledToFit()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.white).clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(shape)
+            .overlay(
+                shape.strokeBorder(hover ? Theme.accent : Color.black.opacity(0.28), lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .overlay(
+                shape.inset(by: 1).strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
             .overlay { PinGestures(pin: pin) }
+            .contextMenu { pinMenu }
             .overlay(alignment: .top) {
                 if !pin.notice.isEmpty {
                     Label(pin.notice, systemImage: "checkmark.circle.fill").lineLimit(1).font(.callout.weight(.medium))
-                        .padding(.horizontal, 14).padding(.vertical, 7).floatingSurface(Capsule()).padding(8)
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .darkHUDSurface(Capsule())
+                        .foregroundStyle(Color.white.opacity(0.95))
+                        .environment(\.colorScheme, .dark)
+                        .padding(8)
                         .allowsHitTesting(false)
                 }
             }
             .overlay(alignment: .bottom) {
                 if hover {
-                    HStack(spacing: 5) {
-                        ToolButton(symbol: "minus.magnifyingglass", title: tr("缩小")) { pin.zoomOut() }
-                        ToolButton(symbol: "plus.magnifyingglass", title: tr("放大")) { pin.zoomIn() }
-                        Slider(value: $pin.opacity, in: 0.25...1).frame(width: 60).help(tr("透明度"))
-                        ToolButton(symbol: "xmark", title: tr("取消置顶")) { pin.close() }
-                    }.padding(4).floatingSurface(Capsule()).padding(6)
+                    HStack(spacing: 3) {
+                        pinBarButton("square.on.square", tr("复制　⌘C")) { pin.copyImage() }
+                        pinBarButton("square.and.arrow.down", tr("保存　⌘S")) { pin.saveImage() }
+                        pinBarButton("text.viewfinder", tr("OCR 识别文字")) { pin.ocrText() }
+                        pinBarButton("pencil", tr("在编辑器中标注")) { pin.editInEditor() }
+                        Divider().frame(height: 14).opacity(0.35)
+                        pinBarButton("minus.magnifyingglass", tr("缩小")) { pin.zoomOut() }
+                        pinBarButton("plus.magnifyingglass", tr("放大")) { pin.zoomIn() }
+                        pinBarButton("1.magnifyingglass", tr("恢复 100% 尺寸")) { pin.resetZoom() }
+                        Slider(value: $pin.opacity, in: 0.25...1).frame(width: 48).help(tr("透明度"))
+                        pinBarButton("xmark", tr("取消置顶")) { pin.close() }
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 4)
+                    .darkHUDSurface(Capsule())
+                    .foregroundStyle(Color.white.opacity(0.95))
+                    .environment(\.colorScheme, .dark)
+                    .padding(6)
                 }
             }.onHover { hover = $0 }
+    }
+
+    private func pinBarButton(_ symbol: String, _ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .medium))
+                .frame(width: 24, height: 24).contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+    }
+
+    @ViewBuilder private var pinMenu: some View {
+        Button(tr("复制　⌘C")) { pin.copyImage() }
+        Button(tr("保存　⌘S")) { pin.saveImage() }
+        Button(tr("OCR 识别文字")) { pin.ocrText() }
+        Button(tr("在编辑器中标注")) { pin.editInEditor() }
+        Divider()
+        Button(tr("恢复 100% 尺寸")) { pin.resetZoom() }
+        Divider()
+        Button(tr("关闭")) { pin.close() }
+        Button(tr("关闭全部贴图")) { Studio.shared.closePins() }
     }
 }

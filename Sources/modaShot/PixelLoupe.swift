@@ -48,11 +48,17 @@ final class PixelLoupe: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let sample, let context = NSGraphicsContext.current?.cgContext else { return }
-        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 15, yRadius: 15)
-        NSColor.white.setFill()
+        let outerRect = bounds.insetBy(dx: 1, dy: 1)
+        let shape = NSBezierPath(roundedRect: outerRect, xRadius: 15, yRadius: 15)
+        NSColor(srgbRed: 28.0 / 255.0, green: 30.0 / 255.0, blue: 36.0 / 255.0, alpha: 0.88).setFill()
         shape.fill()
-        NSColor.black.withAlphaComponent(0.2).setStroke()
+        NSColor.black.withAlphaComponent(0.35).setStroke()
+        shape.lineWidth = 1
         shape.stroke()
+        let innerShape = NSBezierPath(roundedRect: outerRect.insetBy(dx: 1, dy: 1), xRadius: 14, yRadius: 14)
+        NSColor.white.withAlphaComponent(0.14).setStroke()
+        innerShape.lineWidth = 1
+        innerShape.stroke()
         let cell: CGFloat = 10
         let origin = CGPoint(x: 6, y: 6)
         context.saveGState()
@@ -68,7 +74,8 @@ final class PixelLoupe: NSView {
         context.setStrokeColor(NSColor.white.cgColor)
         context.stroke(target, width: 1)
         let label = NSAttributedString(string: "C  " + sample.hex + "   ⇧C  RGB", attributes: [
-            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor(hex: 0x232a36)])
+            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: NSColor(srgbRed: 0.95, green: 0.96, blue: 0.98, alpha: 1.0)])
         label.draw(at: CGPoint(x: (bounds.width - label.size().width) / 2, y: 164))
     }
 }

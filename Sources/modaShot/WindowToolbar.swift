@@ -174,11 +174,6 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
                 action.state = editor?.format == format ? .on : .off
                 menu.addItem(action)
             }
-            menu.addItem(.separator())
-            menu.addItem(MenuAction(tr("生成 Markdown 问题报告…"), "doc.text") { [weak self] in
-                self?.editor?.canvas?.finishEditing()
-                self?.editor?.reporting = true
-            })
         case .photoTools:
             guard let editor else { return }
             menu.addItem(MenuAction(tr("遮挡手机号与邮箱"), "eye.slash") { editor.scan(redact: true) })

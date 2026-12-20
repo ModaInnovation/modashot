@@ -50,22 +50,25 @@ func drawSelection(_ box: CGRect, within mask: CGRect? = nil, knob: CGFloat = 7,
         let p = NSBezierPath(rect: mask)
         p.appendRect(box)
         p.windingRule = .evenOdd
-        NSColor(calibratedRed: 0.10, green: 0.17, blue: 0.28, alpha: 0.32).setFill()
+        NSColor(calibratedRed: 0.08, green: 0.10, blue: 0.14, alpha: 0.42).setFill()
         p.fill()
     }
     guard box.width > 0 && box.height > 0 else { return }
-    let border = NSBezierPath(rect: box)
-    NSColor.white.setStroke()
-    border.lineWidth = 3
-    border.stroke()
-    Theme.tint.setStroke()
-    border.lineWidth = 1.5
-    border.stroke()
+    // 1px 黑外框 + 1px 白内框，确保纯黑终端和纯白网页上选区边界均一眼清晰。
+    let outerBorder = NSBezierPath(rect: box.insetBy(dx: -0.5, dy: -0.5))
+    NSColor.black.withAlphaComponent(0.78).setStroke()
+    outerBorder.lineWidth = 1
+    outerBorder.stroke()
+    let innerBorder = NSBezierPath(rect: box.insetBy(dx: 0.5, dy: 0.5))
+    NSColor.white.withAlphaComponent(0.95).setStroke()
+    innerBorder.lineWidth = 1
+    innerBorder.stroke()
     for (i, p) in box.handles.enumerated() where !selected || i % 2 == 0 {
         let r = CGRect(x: p.x - knob / 2, y: p.y - knob / 2, width: knob, height: knob)
         let handle = NSBezierPath(roundedRect: r, xRadius: 2.5, yRadius: 2.5)
-        NSColor.white.setFill()
+        Theme.tint.setFill()
         handle.fill()
+        NSColor.white.setStroke()
         handle.lineWidth = 1.25
         handle.stroke()
     }
@@ -205,6 +208,22 @@ final class EditorModel: ObservableObject {
         state.border = value
         replace(state, coalescing: slider)
     }
+    enum EscapeOutcome: Equatable {
+        case exitedTextEdit
+        case clearedSelectionOrTool
+        case closeWindow
+    }
+
+    func resolveEscape(isEditingText: Bool, hasDraftOrDrag: Bool) -> EscapeOutcome {
+        if isEditingText || hasDraftOrDrag {
+            return .exitedTextEdit
+        }
+        if selection != nil || tool != .select || cropping != nil {
+            return .clearedSelectionOrTool
+        }
+        return .closeWindow
+    }
+
     func put(_ mark: Mark, at index: Int? = nil) {
         var state = edits
         if let index {
@@ -695,10 +714,18 @@ final class DrawingView: NSView, NSTextFieldDelegate {
                 window?.invalidateCursorRects(for: self)
                 return
             case 53:
+                let outcome = model.resolveEscape(isEditingText: false, hasDraftOrDrag: draft != nil || boxDrag != nil)
                 draft = nil
                 original = nil
                 boxDrag = nil
-                model.choose(.select)
+                switch outcome {
+                case .exitedTextEdit:
+                    needsDisplay = true
+                case .clearedSelectionOrTool:
+                    model.choose(.select)
+                case .closeWindow:
+                    window?.performClose(nil)
+                }
                 return
             case 51, 117:
                 model.delete()

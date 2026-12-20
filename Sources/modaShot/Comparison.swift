@@ -52,7 +52,7 @@ struct ImageComparison: View {
                     if !overlay {
                         Rectangle().fill(.white).frame(width: 2).shadow(radius: 1).offset(x: split - 1)
                         Image(systemName: "arrow.left.and.right").font(.system(size: 13, weight: .semibold))
-                            .frame(width: 32, height: 32).background(.white, in: Circle()).shadow(radius: 2)
+                            .frame(width: 32, height: 32).background(Theme.card, in: Circle()).shadow(radius: 2)
                             .position(x: split, y: extent.height / 2)
                     }
                 }.frame(width: extent.width, height: extent.height).contentShape(Rectangle())
@@ -75,7 +75,7 @@ struct ImageComparison: View {
                 }
             }
         }.padding(20).frame(minWidth: 580, minHeight: 360).background(Color(nsColor: Theme.workspace))
-            .tint(Theme.accent).preferredColorScheme(.light)
+            .tint(Theme.accent)
     }
 
     private func caption(_ image: ComparisonImage) -> some View {
@@ -88,7 +88,7 @@ struct ImageComparison: View {
     private func layer(_ image: ComparisonImage, scale: CGFloat, extent: CGSize) -> some View {
         Image(decorative: image.pixels, scale: 1).resizable()
             .frame(width: image.size.width * scale, height: image.size.height * scale)
-            .frame(width: extent.width, height: extent.height, alignment: .topLeading).background(.white)
+            .frame(width: extent.width, height: extent.height, alignment: .topLeading).background(Color(nsColor: Theme.workspace))
     }
 }
 
@@ -120,7 +120,6 @@ extension Studio {
                 let window = comparisonWindow ?? NSWindow(contentViewController: host)
                 if comparisonWindow != nil { window.contentViewController = host }
                 window.title = tr("双图对比")
-                window.appearance = NSAppearance(named: .aqua)
                 window.isReleasedWhenClosed = false
                 window.delegate = self
                 if comparisonWindow == nil {
