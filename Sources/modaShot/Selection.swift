@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Combine
 import ModaPermissions
 import ScreenCaptureKit
@@ -20,7 +21,7 @@ struct ShotOptions {
     var isPrivate = false
     var sourceApp: String?
     var targetPID: pid_t?
-    var windowShadow = false
+    var windowShadow = true
     var windowClear = true
     var annotations: Edits?
     var command: SelectionCommand?
@@ -270,16 +271,19 @@ final class SelectionSession: ObservableObject {
             }
     }
 
-    func setAnnotating(_ active: Bool, pickDefaultTool: Bool = true) {
-        guard active != annotating else { return }
+    func setAnnotating(_ active: Bool, tool: DrawingTool? = nil, pickDefaultTool: Bool = true) {
         if active {
             guard reviewing, !shot.isPrivate else { return }
+            let wasAnnotating = annotating
             annotating = true
-            if pickDefaultTool, let model = inlineEditor, model.tool == .select {
+            if let tool, tool != .crop {
+                inlineEditor?.choose(tool)
+            } else if !wasAnnotating, pickDefaultTool, let model = inlineEditor, model.tool == .select {
                 let initial = settings.firstTool == .crop || settings.firstTool == .select ? .arrow : settings.firstTool
                 model.choose(initial)
             }
         } else {
+            guard annotating else { return }
             inlineEditor?.canvas?.finishEditing()
             if let model = inlineEditor, model.tool != .select || model.selection != nil {
                 model.choose(.select)
@@ -365,7 +369,7 @@ final class SelectionSession: ObservableObject {
         self.scope = scope
         self.content = content
         self.completion = completion
-        windows = scope == .window ? Self.orderedWindows(content) : nil
+        windows = (scope == .window || scope == .area) ? Self.orderedWindows(content) : nil
     }
     static func orderedWindows(_ content: SCShareableContent) -> [SCWindow] {
         let available = content.windows.filter {
@@ -524,7 +528,6 @@ final class SelectionSession: ObservableObject {
                 contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             panel.isFloatingPanel = true
             panel.hidesOnDeactivate = false
-            panel.appearance = NSAppearance(named: .aqua)
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
@@ -714,17 +717,18 @@ final class SelectionSession: ObservableObject {
         active?.needsDisplay = true
     }
 
-    func confirm(action: ScreenshotAction? = nil, command: SelectionCommand? = nil) {
+    func confirm(action: ScreenshotAction? = nil, command: SelectionCommand? = nil, windowShadow: Bool? = nil) {
         let allowsOverride = (reviewing && !shot.isPrivate) || canQuickWindowAction
         guard let view = active, !closed,
             (action == nil && command == nil) || allowsOverride else { return }
         if let refresh {
             Task { [weak self] in
                 await refresh.value
-                if !refresh.isCancelled { self?.confirm(action: action, command: command) }
+                if !refresh.isCancelled { self?.confirm(action: action, command: command, windowShadow: windowShadow) }
             }
             return
         }
+        if let windowShadow { shot.windowShadow = windowShadow }
         if multiArea {
             guard command == nil, action == nil, canInspect else { return }
             if hasArea { collect() }
@@ -747,9 +751,10 @@ final class SelectionSession: ObservableObject {
             let frozen = frame(for: view.display)
             let filter = frozen == nil ? SCContentFilter(desktopIndependentWindow: window) : displayFilter(view.display)
             let triggerWindowFrame = windowFrames[window.windowID]
+            let globalRect = cocoaRect(for: window.frame, on: view.screen, display: view.display)
             let source = CaptureSource(
                 filter: filter, region: nil, frozen: frozen, windowFrame: triggerWindowFrame,
-                windowBounds: view.selection, window: window)
+                windowBounds: view.selection, window: window, screenRect: globalRect)
             windowFrames.removeValue(forKey: window.windowID)
             close(source: source)
         } else {
@@ -759,6 +764,7 @@ final class SelectionSession: ObservableObject {
             }
             let filter = displayFilter(view.display)
             let box = scope == .area ? view.selection.integral.intersection(view.bounds) : nil
+            var globalRect: CGRect?
             if let box {
                 let point = cocoaPoint(for: box.center, in: view)
                 let target = externalWindow(in: box, on: view.display)
@@ -769,13 +775,23 @@ final class SelectionSession: ObservableObject {
                     inlineEditor.canvas?.finishEditing()
                     shot.annotations = inlineEditor.annotations(in: box)
                 }
+                if let window = view.window {
+                    globalRect = window.convertToScreen(view.convert(box, to: nil))
+                } else {
+                    globalRect = CGRect(
+                        x: view.screen.frame.minX + box.minX,
+                        y: view.screen.frame.maxY - box.maxY,
+                        width: box.width,
+                        height: box.height
+                    )
+                }
             }
             if let action { shot.action = action }
             if !shot.isPrivate && action == nil && mode == .shot && shot.scroll == nil {
                 shot.command = command ?? quickCommand
                 if shot.command == .privacy { shot.isPrivate = true }
             }
-            close(source: CaptureSource(filter: filter, region: box, frozen: frame(for: view.display)))
+            close(source: CaptureSource(filter: filter, region: box, frozen: frame(for: view.display), screenRect: globalRect))
         }
     }
     private func close(source: CaptureSource?) {
@@ -808,6 +824,8 @@ final class SelectionView: NSView {
     var hovered: SCWindow? {
         didSet { session?.syncHoveredWindow() }
     }
+    private(set) var snappedWindow: SCWindow?
+    private(set) var snappedRect: CGRect = .zero
     private var drag: BoxDrag?
     private var editorChanges: AnyCancellable?
     private weak var canvas: DrawingView?
@@ -902,18 +920,45 @@ final class SelectionView: NSView {
         if session?.scope == .area { savedArea = drag?.initial ?? selection }
         drag = nil
         hovered = nil
+        snappedWindow = nil
+        snappedRect = .zero
         selection = .zero
         needsDisplay = true
     }
     func reset() {
         selection = session?.scope == .area ? savedArea : .zero
+        snappedWindow = nil
+        snappedRect = .zero
         session?.updateArea(selection)
         cursorPoint = convert(window?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)
         if session?.scope == .display { selection = bounds }
         if session?.scope == .window { highlight() }
+        if session?.scope == .area && selection.isEmpty { updateSnappedWindow() }
         placeBar()
         updateLoupe()
         window?.invalidateCursorRects(for: self)
+        needsDisplay = true
+    }
+    private func updateSnappedWindow() {
+        guard let session, session.scope == .area, selection.isEmpty, drag == nil,
+            !session.multiArea, session.shot.scroll == nil, !session.inspecting, !session.shot.isPrivate else {
+            if snappedWindow != nil || !snappedRect.isEmpty {
+                snappedWindow = nil
+                snappedRect = .zero
+                needsDisplay = true
+            }
+            return
+        }
+        let next = session.window(atNSPoint: session.cocoaPoint(for: cursorPoint, in: self))
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let candidate = next.flatMap { $0.owningApplication?.processID == ownPID ? nil : $0 }
+        guard candidate?.windowID != snappedWindow?.windowID else { return }
+        snappedWindow = candidate
+        if let candidate {
+            snappedRect = session.viewRect(for: candidate.frame, on: screen, display: display, in: self).intersection(bounds)
+        } else {
+            snappedRect = .zero
+        }
         needsDisplay = true
     }
     private func highlight() {
@@ -946,6 +991,7 @@ final class SelectionView: NSView {
         if session.scope == .window {
             highlight()
         } else if session.scope == .area {
+            updateSnappedWindow()
             let knob = selection.handles.firstIndex(where: { $0.distance(to: cursorPoint) < handleRadius })
             if knob == 1 || knob == 5 {
                 NSCursor.resizeUpDown.set()
@@ -978,7 +1024,7 @@ final class SelectionView: NSView {
         cursorPoint = convert(event.locationInWindow, from: nil)
         if session.scope == .window {
             highlight()
-            session.confirm()
+            session.confirm(windowShadow: event.modifierFlags.contains(.option) ? false : nil)
             return
         }
         if session.scope == .display {
@@ -1028,10 +1074,29 @@ final class SelectionView: NSView {
         self.drag = nil
         let valid = selection.width >= 4 && selection.height >= 4
         if !valid {
+            // 区域模式下单击未拖拽且鼠标下有自动吸附窗口时，直接选中该窗口并弹出完整工具条。
+            if case .fresh = drag.kind, session.scope == .area, !session.multiArea,
+                session.shot.scroll == nil, !session.inspecting, !session.shot.isPrivate,
+                let snapped = snappedWindow, !snappedRect.isEmpty {
+                selection = snappedRect.integral.intersection(bounds)
+                session.shot.sourceApp = snapped.owningApplication?.applicationName
+                session.shot.targetPID = snapped.owningApplication?.processID
+                snappedWindow = nil
+                snappedRect = .zero
+                canvas?.frame = selection
+                session.updateArea(selection)
+                placeBar()
+                bar?.isHidden = false
+                window?.invalidateCursorRects(for: self)
+                needsDisplay = true
+                return
+            }
             selection = drag.initial
             canvas?.frame = selection
             needsDisplay = true
         }
+        snappedWindow = nil
+        snappedRect = .zero
         if case .fresh = drag.kind, session.mode == .shot, session.instantShot,
             !event.modifierFlags.contains(.shift), valid,
             session.inlineEditor == nil {
@@ -1103,10 +1168,19 @@ final class SelectionView: NSView {
         }
         if session.annotating {
             if let model = session.inlineEditor, drag == nil, !event.isARepeat,
-                flags.intersection([.command, .control, .option]).isEmpty,
-                let tool = DrawingTool.allCases.first(where: { $0.key == key }), tool != .crop {
-                model.choose(tool)
-                return
+                flags.intersection([.command, .control, .option]).isEmpty {
+                if Int(event.keyCode) == kVK_ANSI_LeftBracket || key == "[" {
+                    _ = model.adjustStyleSize(by: -1)
+                    return
+                }
+                if Int(event.keyCode) == kVK_ANSI_RightBracket || key == "]" {
+                    _ = model.adjustStyleSize(by: 1)
+                    return
+                }
+                if let tool = DrawingTool.allCases.first(where: { $0.key == key }), tool != .crop {
+                    model.choose(tool)
+                    return
+                }
             }
         } else {
             if session.canQuickWindowAction, hovered != nil, drag == nil, flags.isEmpty, !event.isARepeat {
@@ -1130,6 +1204,11 @@ final class SelectionView: NSView {
             if session.reviewing, !session.shot.isPrivate, drag == nil, flags.isEmpty, !event.isARepeat {
                 if key == "e" {
                     session.setAnnotating(true)
+                    return
+                }
+                // 选区确认后直接按 A / R / T / M 一步进入标注并激活对应工具。
+                if let directTool = Self.directAnnotationTool(for: key) {
+                    session.setAnnotating(true, tool: directTool)
                     return
                 }
                 if !session.multiArea {
@@ -1190,6 +1269,16 @@ final class SelectionView: NSView {
         default: break
         }
     }
+    static func directAnnotationTool(for key: String?) -> DrawingTool? {
+        switch key {
+        case "a": return .arrow
+        case "r": return .rect
+        case "t": return .text
+        case "m": return .mosaic
+        default: return nil
+        }
+    }
+
     private func labelY(_ rect: CGRect) -> CGFloat {
         rect.isEmpty || rect.minY < 65
             ? max(50, screen.frame.maxY - screen.visibleFrame.maxY + 16) : rect.minY - 31
@@ -1213,7 +1302,8 @@ final class SelectionView: NSView {
                 .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white])
             label.draw(at: tag.center.offset(-label.size().width / 2, -label.size().height / 2))
         }
-        drawSelection(selection, within: bounds, knob: session.scope == .area ? 9 : 0)
+        let highlighted = (session.scope == .area && selection.isEmpty && !snappedRect.isEmpty) ? snappedRect : selection
+        drawSelection(highlighted, within: bounds, knob: session.scope == .area && !selection.isEmpty ? 9 : 0)
         var label: String
         if session.scope == .area && selection.isEmpty {
             if session.inspecting {
@@ -1222,6 +1312,8 @@ final class SelectionView: NSView {
                 label = session.instantShot ? tr("拖动添加　⇧ 标注　回车完成　Esc 取消全部") : tr("框选后按 B 添加　回车完成　Esc 取消全部")
             } else if session.shot.scroll != nil {
                 label = tr("拖动选择滚动区域　Esc 取消")
+            } else if let appName = snappedWindow?.owningApplication?.applicationName, !snappedRect.isEmpty {
+                label = "\(appName) · \(tr("单击选窗　拖拽框选"))"
             } else if session.mode == .shot {
                 label = session.instantShot ? tr("拖动截图　⇧ 保留选区　空格/Tab 切换窗口　Esc 取消") : tr("拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消")
                 if session.canInspect && bounds.width >= 720 { label += "　" + tr("Z 取色") }
@@ -1240,15 +1332,27 @@ final class SelectionView: NSView {
             string: label,
             attributes: [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium),
-                .foregroundColor: NSColor(hex: 0x232a36),
+                .foregroundColor: NSColor(srgbRed: 0.95, green: 0.96, blue: 0.98, alpha: 1.0),
             ])
         let size = text.size()
         var x = (selection.isEmpty ? bounds.midX : selection.midX) - size.width / 2
         x = max(14, min(bounds.maxX - size.width - 14, x))
         let y = labelY(selection)
-        let frame = CGRect(x: x - 10, y: y - 5, width: size.width + 20, height: size.height + 10)
-        NSColor.white.withAlphaComponent(0.96).setFill()
-        NSBezierPath(roundedRect: frame, xRadius: 14, yRadius: 14).fill()
+        let frame = CGRect(x: x - 11, y: y - 5, width: size.width + 22, height: size.height + 10)
+        let pill = NSBezierPath(roundedRect: frame, xRadius: frame.height / 2, yRadius: frame.height / 2)
+        NSColor(srgbRed: 28.0 / 255.0, green: 30.0 / 255.0, blue: 36.0 / 255.0, alpha: 0.88).setFill()
+        pill.fill()
+        NSColor.black.withAlphaComponent(0.35).setStroke()
+        pill.lineWidth = 1
+        pill.stroke()
+        let innerPill = NSBezierPath(
+            roundedRect: frame.insetBy(dx: 1, dy: 1),
+            xRadius: max(1, frame.height / 2 - 1),
+            yRadius: max(1, frame.height / 2 - 1)
+        )
+        NSColor.white.withAlphaComponent(0.14).setStroke()
+        innerPill.lineWidth = 1
+        innerPill.stroke()
         text.draw(at: CGPoint(x: x, y: y))
     }
 }
@@ -1272,12 +1376,12 @@ private struct BarPillButton: View {
             }
             .padding(.horizontal, label == nil ? 0 : 9)
             .frame(minWidth: 32, minHeight: 32)
-            .foregroundStyle(active ? Theme.accent : Theme.ink)
+            .foregroundStyle(active ? Theme.accent : Color.white.opacity(0.92))
             .background(
-                active ? Theme.accent.opacity(0.12) : Color.black.opacity(hover ? 0.055 : 0),
+                active ? Theme.accent.opacity(0.22) : Color.white.opacity(hover ? 0.12 : 0),
                 in: Capsule())
             .overlay(
-                Capsule().stroke(active ? Theme.accent.opacity(0.45) : .clear, lineWidth: 1))
+                Capsule().stroke(active ? Theme.accent.opacity(0.55) : .clear, lineWidth: 1))
             .overlay(alignment: .topTrailing) {
                 if badge {
                     Circle().fill(Theme.accent).frame(width: 5, height: 5).offset(x: -4, y: 5)
@@ -1290,6 +1394,56 @@ private struct BarPillButton: View {
         .accessibilityLabel(title)
         .accessibilityAddTraits(active ? .isSelected : [])
         .onHover { hover = $0 }
+    }
+}
+
+struct CaptureBarTrailing: Equatable {
+    enum PrimaryKind: Equatable {
+        case copy, save, edit, done
+    }
+    let showSaveIcon: Bool
+    let showCopyIcon: Bool
+    let showEditButton: Bool
+    let primaryKind: PrimaryKind
+    let primaryTitle: String
+
+    static func resolve(for action: ScreenshotAction, compact: Bool = false) -> Self {
+        switch action {
+        case .clipboard:
+            return Self(showSaveIcon: true, showCopyIcon: false, showEditButton: true,
+                        primaryKind: .copy, primaryTitle: tr("复制"))
+        case .file:
+            return Self(showSaveIcon: false, showCopyIcon: true, showEditButton: true,
+                        primaryKind: .save, primaryTitle: tr("保存"))
+        case .annotate:
+            return Self(showSaveIcon: true, showCopyIcon: true, showEditButton: false,
+                        primaryKind: .edit, primaryTitle: tr("编辑"))
+        case .preview:
+            return Self(showSaveIcon: true, showCopyIcon: true, showEditButton: true,
+                        primaryKind: .done, primaryTitle: tr("完成"))
+        case .copyAndPreview:
+            return Self(showSaveIcon: true, showCopyIcon: false, showEditButton: true,
+                        primaryKind: .done, primaryTitle: tr("完成"))
+        default:
+            let editPrimary = action.destination == .editor
+            let onlyCopy = !editPrimary && action.copies && !action.saves
+            let onlySave = !editPrimary && action.saves && !action.copies
+            let kind: PrimaryKind = editPrimary ? .edit : (onlySave ? .save : (onlyCopy ? .copy : .done))
+            let title: String
+            switch kind {
+            case .edit: title = tr("编辑")
+            case .save: title = tr("保存")
+            case .copy: title = tr("复制")
+            case .done: title = compact ? tr("完成") : action.title
+            }
+            return Self(
+                showSaveIcon: !action.saves,
+                showCopyIcon: !action.copies,
+                showEditButton: !editPrimary,
+                primaryKind: kind,
+                primaryTitle: title
+            )
+        }
     }
 }
 
@@ -1307,41 +1461,28 @@ struct CaptureBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var compactBar: Bool { availableWidth < 860 }
-    private var showShortcutHint: Bool {
-        (session.reviewing && !session.shot.isPrivate && !session.multiArea)
-            || (session.hasHoveredWindow && session.canQuickWindowAction)
-    }
+    private var trailing: CaptureBarTrailing { CaptureBarTrailing.resolve(for: session.shot.action, compact: compactBar) }
 
     var body: some View {
         VStack(spacing: 6) {
             if session.reviewing, session.annotating, let model = session.inlineEditor {
-                SelectionTools(model: model, compact: availableWidth < 600)
-                    .padding(.horizontal, 8).padding(.vertical, 6)
-                    .solidFloatingSurface(Capsule())
+                SelectionTools(model: model, compact: availableWidth < 680)
+                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .darkHUDSurface(Capsule())
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
             actionRow
-                .padding(.horizontal, 9).padding(.vertical, 7)
-                .solidFloatingSurface(Capsule())
-            if showShortcutHint {
-                Text(shortcutHint)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Theme.ink.opacity(0.68))
-                    .lineLimit(1)
-                    .padding(.horizontal, 10).padding(.vertical, 3)
-                    .background(.white.opacity(0.9), in: Capsule())
-                    .overlay(Capsule().stroke(Theme.rule, lineWidth: 0.5))
-            }
+                .padding(.horizontal, 9).padding(.vertical, 6)
+                .darkHUDSurface(Capsule())
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: session.annotating)
-        .foregroundStyle(Theme.ink)
+        .foregroundStyle(Color.white.opacity(0.95))
         .environment(\.appearsActive, true)
-        .environment(\.colorScheme, .light)
-        .preferredColorScheme(.light)
+        .environment(\.colorScheme, .dark)
     }
 
     @ViewBuilder private var actionRow: some View {
-        HStack(spacing: session.reviewing ? 5 : 7) {
+        HStack(spacing: session.reviewing ? 4 : 7) {
             ToolButton(symbol: "xmark", title: tr("取消　Esc"), size: 13) { session.cancel() }
             if session.multiArea {
                 Separator()
@@ -1358,7 +1499,7 @@ struct CaptureBar: View {
                 scopes.labelsHidden().pickerStyle(.segmented).fixedSize()
             } else if session.reviewing {
                 Separator()
-                annotateToggle
+                directAnnotationStrip
                 postScrollControl
                 BarPillButton(
                     symbol: SelectionCommand.text.symbol,
@@ -1372,8 +1513,23 @@ struct CaptureBar: View {
                 ) { session.confirm(command: .pin) }
                 overflowMenu
                 Separator()
-                ToolButton(symbol: "square.and.arrow.down", title: tr("保存图片　⌘S")) { session.confirm(action: .file) }
-                ToolButton(symbol: "square.on.square", title: tr("复制图片　⌘C")) { session.confirm(action: .clipboard) }
+                if trailing.showSaveIcon {
+                    ToolButton(symbol: "square.and.arrow.down", title: tr("保存图片　⌘S"), size: 15) {
+                        session.confirm(action: .file)
+                    }
+                }
+                if trailing.showCopyIcon {
+                    ToolButton(symbol: "square.on.square", title: tr("复制图片　⌘C"), size: 15) {
+                        session.confirm(action: .clipboard)
+                    }
+                }
+                if trailing.showEditButton {
+                    BarPillButton(
+                        symbol: "pencil",
+                        label: compactBar ? nil : tr("编辑"),
+                        title: tr("在编辑器中打开")
+                    ) { session.confirm(action: .annotate) }
+                }
             } else if let quick = session.quickCommand {
                 Image(systemName: quick.symbol)
             } else {
@@ -1391,10 +1547,49 @@ struct CaptureBar: View {
                 overflowMenu
             }
             Button { session.confirm() } label: {
-                Text(confirmTitle).lineLimit(1).frame(minWidth: 48, maxWidth: max(64, min(160, availableWidth - 420)))
+                Text(confirmTitle).lineLimit(1).frame(minWidth: 46, maxWidth: max(60, min(140, availableWidth - 460)))
             }.primaryAction(session.mode.isMovie ? .red : Theme.accent)
                 .help(confirmHelp)
                 .disabled(session.scope == .area && !session.hasArea && session.collected.isEmpty)
+        }
+    }
+
+    @ViewBuilder private var directAnnotationStrip: some View {
+        let quickTools: [DrawingTool] = compactBar ? [.arrow, .rect] : [.arrow, .rect, .text, .mosaic]
+        HStack(spacing: 1) {
+            ForEach(quickTools, id: \.self) { tool in
+                directToolButton(tool)
+            }
+            if !compactBar {
+                annotateToggle
+            }
+        }
+    }
+
+    private func directToolButton(_ tool: DrawingTool) -> some View {
+        let isActive = session.annotating && session.inlineEditor?.tool == tool
+        let title = tr(tool.rawValue) + "　" + tool.key.uppercased()
+        return Button {
+            session.setAnnotating(true, tool: tool)
+        } label: {
+            directToolIcon(tool)
+                .frame(width: 28, height: 30)
+                .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.92))
+                .background(isActive ? Theme.accent : .clear, in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+    }
+
+    @ViewBuilder private func directToolIcon(_ tool: DrawingTool) -> some View {
+        if tool.symbol == "textformat" {
+            Text("T").font(.system(size: 15, weight: .semibold, design: .serif))
+        } else {
+            Image(systemName: tool.symbol ?? "checkerboard.rectangle")
+                .font(.system(size: 13.5, weight: .medium))
         }
     }
 
@@ -1407,17 +1602,17 @@ struct CaptureBar: View {
         if session.annotating {
             return compactBar
                 ? tr("V/A/R/O/T 切换工具　Esc 收起标注")
-                : tr("V/A/R/O/T/M 切换工具　⌘Z 撤销　Esc 收起标注　↩ 完成")
+                : tr("V/A/R/O/T/M 切换工具　[ / ] 粗细　⌘Z 撤销　Esc 收起标注　↩ 完成")
         }
         return compactBar
-            ? tr("E 标注　L 长图　O 文字　P 贴图　↩ 完成")
-            : tr("E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消")
+            ? tr("A/R/T/M 标注　L 长图　O 文字　P 贴图　↩ 完成")
+            : tr("A/R/T/M 标注　E 展开全部工具　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消")
     }
 
     private var annotateToggle: some View {
         BarPillButton(
-            symbol: "pencil.tip",
-            label: compactBar ? nil : tr("标注"),
+            symbol: "ellipsis.rectangle",
+            label: nil,
             title: session.annotating ? tr("收起标注工具　Esc") : tr("展开标注工具　E"),
             active: session.annotating,
             badge: !session.annotating && session.hasAnnotations
@@ -1461,9 +1656,10 @@ struct CaptureBar: View {
                         }
                     } label: {
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Theme.accent)
-                            .frame(width: 18, height: 28)
+                            .frame(width: 26, height: 32)
+                            .contentShape(Rectangle())
                     }
                     .menuStyle(.borderlessButton).fixedSize()
                     .help(tr("选择滚动方向")).accessibilityLabel(tr("选择滚动方向"))
@@ -1477,7 +1673,7 @@ struct CaptureBar: View {
             }
         }
         .padding(2)
-        .background(Color.black.opacity(0.045), in: Capsule())
+        .background(Color.white.opacity(0.08), in: Capsule())
     }
 
     private func modeSegment(title: String, symbol: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -1490,9 +1686,9 @@ struct CaptureBar: View {
             }
             .padding(.horizontal, compactBar ? 7 : 8)
             .frame(height: 28)
-            .foregroundStyle(active ? Theme.accent : Theme.ink)
-            .background(active ? Theme.accent.opacity(0.12) : .clear, in: Capsule())
-            .overlay(Capsule().stroke(active ? Theme.accent.opacity(0.45) : .clear, lineWidth: 1))
+            .foregroundStyle(active ? Theme.accent : Color.white.opacity(0.92))
+            .background(active ? Theme.accent.opacity(0.22) : .clear, in: Capsule())
+            .overlay(Capsule().stroke(active ? Theme.accent.opacity(0.55) : .clear, lineWidth: 1))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -1514,9 +1710,10 @@ struct CaptureBar: View {
                 scrollDirectionItems
             } label: {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.ink.opacity(0.75))
-                    .frame(width: 18, height: 30)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.82))
+                    .frame(width: 26, height: 32)
+                    .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton).fixedSize()
             .help(tr("选择滚动方向")).accessibilityLabel(tr("选择滚动方向"))
@@ -1564,7 +1761,9 @@ struct CaptureBar: View {
                 }
                 if session.delay > 0 { Text(tr("%ld 秒", session.delay)) }
             }
-        }.menuStyle(.borderlessButton).fixedSize().tint(Theme.ink)
+            .frame(minHeight: 30)
+            .contentShape(Rectangle())
+        }.menuStyle(.borderlessButton).fixedSize().tint(Color.white.opacity(0.92))
             .accessibilityLabel(optionsTitle).help(optionsTitle)
     }
 
@@ -1628,13 +1827,7 @@ struct CaptureBar: View {
         if session.mode.isMovie { return tr("开始录制") }
         if session.shot.scroll != nil { return tr("开始拼接") }
         guard session.reviewing else { return tr("截图") }
-        switch session.shot.action {
-        case .annotate: return tr("打开编辑器")
-        case .preview, .copyAndPreview: return tr("完成")
-        case .clipboard: return tr("复制")
-        case .file: return tr("保存")
-        default: return compactBar ? tr("完成") : session.shot.action.title
-        }
+        return trailing.primaryTitle
     }
 
     private var confirmHelp: String {

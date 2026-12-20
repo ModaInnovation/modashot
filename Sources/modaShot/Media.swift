@@ -134,6 +134,7 @@ struct CaptureSource {
     var windowFrame: Task<CGImage?, Never>?
     var windowBounds: CGRect?
     var window: SCWindow?
+    var screenRect: CGRect?
     var points: CGSize { region?.size ?? filter.contentRect.size }
 
     static func pixels(_ size: CGSize, scale: CGFloat, limit: Int?) -> (Int, Int) {

@@ -632,9 +632,9 @@ struct ScrollControls: View {
             }.primaryAction(Theme.accent).disabled(!session.ready || session.edit != nil)
                 .help(tr("完成　↩"))
         }.padding(.horizontal, 10).padding(.vertical, 8)
-            .solidFloatingSurface(RoundedRectangle(cornerRadius: 20))
-            .foregroundStyle(Theme.ink)
+            .darkHUDSurface(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .foregroundStyle(Color.white.opacity(0.95))
             .environment(\.appearsActive, true)
-            .preferredColorScheme(.light)
+            .environment(\.colorScheme, .dark)
     }
 }

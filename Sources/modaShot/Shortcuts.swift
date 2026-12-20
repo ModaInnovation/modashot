@@ -534,7 +534,6 @@ final class ShortcutGuideWindow: NSWindow {
         titlebarAppearsTransparent = true
         titlebarSeparatorStyle = .none
         isMovableByWindowBackground = true
-        appearance = NSAppearance(named: .aqua)
         backgroundColor = NSColor(ModaTheme.canvas)
         isReleasedWhenClosed = false
         let view = NSHostingView(rootView: ShortcutGuideView(keys: keys, settings: settings, studio: studio).appLocale())
@@ -588,7 +587,6 @@ private struct ShortcutGuideView: View {
         .background(ModaTheme.canvas)
         .foregroundStyle(ModaTheme.ink)
         .tint(ModaTheme.accent)
-        .preferredColorScheme(.light)
         .ignoresSafeArea()
     }
 

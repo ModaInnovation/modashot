@@ -96,6 +96,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     let settings: ScreenshotSettings
     let recall: CaptureRecall
     private var startWindow: StartWindow?
+    private var onboardingWindow: OnboardingWindow?
+    let permissionMonitor = PermissionMonitor(kinds: [.screenCapture], screenCaptureRequiresRelaunch: true)
     var privacy: PrivacyReview?
     var privacyWindow: NSWindow?
     var libraryWindow: NSWindow?
@@ -127,6 +129,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     let drafts: DraftLibrary
     private var discardOnQuit = false
     private(set) var previews: [PreviewCard] = []
+    private(set) var pins: [PinnedImage] = []
     private(set) var clipPreview: RecordingPreview?
     var transferring: [UUID: URL] = [:]
     var preview: PreviewCard? { previews.last }
@@ -229,8 +232,11 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification,
             object: nil)
+        ModaAppearancePreference.shared.applyToApplication()
         if !didOpen && launch == .interactive {
-            showStart()
+            if !settings.hasCompletedOnboarding || !ScreenCaptureAccess.preflight() {
+                showOnboarding()
+            }
         }
     }
     func configureUpdateCenter(_ center: UpdateCenter? = nil) {
@@ -244,6 +250,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         buildMainMenu()
         updateStatus()
         settingsWindow?.title = tr("modaShot 设置")
+        onboardingWindow?.title = tr("欢迎使用 modaShot")
         shortcutGuideWindow?.title = tr("快捷键速查")
         feedbackWindow?.title = tr("反馈与问题报告")
         libraryWindow?.title = tr("搜索截图")
@@ -378,7 +385,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         _ = add(moreMenu, tr("转换 GIF 或 MP4…"), "arrow.triangle.2.circlepath", nil, convertMovie)
         more.submenu = moreMenu
         menu.addItem(more)
-        if !previews.isEmpty || clipPreview != nil { item(tr("关闭全部浮窗"), "xmark.circle", nil, closePreviews) }
+        if !previews.isEmpty || clipPreview != nil || !pins.isEmpty { item(tr("关闭全部浮窗"), "xmark.circle", nil, closePreviews) }
         let after = NSMenuItem(title: tr("截图后"), action: nil, keyEquivalent: "")
         after.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: nil)
         let choices = NSMenu()
@@ -416,7 +423,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             menu.addItem(recent)
         }
         menu.addItem(.separator())
-        item(tr("打开 modaShot"), "viewfinder", nil, showStart)
+        item(tr("快速启动器"), "viewfinder", nil, showStart)
         let preferences = MenuAction(tr("设置…"), "gearshape", action: showSettings)
         preferences.keyEquivalent = ","
         menu.addItem(preferences)
@@ -425,9 +432,11 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         help.image = NSImage(systemSymbolName: "questionmark.circle", accessibilityDescription: nil)
         let helpMenu = NSMenu()
         _ = add(helpMenu, tr("使用帮助"), "questionmark.circle", nil, shortcuts)
+        _ = add(helpMenu, tr("新手引导…"), "sparkles", nil, showOnboarding)
         let updateTitle = UpdateCenter.shared.availableVersion.map { tr("更新至 %@…", $0) } ?? tr("检测更新")
         _ = add(helpMenu, updateTitle, "arrow.triangle.2.circlepath", nil, showUpdates)
         helpMenu.addItem(.separator())
+        _ = add(helpMenu, tr("生成 Markdown 问题报告…"), "doc.text", nil, showMarkdownReport)
         _ = add(helpMenu, tr("反馈问题…"), "bubble.left.and.exclamationmark.bubble.right", nil, showFeedback)
         _ = add(helpMenu, tr("导出诊断包…"), "doc.zipper", nil, exportDiagnostics)
         helpMenu.addItem(.separator())
@@ -477,6 +486,50 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         startWindow = window
         window.delegate = self
         presentWindow(window)
+    }
+    func showOnboarding() {
+        guard recorder == nil, selection == nil, loading == nil else { return }
+        let window = onboardingWindow ?? OnboardingWindow(studio: self)
+        onboardingWindow = window
+        window.delegate = self
+        presentWindow(window)
+    }
+    func showMarkdownReport() {
+        if let active = windows.last(where: { $0.editor != nil }), let editor = active.editor {
+            editor.canvas?.finishEditing()
+            presentWindow(active)
+            editor.reporting = true
+            return
+        }
+        showFeedback()
+    }
+    func showHUD(_ message: String, symbol: String? = nil, tone: ModaBannerTone = .info, on screen: NSScreen? = nil) {
+        ModaHUD.shared.show(
+            symbol: symbol,
+            message: message,
+            tone: tone,
+            style: .darkHUD(material: .hudWindow),
+            on: screen
+        )
+    }
+    @discardableResult
+    func showPin(_ image: CGImage, on screen: NSScreen, screenRect: CGRect? = nil) -> PinnedImage {
+        let pin = PinnedImage(image: image)
+        pin.show(screen, screenRect: screenRect)
+        return pin
+    }
+    func registerPin(_ pin: PinnedImage) {
+        if !pins.contains(where: { $0 === pin }) {
+            pins.append(pin)
+        }
+    }
+    func unregisterPin(_ pin: PinnedImage) {
+        pins.removeAll { $0 === pin }
+    }
+    func closePins() {
+        let snapshot = pins
+        pins.removeAll()
+        for pin in snapshot { pin.close() }
     }
     func selectSettingsPage(_ page: SettingsPage) {
         keys.cancel()
@@ -548,16 +601,19 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         presentWindow(window)
     }
     func exportDiagnostics() {
-        let result = DiagnosticBundleExporter.presentSavePanel(
-            appName: "modaShot",
-            center: diagnostics,
-            extraSectionsProvider: { [weak self] in
-                self?.makeDiagnosticContributor().diagnosticSections() ?? []
-            },
-            locale: .shared
-        )
-        if case .failure(let error) = result {
-            showErrorAlert(error)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await DiagnosticBundleExporter.presentSavePanelAsync(
+                appName: "modaShot",
+                center: diagnostics,
+                extraSectionsProvider: { [weak self] in
+                    self?.makeDiagnosticContributor().diagnosticSections() ?? []
+                },
+                locale: .shared
+            )
+            if case .failure(let error) = result {
+                showErrorAlert(error)
+            }
         }
     }
     func showShortcuts() {
@@ -657,7 +713,6 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             contentRect: rect, styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         win.isReleasedWhenClosed = false
-        win.appearance = NSAppearance(named: .aqua)
         win.isMovableByWindowBackground = true
         win.minSize = minimum
         let host = NSHostingView(rootView: view.appLocale())
@@ -714,6 +769,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }
         if let window = notification.object as? StartWindow, window === startWindow {
             startWindow = nil
+            return
+        }
+        if let window = notification.object as? OnboardingWindow, window === onboardingWindow {
+            onboardingWindow = nil
             return
         }
         if let window = notification.object as? ModaSettingsWindow, window === settingsWindow {
@@ -896,7 +955,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         addImage(result.source, name: settings.fileName(tr("截屏")), scale: scale, edits: result.edits)
     }
 
-    private func addImage(
+    func addImage(
         _ image: CGImage, name: String, exampleURL: URL? = nil, capture: (NSScreen, ShotOptions)? = nil,
         scale: CGFloat = 1, edits: Edits? = nil, source: CaptureSource? = nil, rendered: CGImage? = nil
     ) {
@@ -1015,6 +1074,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     func closePreviews() {
         for card in previews { card.close() }
         if clipPreview?.model.progress == nil { clipPreview?.close() }
+        closePins()
     }
     private func arrangePreviews() {
         var offsets: [CGFloat: CGFloat] = [:]
@@ -1248,7 +1308,7 @@ extension Studio {
     }
     private func syncAccessoryPolicyIfIdle() {
         guard loading == nil, selection == nil, recorder == nil,
-            startWindow == nil, settingsWindow == nil, shortcutGuideWindow == nil, feedbackWindow == nil,
+            startWindow == nil, onboardingWindow == nil, settingsWindow == nil, shortcutGuideWindow == nil, feedbackWindow == nil,
             windows.isEmpty, libraryWindow == nil, batchWindow == nil, comparisonWindow == nil,
             privacyWindow == nil else { return }
         if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
@@ -1262,6 +1322,7 @@ extension Studio {
         clipPreview?.model.pause()
         clipPreview?.panel?.orderOut(nil)
         for card in previews { card.panel?.orderOut(nil) }
+        for pin in pins { pin.panel?.orderOut(nil) }
         if !restoreSettings, settingsWindow?.isVisible == true, settingsWindow?.isMiniaturized == false {
             restoreSettings = true
             settingsWindow?.orderOut(nil)
@@ -1286,6 +1347,7 @@ extension Studio {
     private func restoreWindows() {
         clipPreview?.panel?.orderFrontRegardless()
         for card in previews { card.panel?.orderFrontRegardless() }
+        for pin in pins { pin.panel?.orderFrontRegardless() }
         for window in hiddenWindows { window.orderFront(nil) }
         if restoreSettings { settingsWindow?.orderFront(nil) }
         restoreSettings = false
@@ -1350,7 +1412,7 @@ extension Studio {
             showPrivacy(output, scale: scale)
             return
         case .pin:
-            PinnedImage(image: output).show(screen)
+            _ = showPin(output, on: screen, screenRect: source?.screenRect)
             return
         case .text, .qr:
             let text = try await Task.detached(priority: .userInitiated) {
@@ -1381,9 +1443,14 @@ extension Studio {
             attributes: [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize(for: .regular), weight: .medium)]
         ).size().width
         let width = max(208, ceil(measured) + 44)
-        let panel = floatingPanel(Text(text).font(.callout.weight(.medium)).lineLimit(1).frame(width: width, height: 38)
-            .floatingSurface(Capsule()), size: CGSize(width: width, height: 38),
-            origin: CGPoint(x: frame.midX - width / 2, y: frame.minY + 42))
+        let panel = floatingPanel(
+            Text(text).font(.callout.weight(.medium)).lineLimit(1).frame(width: width, height: 38)
+                .darkHUDSurface(Capsule())
+                .foregroundStyle(Color.white.opacity(0.95))
+                .environment(\.colorScheme, .dark),
+            size: CGSize(width: width, height: 38),
+            origin: CGPoint(x: frame.midX - width / 2, y: frame.minY + 42)
+        )
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
         panel.ignoresMouseEvents = true
         panel.animationBehavior = .none

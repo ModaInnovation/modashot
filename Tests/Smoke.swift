@@ -249,7 +249,13 @@ struct Smoke {
         try check(!review.annotating && model.tool == .select && view.canConfirmDoubleClick(at: view.selection.center),
             "收起标注工具后应恢复选择工具与双击确认。")
         key(view, kVK_ANSI_A, character: "a")
-        try check(!review.annotating && model.tool == .select, "动作态下绘图单键不应直接进入标注态。")
+        try check(review.annotating && model.tool == .arrow, "动作态按 A 应一步直接进入标注态并选中箭头工具。")
+        let sizeBefore = model.ink.width
+        key(view, kVK_ANSI_RightBracket, character: "]")
+        try check(model.ink.width > sizeBefore, "内联标注态按 ] 应增大线宽。")
+        key(view, kVK_ANSI_LeftBracket, character: "[")
+        try check(model.ink.width == sizeBefore, "内联标注态按 [ 应减小线宽。")
+        review.setAnnotating(false)
         key(view, kVK_ANSI_E, character: "e")
         try check(review.annotating && model.tool == prefs.firstTool, "动作态按 E 应进入内联标注态并选中默认工具。")
         key(view, kVK_ANSI_L, character: "l")
@@ -672,11 +678,12 @@ struct Smoke {
         let freezeFlags = CaptureSource.screenshotFlags(shadow: true, transparent: false)
         try check(!freezeFlags.ignoreShadowsSingleWindow && freezeFlags.shouldBeOpaque,
                   "冻结屏幕必须保留阴影并输出不透明合成帧。")
-        try check(!prefs.windowShadow && prefs.windowClear, "窗口阴影或透明背景默认值错误。")
-        prefs.windowShadow = true
+        try check(prefs.windowShadow && prefs.windowClear, "窗口阴影或透明背景默认值错误。")
+        prefs.windowShadow = false
         prefs.windowClear = false
         let windowPrefs = ScreenshotSettings(defaults: defaults)
-        try check(windowPrefs.windowShadow && !windowPrefs.windowClear, "窗口阴影或透明背景偏好未持久化。")
+        try check(!windowPrefs.windowShadow && !windowPrefs.windowClear, "窗口阴影或透明背景偏好未持久化。")
+        prefs.windowShadow = true
         guard let shadowCanvas = Artwork.bitmap(60, 50) else { throw ShotError("阴影测试画布创建失败。") }
         shadowCanvas.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.4))
         shadowCanvas.fill(CGRect(x: 4, y: 14, width: 32, height: 24))
@@ -1283,7 +1290,6 @@ struct Smoke {
             contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         win.isReleasedWhenClosed = false
-        win.appearance = NSAppearance(named: .aqua)
         let host = NSHostingView(rootView: EditorView(model: model))
         host.sizingOptions = []
         win.contentView = host
@@ -1401,9 +1407,11 @@ struct Smoke {
         try check(model.format == .jpeg && win.subtitle.hasSuffix(jpeg), "窗口的保存格式没有更新。")
         formats.performActionForItem(at: 1)
         try check(model.format == .png, "切回 PNG 失败。")
-        formats.performActionForItem(at: formats.items.count - 1)
+        try check(!formats.items.contains(where: { $0.title == tr("生成 Markdown 问题报告…") }),
+                  "保存菜单不应再包含生成 Markdown 问题报告入口。")
+        model.reporting = true
         try await Task.sleep(for: .milliseconds(400))
-        guard let report = win.attachedSheet else { throw ShotError("保存菜单未打开问题报告。") }
+        guard let report = win.attachedSheet else { throw ShotError("问题报告面板未弹出。") }
         try Artwork.write(try await ownSource(report).screenshot(), to: url("report.png"))
         model.reporting = false
         try await Task.sleep(for: .milliseconds(380))

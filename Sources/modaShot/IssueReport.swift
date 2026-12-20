@@ -263,7 +263,6 @@ struct ReportSheet: View {
         .background(ModaTheme.canvas)
         .foregroundStyle(ModaTheme.ink)
         .tint(ModaTheme.accent)
-        .preferredColorScheme(.light)
     }
 }
 
@@ -276,7 +275,6 @@ final class FeedbackWindow: NSWindow {
             defer: false
         )
         title = tr("反馈与问题报告")
-        appearance = NSAppearance(named: .aqua)
         backgroundColor = NSColor(ModaTheme.canvas)
         isReleasedWhenClosed = false
         minSize = NSSize(width: 560, height: 480)

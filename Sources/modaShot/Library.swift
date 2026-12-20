@@ -426,7 +426,7 @@ final class PreviewCard: NSObject, ObservableObject {
     }
     func pin() {
         guard let screen = panel?.screen ?? NSScreen.main else { return }
-        PinnedImage(image: image).show(screen)
+        Studio.shared.showPin(image, on: screen)
         close()
     }
     func scan(qr: Bool, pasteboard: NSPasteboard = .general) {
@@ -541,7 +541,7 @@ struct PreviewView: View {
             }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: card.hovering)
             .animation(.easeOut(duration: 0.12), value: card.notice)
-            .environment(\.appearsActive, true).preferredColorScheme(.light)
+            .environment(\.appearsActive, true)
     }
 
     @ViewBuilder private var moreActions: some View {
@@ -578,10 +578,14 @@ struct PreviewView: View {
             ) {
                 card.action(copy: false)
             }.disabled(card.working)
-            if card.size.width >= 188 && card.size.height >= 115 {
-                ToolButton(symbol: "pin", title: tr("置顶图片"), size: 15, perform: card.pin)
-                    .disabled(card.working)
-            }
+            ToolButton(
+                symbol: "text.viewfinder",
+                title: tr("识别并复制文字"), size: 15
+            ) {
+                card.scan(qr: false)
+            }.disabled(card.working)
+            ToolButton(symbol: "pin", title: tr("置顶图片"), size: 15, perform: card.pin)
+                .disabled(card.working)
             Button(action: card.edit) {
                 Image(systemName: "pencil").font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white).frame(width: 34, height: 34)

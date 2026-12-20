@@ -32,8 +32,7 @@ final class StartWindow: NSWindow {
         titlebarAppearsTransparent = true
         isMovableByWindowBackground = true
         isReleasedWhenClosed = false
-        appearance = NSAppearance(named: .aqua)
-        backgroundColor = .white
+        backgroundColor = NSColor(ModaTheme.canvas)
         contentView = host
         center()
     }
@@ -90,7 +89,7 @@ private struct StartView: View {
             }.buttonStyle(.borderless).padding(.horizontal, 6)
         }
         .padding(.horizontal, 20).padding(.top, 6).padding(.bottom, 22)
-        .frame(width: 370).tint(Theme.accent).preferredColorScheme(.light)
+        .frame(width: 370).tint(Theme.accent)
     }
 
     private func action(_ shortcut: Shortcut, _ symbol: String) -> some View {

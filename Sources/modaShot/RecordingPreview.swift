@@ -151,7 +151,6 @@ private struct RecordingCard: View {
                 }
             }.frame(height: 36).padding(.horizontal, 5)
         }.padding(9).frame(width: 290, height: 208)
-            .background(Color.white.opacity(0.86), in: RoundedRectangle(cornerRadius: 20))
             .floatingSurface(RoundedRectangle(cornerRadius: 20))
             .onHover { hover = $0 }.environment(\.appearsActive, true).tint(Theme.accent)
             .task(id: dismissible) {

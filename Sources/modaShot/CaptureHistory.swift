@@ -92,7 +92,7 @@ struct CaptureHistory: View {
                                     Spacer()
                                     Text(item.date, format: .dateTime.month().day().hour().minute())
                                 }.font(.caption).foregroundStyle(.secondary)
-                            }.padding(12).background(.white, in: RoundedRectangle(cornerRadius: 14))
+                            }.padding(12).background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
                         }.buttonStyle(.plain)
                     }
                 }
@@ -108,7 +108,7 @@ struct CaptureHistory: View {
                 } else if failures > 0 { Text(tr("%ld 张图片无法读取或识别", failures)) }
             }.font(.callout).foregroundStyle(.secondary)
         }.padding(18).frame(minWidth: 580, minHeight: 380)
-            .background(Color(nsColor: Theme.workspace)).tint(Theme.accent).preferredColorScheme(.light)
+            .background(Color(nsColor: Theme.workspace)).tint(Theme.accent)
             .task(id: key) { await updateIndex(key) }
     }
 
@@ -178,7 +178,6 @@ extension Studio {
             window.title = tr("搜索截图")
             window.isReleasedWhenClosed = false
             window.delegate = self
-            window.appearance = NSAppearance(named: .aqua)
             window.center()
             libraryWindow = window
         }

@@ -7,14 +7,24 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 
 enum Theme {
     static let ink = ModaTheme.ink
-    static let tint = NSColor(hex: 0x515add)
-    static let workspace = NSColor(hex: 0xf5f7fb)
+    static let tint = ModaTheme.nsAccent
+    static let workspace = ModaTheme.dynamicNSColor(
+        name: "ModaShot.workspace",
+        light: NSColor(hex: 0xf5f7fb),
+        dark: NSColor(hex: 0x1c1e24),
+        lightHighContrast: NSColor(hex: 0xeef0f6),
+        darkHighContrast: NSColor(hex: 0x14161b)
+    )
     static let accent = ModaTheme.accent
     static let rule = ModaTheme.line
+    static let card = ModaTheme.card
     static let spectrum = AngularGradient(
         colors: [.red, .orange, .yellow, .green, .cyan, .blue, .purple, .pink, .red], center: .center)
     static let secondary = ModaTheme.quiet
     static let text = ink
+    static let hudBackground = Color(.sRGB, red: 28.0 / 255.0, green: 30.0 / 255.0, blue: 36.0 / 255.0, opacity: 0.88)
+    static let hudOuterStroke = Color.black.opacity(0.35)
+    static let hudInnerStroke = Color.white.opacity(0.14)
 }
 
 private struct MosaicIcon: View {
@@ -44,10 +54,21 @@ extension View {
         }
     }
 
-    func solidFloatingSurface<S: Shape>(_ shape: S) -> some View {
-        background(Color.white.opacity(0.97), in: shape)
-            .overlay(shape.stroke(Color.black.opacity(0.14), lineWidth: 0.6).allowsHitTesting(false))
-            .shadow(color: .black.opacity(0.16), radius: 9, y: 4)
+    func darkHUDSurface<S: InsettableShape>(_ shape: S) -> some View {
+        background {
+            ZStack {
+                ModaVisualEffectView(material: .hudWindow, blendingMode: .behindWindow, state: .active, cornerRadius: 0)
+                    .clipShape(shape)
+                shape.fill(Theme.hudBackground)
+            }
+        }
+        .overlay(shape.strokeBorder(Theme.hudInnerStroke, lineWidth: 1).allowsHitTesting(false))
+        .overlay(shape.stroke(Theme.hudOuterStroke, lineWidth: 1).allowsHitTesting(false))
+        .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
+    }
+
+    func solidFloatingSurface<S: InsettableShape>(_ shape: S) -> some View {
+        darkHUDSurface(shape)
     }
 
     func primaryAction(_ color: Color = Theme.accent) -> some View {
@@ -127,7 +148,7 @@ struct EditorView: View {
         }.background(Color(nsColor: Theme.workspace).ignoresSafeArea())
             .sheet(item: $model.rangeAction) { action in ImageRangeSheet(model: model, action: action) }
             .sheet(isPresented: $model.reporting) { ReportSheet(model: model) }
-            .tint(Theme.accent).preferredColorScheme(.light)
+            .tint(Theme.accent)
     }
 
     @ViewBuilder private var feedback: some View {
@@ -166,7 +187,7 @@ struct EditorView: View {
                     symbol: tool.symbol, title: tr(tool.rawValue) + "　" + tool.key.uppercased(),
                     active: model.tool == tool
                 ) {
-                    if model.tool == tool { model.inspectorVisible.toggle() } else { model.choose(tool) }
+                    model.choose(tool)
                 }
             }
             Separator()
@@ -373,7 +394,7 @@ struct Inspector: View {
                                     style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
                             }
                         }.frame(width: 23, height: 18).frame(maxWidth: .infinity).frame(height: 32)
-                            .background(selected ? Color.white : .clear, in: Capsule())
+                            .background(selected ? Theme.card : .clear, in: Capsule())
                             .shadow(color: .black.opacity(selected ? 0.08 : 0), radius: 2, y: 1)
                             .contentShape(Capsule())
                     }.buttonStyle(.plain).help(tr(shape.rawValue + "箭头")).accessibilityLabel(tr(shape.rawValue + "箭头"))
@@ -419,7 +440,7 @@ struct Inspector: View {
                 } label: {
                     ZStack {
                         if i == 0 {
-                            Color.white
+                            Theme.card
                             Image(systemName: "nosign").foregroundStyle(Theme.secondary)
                         } else {
                             LinearGradient(

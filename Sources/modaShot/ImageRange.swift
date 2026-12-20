@@ -185,7 +185,7 @@ struct ImageRangeSheet: View {
                 Button(tr("生成副本"), action: apply).keyboardShortcut(.defaultAction).disabled(!valid || working)
             }
         }.padding(22).frame(width: 760, height: 490).background(Color(nsColor: Theme.workspace))
-            .tint(Theme.accent).preferredColorScheme(.light)
+            .tint(Theme.accent)
             .onChange(of: recall.id) { if reframe { model.rangeAction = nil } }
             .task {
                 if reframe {

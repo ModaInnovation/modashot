@@ -225,7 +225,6 @@ extension Studio {
         window.title = tr("批量处理截图…").replacingOccurrences(of: "…", with: "")
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.appearance = NSAppearance(named: .aqua)
         batchWindow = window
         window.center()
         presentWindow(window)
@@ -272,7 +271,7 @@ private struct BatchView: View {
                                 .disabled(index == 0).help(tr("上移"))
                             Button { images.swapAt(index, index + 1) } label: { Image(systemName: "arrow.down") }
                                 .disabled(index == images.count - 1).help(tr("下移"))
-                        }.padding(10).background(item.selected ? Theme.accent.opacity(0.08) : Color.white,
+                        }.padding(10).background(item.selected ? Theme.accent.opacity(0.08) : Theme.card,
                             in: RoundedRectangle(cornerRadius: 12))
                             .contextMenu {
                                 Button(tr("从本次批量处理中移除")) {
@@ -310,7 +309,7 @@ private struct BatchView: View {
                 }.disabled(selected.isEmpty).buttonStyle(.borderedProminent)
             }
         }.disabled(busy).padding(18).frame(width: 630, height: min(620, 182 + CGFloat(entries.count) * 80))
-            .background(Color(nsColor: Theme.workspace)).tint(Theme.accent).preferredColorScheme(.light)
+            .background(Color(nsColor: Theme.workspace)).tint(Theme.accent)
             .onDisappear { operation?.cancel() }
             .task {
                 defer { busy = false }

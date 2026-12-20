@@ -41,11 +41,40 @@ extension EditorModel {
 struct SelectionTools: View {
     @ObservedObject var model: EditorModel
     let compact: Bool
-    @ViewState private var showStyle = false
     private var tools: [DrawingTool] { DrawingTool.allCases.filter { $0 != .crop } }
+    private var quickPalette: [Int] { compact ? [0, 1, 3, 5, 8, 10] : [0, 1, 2, 3, 5, 6, 8, 10] }
+
+    private var strokePresets: [CGFloat] {
+        switch model.activeTool {
+        case .mosaic: return [6, 12, 20]
+        case .text, .number: return [16, 24, 36]
+        case .marker: return [10, 18, 28]
+        default: return [2, 4, 7]
+        }
+    }
+
+    private var currentSize: CGFloat {
+        [.text, .number].contains(model.activeTool) ? model.ink.fontSize : model.ink.width
+    }
+
+    private func applySize(_ value: CGFloat) {
+        var ink = model.ink
+        if [.text, .number].contains(model.activeTool) {
+            ink.fontSize = value
+        } else {
+            ink.width = value
+        }
+        model.updateInk(ink)
+    }
+
+    private func applyColor(_ color: NSColor) {
+        var ink = model.ink
+        ink.color = color
+        model.updateInk(ink)
+    }
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: compact ? 3 : 5) {
             if compact {
                 Menu {
                     ForEach(tools, id: \.self) { tool in
@@ -54,44 +83,108 @@ struct SelectionTools: View {
                         }
                     }
                 } label: {
-                    Image(systemName: model.tool.symbol ?? "checkerboard.rectangle").font(.system(size: 16))
+                    HStack(spacing: 3) {
+                        Image(systemName: model.tool.symbol ?? "checkerboard.rectangle").font(.system(size: 14, weight: .medium))
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).opacity(0.75)
+                    }
+                    .frame(minWidth: 34, minHeight: 26)
+                    .contentShape(Capsule())
                 }.menuStyle(.borderlessButton).fixedSize().help(tr(model.tool.rawValue))
             } else {
                 ForEach(tools, id: \.self) { tool in
-                    ToolButton(symbol: tool.symbol, title: tr(tool.rawValue) + "　" + tool.key.uppercased(),
-                        active: model.tool == tool, size: 16) {
-                        model.choose(tool)
-                    }
+                    compactToolButton(tool)
                 }
             }
-            Button {
-                model.canvas?.finishEditing()
-                showStyle.toggle()
-            } label: {
-                Group {
-                    if model.activeTool == .select || model.activeTool == .mosaic {
-                        Image(systemName: "paintpalette").font(.system(size: 16))
-                    } else {
-                        Circle().fill(Color(nsColor: model.ink.color)).frame(width: 17, height: 17)
-                            .overlay(Circle().stroke(Theme.rule, lineWidth: 0.8))
-                    }
-                }.frame(width: 35, height: 35).contentShape(Circle())
-            }.buttonStyle(.plain).help(tr("标注样式")).accessibilityLabel(tr("标注样式"))
-                .popover(isPresented: $showStyle) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Inspector(model: model, inline: true).stylePanel
-                        if model.activeTool != .select {
-                            Button(tr("恢复默认")) { model.updateInk(Ink(model.activeTool)) }
+            Divider().frame(height: 16).opacity(0.35)
+            if model.activeTool != .select && model.activeTool != .mosaic {
+                HStack(spacing: compact ? 4 : 5) {
+                    ForEach(quickPalette, id: \.self) { idx in
+                        let color = Ink.palette[idx]
+                        let isSelected = model.ink.color == color
+                        Button {
+                            applyColor(color)
+                        } label: {
+                            Circle().fill(Color(nsColor: color))
+                                .frame(width: 14, height: 14)
+                                .overlay(Circle().stroke(Color.white.opacity(idx == 8 ? 0.45 : 0.25), lineWidth: 0.7))
+                                .overlay(
+                                    Circle().stroke(isSelected ? Theme.accent : .clear, lineWidth: 1.8)
+                                        .padding(-2.5)
+                                )
+                                .frame(width: 20, height: 24)
+                                .contentShape(Rectangle())
                         }
-                    }.frame(width: 232).padding(16).tint(Theme.accent)
+                        .buttonStyle(.plain)
+                        .help(tr("颜色"))
+                        .accessibilityLabel(tr("颜色"))
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
                 }
-            Separator()
-            ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销　⌘Z"), size: 15) {
-                model.undo()
-            }.disabled(!model.canUndo)
-            ToolButton(symbol: "arrow.uturn.forward", title: tr("重做　⇧⌘Z"), size: 15) {
-                model.undo(true)
-            }.disabled(!model.canRedo)
+                Divider().frame(height: 16).opacity(0.35)
+            }
+            if model.activeTool != .select {
+                HStack(spacing: 2) {
+                    ForEach(Array(strokePresets.enumerated()), id: \.offset) { index, value in
+                        let dotSize: CGFloat = index == 0 ? 5 : (index == 1 ? 8 : 11)
+                        let isSelected = abs(currentSize - value) < (index == 2 ? 999 : (strokePresets[index + 1] - value) / 2)
+                            && (index == 0 || abs(currentSize - value) <= abs(currentSize - strokePresets[index - 1]))
+                        Button {
+                            applySize(value)
+                        } label: {
+                            Circle()
+                                .fill(isSelected ? Theme.accent : Color.white.opacity(0.85))
+                                .frame(width: dotSize, height: dotSize)
+                                .frame(width: 22, height: 24)
+                                .background(isSelected ? Theme.accent.opacity(0.22) : .clear, in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(tr("粗细") + " \(Int(value))　[ / ]")
+                        .accessibilityLabel(tr("粗细") + " \(Int(value))")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                Divider().frame(height: 16).opacity(0.35)
+            }
+            Button { model.undo() } label: {
+                Image(systemName: "arrow.uturn.backward").font(.system(size: 12.5, weight: .medium))
+                    .frame(width: 26, height: 26).contentShape(Circle())
+            }
+            .buttonStyle(.plain).disabled(!model.canUndo)
+            .opacity(model.canUndo ? 0.95 : 0.35)
+            .help(tr("撤销　⌘Z")).accessibilityLabel(tr("撤销　⌘Z"))
+
+            Button { model.undo(true) } label: {
+                Image(systemName: "arrow.uturn.forward").font(.system(size: 12.5, weight: .medium))
+                    .frame(width: 26, height: 26).contentShape(Circle())
+            }
+            .buttonStyle(.plain).disabled(!model.canRedo)
+            .opacity(model.canRedo ? 0.95 : 0.35)
+            .help(tr("重做　⇧⌘Z")).accessibilityLabel(tr("重做　⇧⌘Z"))
         }
+        .frame(height: 32)
+    }
+
+    private func compactToolButton(_ tool: DrawingTool) -> some View {
+        let active = model.tool == tool
+        return Button { model.choose(tool) } label: {
+            Group {
+                if tool.symbol == "textformat" {
+                    Text("T").font(.system(size: 15, weight: .semibold, design: .serif))
+                } else if let symbol = tool.symbol {
+                    Image(systemName: symbol).font(.system(size: 13.5, weight: .medium))
+                } else {
+                    Image(systemName: "checkerboard.rectangle").font(.system(size: 13.5, weight: .medium))
+                }
+            }
+            .frame(width: 26, height: 26)
+            .foregroundStyle(active ? Color.white : Color.white.opacity(0.9))
+            .background(active ? Theme.accent : .clear, in: Circle())
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(tr(tool.rawValue) + "　" + tool.key.uppercased())
+        .accessibilityLabel(tr(tool.rawValue) + "　" + tool.key.uppercased())
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }

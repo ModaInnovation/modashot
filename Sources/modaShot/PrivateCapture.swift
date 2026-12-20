@@ -128,7 +128,7 @@ struct PrivacyView: View {
                 Button(tr("确认并复制")) { review.confirm(save: false) }.buttonStyle(.borderedProminent).disabled(review.scanning)
             }.disabled(review.exporting)
         }.padding(22).frame(minWidth: 680, minHeight: 430).tint(Theme.accent)
-            .background(Color(nsColor: Theme.workspace)).preferredColorScheme(.light)
+            .background(Color(nsColor: Theme.workspace))
             .task { await review.scan() }
     }
 
@@ -174,7 +174,6 @@ extension Studio {
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.delegate = self
-        window.appearance = NSAppearance(named: .aqua)
         window.setContentSize(CGSize(width: 900, height: 600))
         window.center()
         review.window = window

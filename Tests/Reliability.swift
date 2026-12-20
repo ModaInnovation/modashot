@@ -934,6 +934,9 @@ extension Smoke {
         studio.privacy = privacyReview
         var installChoiceInvoked = false
         center.showReady { _ in installChoiceInvoked = true }
+        try check(!installChoiceInvoked && center.phase == .ready,
+            "后台就绪态不应静默触发安装。")
+        center.install()
         try check(!installChoiceInvoked && center.blocker != nil && center.phase == .ready,
             "存在进行中操作时 updateBlocker 未拦截更新安装。")
         center.cancel()
@@ -989,6 +992,7 @@ extension Smoke {
         let privacyReview = PrivacyReview(image: Artwork.bitmap(16, 16)!.makeImage()!, scale: 1, settings: studio.settings)
         studio.privacy = privacyReview
         updateCenter.showReady { _ in }
+        updateCenter.install()
         updateCenter.cancel()
         studio.privacy = nil
         let updaterEvents = diagCenter.recentEntries(category: "updater")
