@@ -51,7 +51,7 @@ enum Shortcut: String, CaseIterable, Codable, HotKeyAction {
         case .gif: key = (kVK_ANSI_G, "G")
         case .movie: key = (kVK_ANSI_V, "V")
         case .stop: key = (kVK_ANSI_S, "S")
-        case .pause: key = (kVK_Space, "空格")
+        case .pause: key = (kVK_Space, tr("空格"))
         case .repeatArea, .quickCopy, .quickEdit, .quickSave, .editLast, .copyLast, .reframeLast,
             .privateShot, .multiArea: return nil
         }

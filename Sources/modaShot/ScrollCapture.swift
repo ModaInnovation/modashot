@@ -43,6 +43,7 @@ private struct StripSamples {
         guard length == next.length, length >= 48 else { return nil }
         let lanes = Self.lanes
         let margin = max(2, length / 12)
+        // 保留足够的重叠区域，避免重复内容在大位移下被误判为有效接缝。
         let maxShift = length * 7 / 10
         func score(_ shift: Int, probes: Int) -> Double {
             let available = length - shift - margin * 2
@@ -352,6 +353,9 @@ private final class ScrollRegionBorderView: NSView {
 
 @MainActor
 final class ScrollCapture: ObservableObject {
+    // 留出时间让用户完成一次滚动并让页面停稳，避免 220ms 采样造成追着滚动操作连续取帧。
+    static let samplingInterval = Duration.milliseconds(360)
+    static let mismatchInterval = Duration.milliseconds(520)
     enum Edit { case undo, adjust(Int) }
     enum HotKeyAction: Equatable { case finish, cancel, undo }
     @Published var status = tr("准备中…")
@@ -393,7 +397,8 @@ final class ScrollCapture: ObservableObject {
             if paused {
                 await withCheckedContinuation { waiting = $0 }
             } else {
-                let timer = Task<Void, Never> { try? await Task.sleep(for: .milliseconds(220)) }
+                let interval = matchFailed ? Self.mismatchInterval : Self.samplingInterval
+                let timer = Task<Void, Never> { try? await Task.sleep(for: interval) }
                 delay = timer
                 await timer.value
                 delay = nil

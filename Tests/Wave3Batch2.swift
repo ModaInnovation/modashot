@@ -286,12 +286,37 @@ struct Wave3Batch2Tests {
             "历史与存储",
             "管理已编辑草稿、截图历史与录制缓存。",
             "后台安全保留未导出片段，按需清理已导出文件。",
+            "简体中文",
+            "空格",
+            "为常用截图流程设置快捷键和默认行为。",
+            "决定截图中包含哪些屏幕内容。",
+            "决定松手后的行为和截图完成后的交付方式。",
+            "可填写内部域名、客户名或项目名。",
+            "在本机保留已编辑截图的原图和标注。",
+            "在本机匹配整行文字，分享前请核对遮挡结果。",
+            "声音",
+            "完成后打开",
+            "截图流程",
+            "控制最近捕捉中原图的保留时间和数量。",
+            "画面",
+            "设置格式、保存位置和文件名。",
+            "设置浮窗的位置、大小和关闭行为。",
+            "输出分辨率",
+            "配置打开编辑器时默认使用的工具和样式。",
+            "重置所有标注样式",
+            "默认保存位置",
         ]
         for key in requiredKeys {
             let translated = try #require(table[key], "Missing English translation for key: \(key)")
             #expect(!translated.isEmpty)
             #expect(translated != key, "Untranslated English value for key: \(key)")
         }
+
+        let previous = ModaLocale.shared.preference
+        defer { ModaLocale.shared.preference = previous }
+        ModaLocale.shared.preference = .english
+        #expect(tr("简体中文") == "Simplified Chinese")
+        #expect(Shortcut.pause.standard?.name == "Space")
     }
 
     @Test("CaptureBar and RecordingPreferences no longer use scattered @AppStorage")
