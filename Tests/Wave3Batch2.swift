@@ -312,11 +312,26 @@ struct Wave3Batch2Tests {
             #expect(translated != key, "Untranslated English value for key: \(key)")
         }
 
-        let previous = ModaLocale.shared.preference
-        defer { ModaLocale.shared.preference = previous }
-        ModaLocale.shared.preference = .english
-        #expect(tr("简体中文") == "Simplified Chinese")
-        #expect(Shortcut.pause.standard?.name == "Space")
+        let suite = "modaShot.wave3b2.localization.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let locale = AppLocale(defaults: defaults)
+        locale.preference = .english
+        #expect(locale.string("简体中文") == "Simplified Chinese")
+        let pause = try #require(Shortcut.pause.standard)
+        #expect(pause.name == "空格")
+        #expect(pause.display(in: locale) == "⌃⇧Space")
+        locale.preference = .chinese
+        #expect(pause.display(in: locale) == "⌃⇧空格")
+    }
+
+    @Test("Scroll capture adapts cadence for normal frames and failed matches")
+    @MainActor func scrollCaptureCadencePolicy() {
+        let normal = ScrollCapture.nextFrameInterval(matchFailed: false)
+        let retry = ScrollCapture.nextFrameInterval(matchFailed: true)
+        #expect(normal == .milliseconds(280))
+        #expect(retry == .milliseconds(180))
+        #expect(retry < normal)
     }
 
     @Test("CaptureBar and RecordingPreferences no longer use scattered @AppStorage")

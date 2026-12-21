@@ -353,9 +353,14 @@ private final class ScrollRegionBorderView: NSView {
 
 @MainActor
 final class ScrollCapture: ObservableObject {
-    // 留出时间让用户完成一次滚动并让页面停稳，避免 220ms 采样造成追着滚动操作连续取帧。
-    static let samplingInterval = Duration.milliseconds(360)
-    static let mismatchInterval = Duration.milliseconds(520)
+    // 70% 的匹配位移上限要求保留足够重叠，280ms 给用户更顺手的滚动节奏。
+    static let samplingInterval = Duration.milliseconds(280)
+    // 匹配失败时快速重试，缩短恢复空窗并尽快捕获用户放慢后的下一帧。
+    static let mismatchRetryInterval = Duration.milliseconds(180)
+
+    static func nextFrameInterval(matchFailed: Bool) -> Duration {
+        matchFailed ? mismatchRetryInterval : samplingInterval
+    }
     enum Edit { case undo, adjust(Int) }
     enum HotKeyAction: Equatable { case finish, cancel, undo }
     @Published var status = tr("准备中…")
@@ -397,7 +402,7 @@ final class ScrollCapture: ObservableObject {
             if paused {
                 await withCheckedContinuation { waiting = $0 }
             } else {
-                let interval = matchFailed ? Self.mismatchInterval : Self.samplingInterval
+                let interval = Self.nextFrameInterval(matchFailed: matchFailed)
                 let timer = Task<Void, Never> { try? await Task.sleep(for: interval) }
                 delay = timer
                 await timer.value
