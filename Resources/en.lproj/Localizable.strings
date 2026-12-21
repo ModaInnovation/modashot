@@ -1,5 +1,6 @@
 "语言" = "Language";
 "跟随系统" = "Follow System";
+"简体中文" = "Simplified Chinese";
 "空格切换窗口，回车确认，Esc 取消。" = "Space switches to window capture. Return confirms. Esc cancels.";
 "官网" = "Website";
 "访问 modaShot 官网" = "Visit the modaShot website";
@@ -64,6 +65,7 @@
 "捕捉方案 2" = "Capture Plan 2";
 "捕捉方案 3" = "Capture Plan 3";
 "捕捉方案" = "Capture Plans";
+"为常用截图流程设置快捷键和默认行为。" = "Set shortcuts and default behavior for common capture workflows.";
 "编辑捕捉方案…" = "Edit Capture Plans…";
 "方案名称" = "Plan name";
 "重置方案" = "Reset Plan";
@@ -71,6 +73,22 @@
 "开启" = "On";
 "跟随设置" = "Use Defaults";
 "请先完成当前操作。" = "Finish the current action first.";
+"决定截图中包含哪些屏幕内容。" = "Choose which screen contents to include in screenshots.";
+"决定松手后的行为和截图完成后的交付方式。" = "Choose what happens on release and how completed screenshots are delivered.";
+"可填写内部域名、客户名或项目名。" = "Enter internal domains, client names or project names.";
+"在本机保留已编辑截图的原图和标注。" = "Keep originals and annotations for edited screenshots on this Mac.";
+"在本机匹配整行文字，分享前请核对遮挡结果。" = "Match entire lines on this Mac and review redactions before sharing.";
+"声音" = "Audio";
+"完成后打开" = "Open after completion";
+"截图流程" = "Screenshot Workflow";
+"控制最近捕捉中原图的保留时间和数量。" = "Control how long and how many originals stay in recent captures.";
+"画面" = "Screen";
+"设置格式、保存位置和文件名。" = "Set the format, save location and filename.";
+"设置浮窗的位置、大小和关闭行为。" = "Set the preview position, size and close behavior.";
+"输出分辨率" = "Output Resolution";
+"配置打开编辑器时默认使用的工具和样式。" = "Configure the default tools and styles used when opening the editor.";
+"重置所有标注样式" = "Reset All Annotation Styles";
+"默认保存位置" = "Default Save Location";
 "Start modaShot Capture" = "Start modaShot Capture";
 "Capture Mode" = "Capture Mode";
 "Capture Area" = "Capture Area";

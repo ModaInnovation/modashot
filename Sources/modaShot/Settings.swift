@@ -462,7 +462,7 @@ struct GeneralPreferences: View {
                 ModaSettingRow(tr("语言"), "globe") {
                     Picker(tr("语言"), selection: $appLocale.preference) {
                         Text(tr("跟随系统")).tag(ModaLanguage.system)
-                        Text(verbatim: "简体中文").tag(ModaLanguage.chinese)
+                        Text(tr("简体中文")).tag(ModaLanguage.chinese)
                         Text(verbatim: "English").tag(ModaLanguage.english)
                     }
                     .labelsHidden()

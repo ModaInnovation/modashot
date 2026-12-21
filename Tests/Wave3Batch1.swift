@@ -167,10 +167,12 @@ struct Wave3Batch1Tests {
 
     @Test("English localization contains Application entry")
     func applicationEnglishLocalization() throws {
-        let previous = ModaLocale.shared.preference
-        defer { ModaLocale.shared.preference = previous }
-        ModaLocale.shared.preference = .english
-        #expect(tr("应用") == "Application")
+        let suite = "modaShot.wave3b1.localization.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let locale = AppLocale(defaults: defaults)
+        locale.preference = .english
+        #expect(locale.string("应用") == "Application")
     }
 
     @Test("Studio tracks and clears pinned images")

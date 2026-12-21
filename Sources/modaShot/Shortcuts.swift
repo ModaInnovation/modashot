@@ -51,6 +51,8 @@ enum Shortcut: String, CaseIterable, Codable, HotKeyAction {
         case .gif: key = (kVK_ANSI_G, "G")
         case .movie: key = (kVK_ANSI_V, "V")
         case .stop: key = (kVK_ANSI_S, "S")
+        // KeyCombo.name 会持久化并参与稳定诊断。KeyCombo.display(in:) 负责展示层的空格键本地化，
+        // 因此这里必须使用跨语言稳定的值。
         case .pause: key = (kVK_Space, "空格")
         case .repeatArea, .quickCopy, .quickEdit, .quickSave, .editLast, .copyLast, .reframeLast,
             .privateShot, .multiArea: return nil
