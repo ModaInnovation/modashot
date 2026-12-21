@@ -16,21 +16,21 @@ permissions:
 jobs:
   ci:
     if: github.ref_type != 'tag' && github.event_name != 'release'
-    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@8bbe6a4f538b7f1146ccd46dd15c1953a1a03eee
+    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@54495e21138d17012c55fba65143df9778eb01c3
     with:
       build_mode: swiftpm
       extra_resources: 'Lago.jpg Sounds'
       test_command: 'bash Tests/run.sh --ci'
       post_bundle_script: 'Scripts/intents.sh'
       expected_feed_url: 'https://modainnovation.com/modashot/releases/latest/download/appcast.xml'
-      infra_ref: 8bbe6a4f538b7f1146ccd46dd15c1953a1a03eee
+      infra_ref: 54495e21138d17012c55fba65143df9778eb01c3
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository_id == '1500125019' && vars.MODASHOT_LOCAL_SIGNING != 'true'
     permissions:
       contents: write
       actions: read
-    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@8bbe6a4f538b7f1146ccd46dd15c1953a1a03eee
+    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@54495e21138d17012c55fba65143df9778eb01c3
     with:
       build_mode: swiftpm
       extra_resources: 'Lago.jpg Sounds'
@@ -42,7 +42,9 @@ jobs:
       signing_cert_sha256: '1C:19:0B:E8:9E:4A:6E:CE:3A:2C:28:EE:E6:17:7B:B4:4D:3A:04:95:00:D5:78:D3:F4:71:D1:AB:A8:48:FA:05'
       require_signing_cert_sha256: true
       require_r2_upload: true
-      infra_ref: 8bbe6a4f538b7f1146ccd46dd15c1953a1a03eee
+      product_id: 'moda.shot'
+      require_product_index_update: true
+      infra_ref: 54495e21138d17012c55fba65143df9778eb01c3
     secrets: inherit
 
   verify-downloads:
@@ -51,7 +53,7 @@ jobs:
     if: ${{ !cancelled() && (needs.release.result == 'success' || github.event_name == 'release') }}
     permissions:
       contents: read
-    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@8bbe6a4f538b7f1146ccd46dd15c1953a1a03eee
+    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@54495e21138d17012c55fba65143df9778eb01c3
     with:
       extra_download_urls: 'https://modainnovation.com/modashot/download'
-      infra_ref: 8bbe6a4f538b7f1146ccd46dd15c1953a1a03eee
+      infra_ref: 54495e21138d17012c55fba65143df9778eb01c3
