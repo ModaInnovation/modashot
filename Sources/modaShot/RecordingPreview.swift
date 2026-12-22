@@ -124,6 +124,7 @@ private struct RecordingCard: View {
                     Color.clear.contentShape(Rectangle()).onTapGesture { model.play() }
                         .onDrag { model.transfer.dragProvider() }
                         .help(tr("点按播放或暂停，拖出文件"))
+                        .accessibilityLabel(tr("点按播放或暂停，拖出文件")).accessibilityAddTraits(.isButton)
                     if !model.playing || hover {
                         Image(systemName: model.playing ? "pause.fill" : "play.fill").font(.title3)
                             .frame(width: 38, height: 38).floatingSurface(Circle()).allowsHitTesting(false)

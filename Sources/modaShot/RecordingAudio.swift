@@ -118,8 +118,12 @@ struct RecordingLevels: View {
                         }
                     }
                 } label: {
-                    meter(recorder.microphone, icon: "mic.fill", name: tr("麦克风"))
-                }.menuStyle(.borderlessButton).fixedSize().help(recorder.microphoneName)
+                    // 无边框菜单样式只保留图标，电平条不会显示，因此用按钮样式并自绘箭头。
+                    HStack(spacing: 4) {
+                        meter(recorder.microphone, icon: "mic.fill", name: tr("麦克风"))
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).accessibilityHidden(true)
+                    }.contentShape(Rectangle())
+                }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help(recorder.microphoneName)
                     .disabled(recorder.changing || recorder.switching)
             } else { Image(systemName: "mic.slash").foregroundStyle(.secondary) }
             if recorder.options.systemAudio {

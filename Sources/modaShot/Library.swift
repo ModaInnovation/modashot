@@ -526,7 +526,7 @@ struct PreviewView: View {
             }
             .overlay(alignment: vertical ? .bottomTrailing : .bottom) {
                 if showingTools {
-                    actions.padding(10)
+                    actions
                         .transition(reduceMotion ? .opacity : .offset(y: 6).combined(with: .opacity))
                 }
             }
@@ -563,33 +563,47 @@ struct PreviewView: View {
         Button(tr("关闭全部浮窗")) { card.closeAll?() }
     }
 
-    private var actions: some View {
+    // 浮窗可以比完整操作栏窄。先缩小按钮，仍放不下时只留复制、保存和标注，其余在「更多操作」中。
+    @ViewBuilder private var actions: some View {
+        if vertical {
+            strip(35, full: false).padding(10)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                strip(35, full: true)
+                strip(30, full: true)
+                strip(35, full: false)
+            }
+            // 矮浮窗的操作栏与角上的关闭、更多按钮同高，两侧要让出它们的位置。
+            .padding(.horizontal, card.size.height < 100 ? 37 : 10).padding(.vertical, 10)
+        }
+    }
+
+    private func strip(_ side: CGFloat, full: Bool) -> some View {
         let layout = vertical ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
         return layout {
             ToolButton(
                 symbol: card.notice == .copied ? "checkmark.circle.fill" : "square.on.square",
-                title: tr("复制"), active: card.notice == .copied, size: 15
+                title: tr("复制"), active: card.notice == .copied, size: 15, buttonSize: side
             ) {
                 card.action(copy: true)
             }.disabled(card.working)
             ToolButton(
                 symbol: card.notice == .saved ? "checkmark.circle.fill" : "square.and.arrow.down",
-                title: tr("保存…"), active: card.notice == .saved, size: 15
+                title: tr("保存…"), active: card.notice == .saved, size: 15, buttonSize: side
             ) {
                 card.action(copy: false)
             }.disabled(card.working)
-            ToolButton(
-                symbol: "text.viewfinder",
-                title: tr("识别并复制文字"), size: 15
-            ) {
-                card.scan(qr: false)
-            }.disabled(card.working)
-            ToolButton(symbol: "pin", title: tr("置顶图片"), size: 15, perform: card.pin)
-                .disabled(card.working)
+            if full {
+                ToolButton(symbol: "text.viewfinder", title: tr("识别并复制文字"), size: 15, buttonSize: side) {
+                    card.scan(qr: false)
+                }.disabled(card.working)
+                ToolButton(symbol: "pin", title: tr("置顶图片"), size: 15, buttonSize: side, perform: card.pin)
+                    .disabled(card.working)
+            }
             Button(action: card.edit) {
                 Image(systemName: "pencil").font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white).frame(width: 34, height: 34)
-                    .background(Theme.accent, in: Circle()).contentShape(Circle())
+                    .foregroundStyle(.white).frame(width: side - 1, height: side - 1)
+                    .background(Theme.accentFill, in: Circle()).contentShape(Circle())
             }.buttonStyle(.plain).accessibilityLabel(tr("标注")).help(tr("标注"))
         }.padding(5).floatingSurface(Capsule())
     }

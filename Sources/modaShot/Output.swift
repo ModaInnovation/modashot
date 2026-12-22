@@ -30,11 +30,11 @@ struct OutputSettings: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
-                        .frame(width: 164)
+                        .fixedSize()
                     }
                 }
                 ModaSettingsDivider()
-                ModaSettingRow(tr("浮窗大小"), "rectangle.resize") {
+                ModaSettingRow(tr("浮窗大小"), "aspectratio") {
                     Picker(tr("浮窗大小"), selection: $settings.output.previewSize) {
                         Text(tr("小")).tag(0)
                         Text(tr("中")).tag(1)
@@ -42,7 +42,7 @@ struct OutputSettings: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 190)
+                    .fixedSize()
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("连续截图时堆叠浮窗"), "square.stack") {
@@ -86,7 +86,7 @@ struct OutputSettings: View {
                     .help(settings.folder.path)
                 }
                 ModaSettingsDivider()
-                ModaSettingRow(tr("命名模板"), "textformat") {
+                ModaSettingRow(tr("命名模板"), "tag") {
                     HStack(spacing: 6) {
                         TextField(CaptureName.template(CaptureName.standard, in: appLocale.language), text: Binding(
                             get: { CaptureName.template(settings.nameTemplate, in: appLocale.language) },
@@ -105,13 +105,13 @@ struct OutputSettings: View {
                         }
                         .menuStyle(.borderlessButton)
                         .fixedSize()
-                        .help(tr("追加命名变量"))
+                        .help(tr("追加命名变量")).accessibilityLabel(tr("追加命名变量"))
                         Button { settings.nameTemplate = CaptureName.standard } label: {
                             Image(systemName: "arrow.counterclockwise")
                         }
                         .buttonStyle(.plain)
                         .disabled(settings.nameTemplate == CaptureName.standard)
-                        .help(tr("恢复默认命名模板"))
+                        .help(tr("恢复默认命名模板")).accessibilityLabel(tr("恢复默认命名模板"))
                     }
                 }
                 ModaSettingsDivider()
@@ -241,15 +241,8 @@ struct OutputSettings: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 190)
+            .fixedSize()
         }
-    }
-
-    private func resolution(_ title: String, _ binding: Binding<Bool>) -> some View {
-        Picker(title, selection: binding) {
-            Text(tr("原始像素")).tag(false)
-            Text("1×").tag(true)
-        }.pickerStyle(.segmented)
     }
 }
 

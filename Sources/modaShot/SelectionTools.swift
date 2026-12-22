@@ -44,29 +44,6 @@ struct SelectionTools: View {
     private var tools: [DrawingTool] { DrawingTool.allCases.filter { $0 != .crop } }
     private var quickPalette: [Int] { compact ? [0, 1, 3, 5, 8, 10] : [0, 1, 2, 3, 5, 6, 8, 10] }
 
-    private var strokePresets: [CGFloat] {
-        switch model.activeTool {
-        case .mosaic: return [6, 12, 20]
-        case .text, .number: return [16, 24, 36]
-        case .marker: return [10, 18, 28]
-        default: return [2, 4, 7]
-        }
-    }
-
-    private var currentSize: CGFloat {
-        [.text, .number].contains(model.activeTool) ? model.ink.fontSize : model.ink.width
-    }
-
-    private func applySize(_ value: CGFloat) {
-        var ink = model.ink
-        if [.text, .number].contains(model.activeTool) {
-            ink.fontSize = value
-        } else {
-            ink.width = value
-        }
-        model.updateInk(ink)
-    }
-
     private func applyColor(_ color: NSColor) {
         var ink = model.ink
         ink.color = color
@@ -115,8 +92,8 @@ struct SelectionTools: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help(tr("颜色"))
-                        .accessibilityLabel(tr("颜色"))
+                        .help(Ink.paletteNames[idx])
+                        .accessibilityLabel(Ink.paletteNames[idx])
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
@@ -124,12 +101,11 @@ struct SelectionTools: View {
             }
             if model.activeTool != .select {
                 HStack(spacing: 2) {
-                    ForEach(Array(strokePresets.enumerated()), id: \.offset) { index, value in
+                    ForEach(Array(model.sizePresets.enumerated()), id: \.offset) { index, value in
                         let dotSize: CGFloat = index == 0 ? 5 : (index == 1 ? 8 : 11)
-                        let isSelected = abs(currentSize - value) < (index == 2 ? 999 : (strokePresets[index + 1] - value) / 2)
-                            && (index == 0 || abs(currentSize - value) <= abs(currentSize - strokePresets[index - 1]))
+                        let isSelected = model.selectedPreset == value
                         Button {
-                            applySize(value)
+                            model.applyPreset(value)
                         } label: {
                             Circle()
                                 .fill(isSelected ? Theme.accent : Color.white.opacity(0.85))
@@ -139,8 +115,8 @@ struct SelectionTools: View {
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .help(tr("粗细") + " \(Int(value))　[ / ]")
-                        .accessibilityLabel(tr("粗细") + " \(Int(value))")
+                        .help(model.sizeLabel + " \(Int(value)) px　[ / ]")
+                        .accessibilityLabel(model.sizeLabel + " \(Int(value)) px")
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
@@ -179,7 +155,7 @@ struct SelectionTools: View {
             }
             .frame(width: 26, height: 26)
             .foregroundStyle(active ? Color.white : Color.white.opacity(0.9))
-            .background(active ? Theme.accent : .clear, in: Circle())
+            .background(active ? Theme.accentFill : .clear, in: Circle())
             .contentShape(Circle())
         }
         .buttonStyle(.plain)

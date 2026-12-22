@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import ModaDesign
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -136,7 +137,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             item.visibilityPriority = .high
             if #available(macOS 26.0, *) {
                 item.style = .prominent
-                item.backgroundTintColor = Theme.tint
+                item.backgroundTintColor = ModaTheme.nsAccentFill
             }
         }
         if let editor, [.copyImage, .saveImage, .scanText, .pinImage].contains(id) {

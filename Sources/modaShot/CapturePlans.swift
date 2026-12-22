@@ -1,3 +1,4 @@
+import ModaDesign
 import SwiftUI
 
 struct CapturePlan: Codable, Equatable {
@@ -41,56 +42,81 @@ struct CapturePlanSettings: View {
     @ObservedObject var settings: ScreenshotSettings
     let key: Shortcut
     @Binding var plan: CapturePlan
+    @ViewState private var confirmingReset = false
 
     var body: some View {
-        TextField(tr("方案名称"), text: $plan.name, prompt: Text(key.title))
-            .onChange(of: plan.name) { plan.name = String(plan.name.prefix(32)) }
-        Picker(tr("捕捉范围"), selection: $plan.scope) {
-            ForEach(Scope.allCases, id: \.self) { Text(tr($0.rawValue)).tag($0) }
-        }.pickerStyle(.segmented)
-        .onChange(of: plan.scope) { if plan.scope != .area { plan.scroll = nil } }
+        ModaSettingRow(tr("方案名称")) {
+            TextField(tr("方案名称"), text: $plan.name, prompt: Text(key.title))
+                .textFieldStyle(.roundedBorder).labelsHidden().frame(width: 230)
+                .onChange(of: plan.name) { plan.name = String(plan.name.prefix(32)) }
+        }
+        row(tr("捕捉范围")) {
+            Picker(tr("捕捉范围"), selection: $plan.scope) {
+                ForEach(Scope.allCases, id: \.self) { Text(tr($0.rawValue)).tag($0) }
+            }.pickerStyle(.segmented)
+            .onChange(of: plan.scope) { if plan.scope != .area { plan.scroll = nil } }
+        }
         if plan.scope == .area {
-            Picker(tr("滚动截图"), selection: $plan.scroll) {
-                Text(tr("关闭")).tag(ScrollAxis?.none)
-                ForEach(ScrollAxis.allCases, id: \.self) { Text(tr($0.rawValue)).tag(Optional($0)) }
+            row(tr("滚动截图")) {
+                Picker(tr("滚动截图"), selection: $plan.scroll) {
+                    Text(tr("关闭")).tag(ScrollAxis?.none)
+                    ForEach(ScrollAxis.allCases, id: \.self) { Text(tr($0.rawValue)).tag(Optional($0)) }
+                }
             }
         }
-        Picker(tr("截图后"), selection: Binding(
-            get: { settings.workflow(key) }, set: { settings.workflows[key.rawValue] = $0 })
-        ) {
-            let chosen = settings.workflow(key)
-            let choices = settings.choices
-            ForEach(choices.contains(chosen) ? choices : choices + [chosen], id: \.self) { action in
-                Text(action.title).tag(action)
+        row(tr("截图后")) {
+            Picker(tr("截图后"), selection: Binding(
+                get: { settings.workflow(key) }, set: { settings.workflows[key.rawValue] = $0 })
+            ) {
+                let chosen = settings.workflow(key)
+                let choices = settings.choices
+                ForEach(choices.contains(chosen) ? choices : choices + [chosen], id: \.self) { action in
+                    Text(action.title).tag(action)
+                }
             }
         }
         if settings.workflow(key).saves {
-            LabeledContent(tr("保存位置")) {
+            row(tr("保存位置")) {
                 Button(settings.saveFolder(key).lastPathComponent) {
                     let panel = NSOpenPanel()
                     panel.canChooseFiles = false
                     panel.canChooseDirectories = true
                     panel.directoryURL = settings.saveFolder(key)
                     if panel.runModal() == .OK { settings.folders[key.rawValue] = panel.url?.path }
-                }.help(settings.saveFolder(key).path)
+                }.buttonStyle(ActionStyle()).help(settings.saveFolder(key).path)
             }
         }
         if plan.scope == .area && plan.scroll == nil { option(tr("松手截图"), $plan.instant) }
         if plan.scroll == nil { option(tr("截图时冻结画面"), $plan.freeze) }
         if plan.scroll == nil { option(tr("包含鼠标指针"), $plan.cursor) }
         if plan.scope != .window { option(tr("隐藏桌面图标"), $plan.hideIcons) }
-        Button(tr("重置方案")) {
-            settings.plans[key.rawValue] = nil
-            settings.workflows[key.rawValue] = nil
-            settings.folders[key.rawValue] = nil
+        row(tr("重置方案")) {
+            Button(tr("重置")) { confirmingReset = true }.buttonStyle(ActionStyle(destructive: true))
+        }
+        .alert(tr("重置「%@」？", plan.title(for: key)), isPresented: $confirmingReset) {
+            Button(tr("取消"), role: .cancel) {}
+            Button(tr("重置"), role: .destructive) {
+                settings.plans[key.rawValue] = nil
+                settings.workflows[key.rawValue] = nil
+                settings.folders[key.rawValue] = nil
+            }
+        } message: {
+            Text(tr("方案名称、范围、截图后动作和保存位置会恢复默认，快捷键不受影响。"))
         }
     }
 
+    @ViewBuilder private func row<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
+        ModaSettingsDivider()
+        ModaSettingRow(title) { control().labelsHidden().fixedSize() }
+    }
+
     private func option(_ title: String, _ value: Binding<Bool?>) -> some View {
-        Picker(title, selection: value) {
-            Text(tr("跟随设置")).tag(Bool?.none)
-            Text(tr("开启")).tag(Optional(true))
-            Text(tr("关闭")).tag(Optional(false))
+        row(title) {
+            Picker(title, selection: value) {
+                Text(tr("跟随设置")).tag(Bool?.none)
+                Text(tr("开启")).tag(Optional(true))
+                Text(tr("关闭")).tag(Optional(false))
+            }
         }
     }
 }

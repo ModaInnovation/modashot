@@ -16,6 +16,8 @@ enum Theme {
         darkHighContrast: NSColor(hex: 0x14161b)
     )
     static let accent = ModaTheme.accent
+    // 白色文字或图标的底色。深色外观下 accent 会提亮，白字对比度只有 2.4:1。
+    static let accentFill = ModaTheme.accentFill
     static let rule = ModaTheme.line
     static let card = ModaTheme.card
     static let spectrum = AngularGradient(
@@ -40,6 +42,13 @@ private struct MosaicIcon: View {
                 context.fill(Path(rect), with: .foreground)
             }
         }.frame(width: 20, height: 20).clipShape(RoundedRectangle(cornerRadius: 3))
+    }
+}
+
+extension Ink {
+    // 顺序与 palette 一致。
+    static var paletteNames: [String] {
+        [tr("红色"), tr("橙色"), tr("黄色"), tr("绿色"), tr("青色"), tr("蓝色"), tr("紫色"), tr("粉色"), tr("黑色"), tr("灰色"), tr("白色")]
     }
 }
 
@@ -71,7 +80,7 @@ extension View {
         darkHUDSurface(shape)
     }
 
-    func primaryAction(_ color: Color = Theme.accent) -> some View {
+    func primaryAction(_ color: Color = Theme.accentFill) -> some View {
         buttonStyle(FloatingActionStyle(color: color))
     }
 }
@@ -81,7 +90,8 @@ private struct FloatingActionStyle: ButtonStyle {
     let color: Color
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.body.weight(.medium)).padding(.horizontal, 15).frame(height: 34)
+        // 固定为文字的自然宽度，避免按钮换行，或撑到上限后挤掉同一行的其他文字。
+        configuration.label.font(.body.weight(.medium)).lineLimit(1).fixedSize().padding(.horizontal, 15).frame(height: 34)
             .foregroundStyle(.white).contentShape(Capsule())
             .background {
                 if #available(macOS 26, *) {
@@ -153,7 +163,7 @@ struct ToolButton: View {
             .foregroundStyle(active ? Color.white : (colorScheme == .dark ? Color.white.opacity(0.92) : Theme.ink))
             .opacity(enabled ? 1 : 0.33)
             .background(
-                active ? Theme.accent : (colorScheme == .dark ? Color.white.opacity(hover && enabled ? 0.12 : 0) : Color.primary.opacity(hover && enabled ? 0.07 : 0)),
+                active ? Theme.accentFill : (colorScheme == .dark ? Color.white.opacity(hover && enabled ? 0.12 : 0) : Color.primary.opacity(hover && enabled ? 0.07 : 0)),
                 in: Circle())
         }.buttonStyle(.plain).help(title).accessibilityLabel(title)
             .accessibilityAddTraits(active ? .isSelected : [])
@@ -243,32 +253,18 @@ struct EditorView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(tr("颜色"))
+                        .accessibilityLabel(Ink.paletteNames[i])
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
                 Divider().frame(height: 14)
             }
             if ![.select, .crop].contains(tool) {
-                let isText = [.text, .number].contains(tool)
-                let presets: [CGFloat] = {
-                    switch tool {
-                    case .mosaic: return [6, 12, 20]
-                    case .text, .number: return [16, 24, 36]
-                    case .marker: return [10, 18, 28]
-                    default: return [2, 4, 7]
-                    }
-                }()
-                let current = isText ? model.ink.fontSize : model.ink.width
                 HStack(spacing: 2) {
-                    ForEach(Array(presets.enumerated()), id: \.offset) { idx, val in
+                    ForEach(Array(model.sizePresets.enumerated()), id: \.offset) { idx, val in
                         let dot: CGFloat = idx == 0 ? 5 : (idx == 1 ? 8 : 11)
-                        let active = abs(current - val) <= (idx == 0 ? 3 : 5)
-                        Button {
-                            var ink = model.ink
-                            if isText { ink.fontSize = val } else { ink.width = val }
-                            model.updateInk(ink)
-                        } label: {
+                        let active = model.selectedPreset == val
+                        Button { model.applyPreset(val) } label: {
                             Circle()
                                 .fill(active ? Theme.accent : Color.primary.opacity(0.65))
                                 .frame(width: dot, height: dot)
@@ -277,8 +273,8 @@ struct EditorView: View {
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .help((isText ? tr("字号") : tr("粗细")) + " \(Int(val)) px　[ / ]")
-                        .accessibilityLabel((isText ? tr("字号") : tr("粗细")) + " \(Int(val)) px")
+                        .help(model.sizeLabel + " \(Int(val)) px　[ / ]")
+                        .accessibilityLabel(model.sizeLabel + " \(Int(val)) px")
                         .accessibilityAddTraits(active ? .isSelected : [])
                     }
                 }
@@ -414,7 +410,8 @@ struct Inspector: View {
                 Picker(tr("设置"), selection: $model.background) {
                     Text(tr("标注样式")).tag(false)
                     Text(tr("背景")).tag(true)
-                }.pickerStyle(.segmented).labelsHidden().controlSize(.large)
+                }.pickerStyle(.segmented).labelsHidden().controlSize(.large).fixedSize()
+                Spacer(minLength: 0)
                 Button {
                     model.inspectorVisible = false
                 } label: {
@@ -441,7 +438,7 @@ struct Inspector: View {
                 } label: {
                     Image(systemName: "keyboard").font(.system(size: 17))
                 }
-                .buttonStyle(.plain).help(tr("快捷键"))
+                .buttonStyle(.plain).help(tr("快捷键")).accessibilityLabel(tr("快捷键"))
             }.padding(.horizontal, 20).frame(height: 48).foregroundStyle(.secondary).font(.system(size: 12))
         }.floatingSurface(RoundedRectangle(cornerRadius: 24))
     }
@@ -477,7 +474,7 @@ struct Inspector: View {
                         NSColorSampler().show { color in if let color { change(\.color, color) } }
                     } label: {
                         Image(systemName: "eyedropper").font(.system(size: 14))
-                    }.buttonStyle(.plain).help(tr("从屏幕取色"))
+                    }.buttonStyle(.plain).help(tr("从屏幕取色")).accessibilityLabel(tr("从屏幕取色"))
                 }
             }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: 6), spacing: 13) {
@@ -494,7 +491,8 @@ struct Inspector: View {
                                         ? (i == 10 ? Theme.accent : Color(nsColor: color)) : .clear, lineWidth: 1.8
                                 ).padding(-3))
                     }.buttonStyle(.plain).accessibilityLabel(
-                        [tr("红色"), tr("橙色"), tr("黄色"), tr("绿色"), tr("青色"), tr("蓝色"), tr("紫色"), tr("粉色"), tr("黑色"), tr("灰色"), tr("白色")][i])
+                        Ink.paletteNames[i])
+                        .accessibilityAddTraits(model.ink.color == color ? .isSelected : [])
                 }
                 if !inline {
                     ColorPicker(
@@ -525,8 +523,12 @@ struct Inspector: View {
             }
             if tool != .magnify { Divider() }
             if tool == .text {
-                Picker(tr("字体"), selection: Binding(get: { model.ink.font }, set: { change(\.font, $0) })) {
-                    ForEach(AnnotationFont.allCases, id: \.self) { font in Text(tr(font.rawValue)).tag(font) }
+                HStack {
+                    Text(tr("字体"))
+                    Spacer()
+                    Picker(tr("字体"), selection: Binding(get: { model.ink.font }, set: { change(\.font, $0) })) {
+                        ForEach(AnnotationFont.allCases, id: \.self) { font in Text(tr(font.rawValue)).tag(font) }
+                    }.labelsHidden().fixedSize()
                 }
                 toggle(tr("加粗"), \.bold)
                 toggle(tr("底色标签"), \.label)
@@ -622,6 +624,8 @@ struct Inspector: View {
                             model.edits.border.index == i ? Theme.accent : Theme.rule,
                             lineWidth: model.edits.border.index == i ? 2 : 1))
                 }.buttonStyle(.plain).help(i == 0 ? tr("无背景") : tr("背景 %ld", i))
+                    .accessibilityLabel(i == 0 ? tr("无背景") : tr("背景 %ld", i))
+                    .accessibilityAddTraits(model.edits.border.index == i ? .isSelected : [])
             }
         }
         Divider()

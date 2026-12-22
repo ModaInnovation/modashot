@@ -131,10 +131,6 @@
 "%@ 已用于「%@」。" = "%@ is already assigned to “%@”.";
 "%@ 已被系统或其他应用占用。" = "%@ is already in use by macOS or another app.";
 "全局快捷键服务不可用。" = "Global shortcuts are unavailable.";
-"登录时启动 modaShot" = "Launch modaShot at login";
-"请从应用程序文件夹打开 modaShot.app。" = "Open modaShot from the Applications folder.";
-"等待系统批准" = "Waiting for approval";
-"打开登录项…" = "Open Login Items…";
 "默认标注工具" = "Default tool";
 "记住每种工具的样式" = "Remember styles for each tool";
 "重置所有标注样式…" = "Reset All Tool Styles…";
@@ -311,7 +307,6 @@
 "替换" = "Replace";
 "缩小" = "Zoom Out";
 "放大" = "Zoom In";
-"透明度" = "Opacity";
 "取消置顶" = "Unpin";
 "识别文字、智能打码与置顶" = "Recognize text, redact or pin";
 "最近捕捉与打开图片" = "Recent captures and open image";
@@ -391,7 +386,7 @@
 "向右滚动" = "Scroll Right";
 "向下滚动截图" = "Capture Scrolling Area Down";
 "向右滚动截图" = "Capture Scrolling Area Right";
-"在「隐私与安全性」的「屏幕与系统音频录制」中打开 modaShot。按系统提示重新打开应用，之后可以从菜单栏开始捕捉。" = "In Privacy & Security, turn on modaShot under Screen & System Audio Recording. Reopen the app when prompted, then capture from the menu bar.";
+"在「隐私与安全性」的「录屏与系统录音」中打开 modaShot。按系统提示重新打开应用，之后可以从菜单栏开始捕捉。" = "In Privacy & Security, turn on modaShot under Screen & System Audio Recording. Reopen the app when prompted, then capture from the menu bar.";
 "在「隐私与安全性」的「麦克风」中允许 modaShot，或在录制栏关闭麦克风。" = "Allow modaShot under Privacy & Security → Microphone, or turn off the microphone in the recording bar.";
 "已停止，请完成" = "Stopped. Click Done.";
 "已达到长图尺寸上限，请完成截图。" = "Size limit reached. Finish the capture.";
@@ -404,7 +399,7 @@
 "拖动选区　回车截图　空格切换窗口　Esc 取消" = "Drag to select   Return Confirm   Space Window   Esc Cancel";
 "可直接在选区内标注，按回车完成。" = "Annotate in the selection and press Return to finish.";
 "拖动选择录制范围　空格切换窗口　Esc 取消" = "Drag to select a recording area   Space Window   Esc Cancel";
-"捕捉范围" = "Capture Area";
+"捕捉范围" = "Capture scope";
 "捕捉选项与倒计时" = "Capture Options and Timer";
 "放弃并退出" = "Discard and Quit";
 "无法保存图片片段。" = "Could not save this image segment.";
@@ -442,7 +437,7 @@
 "编辑上一张截图" = "Edit Last Screenshot";
 "复制上一张截图" = "Copy Last Screenshot";
 "调整上一张截图范围" = "Reframe Last Screenshot";
-"支持松手后微调选区" = "Allow adjusting selection after release";
+"截图后 30 秒内可调整范围" = "Allow reframing for 30 seconds after capture";
 "复制并关闭　⇧⌘C" = "Copy and Close  ⇧⌘C";
 "复制为文件" = "Copy as File";
 "复制文件路径" = "Copy File Path";
@@ -682,7 +677,7 @@
 "保留系统键，使用 ⌃⇧A / W / F" = "Keep system shortcuts, use ⌃⇧A / W / F";
 "与 macOS 自带截图互不冲突，立即可用。" = "Works alongside built-in macOS screenshots immediately.";
 "接管系统 ⌘⇧3 / 4 / 5" = "Use system ⌘⇧3 / 4 / 5";
-"需先在「系统设置 → 键盘 → 快捷键 → 截屏」中关闭系统热键。" = "Disable the built-in macOS screenshot shortcuts in System Settings → Keyboard → Keyboard Shortcuts → Screenshots first.";
+"需先在「系统设置 → 键盘 → 键盘快捷键 → 截屏」中关闭系统热键。" = "Disable the built-in macOS screenshot shortcuts in System Settings → Keyboard → Keyboard Shortcuts → Screenshots first.";
 "先在系统设置中取消勾选 ⌘⇧3/4/5，再返回本应用即可生效。" = "Uncheck ⌘⇧3/4/5 in System Settings, then return to modaShot.";
 "打开系统键盘设置…" = "Open Keyboard Settings…";
 "默认交付偏好" = "Default Delivery Preferences";
@@ -710,7 +705,7 @@
 "标注工具" = "Annotation Tools";
 "录制 GIF" = "Record GIF";
 "点选标注可调整端点或属性" = "Select an annotation to adjust handles or style";
-"滚太快了，慢一点" = "Scrolling too fast — slow down";
+"滚太快了，慢一点" = "Too fast, slow down";
 "接缝微调" = "Fine-tune Seam";
 "清空当前标注并开始滚动长图？" = "Clear annotations and start scrolling capture?";
 "选区上的内联标注在滚动长图中无法保留。" = "Inline annotations on the selection cannot be kept in a scrolling capture.";
@@ -719,3 +714,9 @@
 "历史与存储" = "History & Storage";
 "管理已编辑草稿、截图历史与录制缓存。" = "Manage editing drafts, screenshot history, and recording cache.";
 "后台安全保留未导出片段，按需清理已导出文件。" = "Unexported clips are kept safely in the background. Clean exported files as needed.";
+"最小化" = "Minimize";
+"关闭窗口" = "Close Window";
+"恢复默认快捷键？" = "Reset all shortcuts?";
+"你设置的全部快捷键会被替换。" = "All of your custom shortcuts will be replaced.";
+"重置「%@」？" = "Reset “%@”?";
+"方案名称、范围、截图后动作和保存位置会恢复默认，快捷键不受影响。" = "The name, scope, after-capture action and save location return to their defaults. The shortcut is kept.";

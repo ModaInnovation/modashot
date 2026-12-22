@@ -497,7 +497,7 @@ struct RecordBar: View {
                 Label(
                     recorder.state == .paused ? tr("继续") : tr("暂停"),
                     systemImage: recorder.state == .paused ? "play.fill" : "pause.fill"
-                ).frame(height: 34)
+                ).lineLimit(1).fixedSize().frame(height: 34)
                     .contentShape(Rectangle())
             }.buttonStyle(.plain).disabled(recorder.changing).help(tr("暂停或继续　") + Studio.shared.keys.hint(.pause))
             Button {
@@ -766,6 +766,7 @@ struct ClipView: View {
                         .background(Color.primary.opacity(0.06), in: Circle()).contentShape(Circle())
                 }.buttonStyle(.plain).disabled(model.duration == 0).keyboardShortcut(.space, modifiers: [])
                     .help(model.playing ? tr("暂停　空格") : tr("播放　空格"))
+                    .accessibilityLabel(model.playing ? tr("暂停　空格") : tr("播放　空格"))
                 TrimBar(model: model).disabled(model.duration == 0 || model.progress != nil)
                 VStack(alignment: .trailing, spacing: 4) {
                     Text(durationText(model.position - model.start, fine: true)).font(.body.weight(.medium))

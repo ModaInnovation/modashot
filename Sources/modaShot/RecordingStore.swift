@@ -1,5 +1,6 @@
 import AVFoundation
 import Darwin
+import ModaAppCore
 import ModaDesign
 import SwiftUI
 
@@ -158,7 +159,7 @@ struct RecordingStorageSettings: View {
     @ViewBuilder private var rows: some View {
         ModaSettingRow(tr("临时片段"), "film") {
             HStack(spacing: 10) {
-                Text(ByteCountFormatter.string(fromByteCount: store.bytes, countStyle: .file))
+                Text(store.bytes.formatted(.byteCount(style: .file, spellsOutZero: false).locale(ModaLocale.shared.locale)))
                     .font(.system(size: 12))
                     .monospacedDigit()
                     .foregroundStyle(ModaTheme.quiet)

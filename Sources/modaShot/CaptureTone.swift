@@ -93,7 +93,7 @@ struct CaptureToneControls: View {
                 } label: {
                     Text(importing ? tr("正在导入…") : settings.selectedSound?.title ?? "Pop")
                         .lineLimit(1).truncationMode(.middle)
-                }.frame(width: 122).disabled(importing).help(settings.selectedSound?.title ?? tr("提示音"))
+                }.frame(width: 122, alignment: .leading).disabled(importing).help(settings.selectedSound?.title ?? tr("提示音"))
                 Button(tr("导入自定义音效"), systemImage: "plus.circle", action: chooseFile)
                     .labelStyle(.iconOnly).buttonStyle(.plain).help(tr("导入自定义音效…")).disabled(importing)
                 Image(systemName: "speaker.wave.2").foregroundStyle(.secondary).accessibilityHidden(true)

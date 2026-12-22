@@ -24,7 +24,7 @@ enum ShortcutPreset: String, CaseIterable, Identifiable {
     var detail: String {
         switch self {
         case .modaDefault: return tr("与 macOS 自带截图互不冲突，立即可用。")
-        case .systemCapture: return tr("需先在「系统设置 → 键盘 → 快捷键 → 截屏」中关闭系统热键。")
+        case .systemCapture: return tr("需先在「系统设置 → 键盘 → 键盘快捷键 → 截屏」中关闭系统热键。")
         }
     }
 
@@ -34,10 +34,20 @@ enum ShortcutPreset: String, CaseIterable, Identifiable {
         case .modaDefault:
             keys.reset()
         case .systemCapture:
-            keys.assign(KeyCombo(code: UInt32(kVK_ANSI_3), modifiers: UInt32(cmdKey | shiftKey), name: "3"), to: .display)
-            keys.assign(KeyCombo(code: UInt32(kVK_ANSI_4), modifiers: UInt32(cmdKey | shiftKey), name: "4"), to: .screenshot)
-            keys.assign(KeyCombo(code: UInt32(kVK_ANSI_5), modifiers: UInt32(cmdKey | shiftKey), name: "5"), to: .window)
+            for (key, combo) in Self.systemCombos { keys.assign(combo, to: key) }
         }
+    }
+
+    private static let systemCombos: [(Shortcut, KeyCombo)] = [
+        (.display, KeyCombo(code: UInt32(kVK_ANSI_3), modifiers: UInt32(cmdKey | shiftKey), name: "3")),
+        (.screenshot, KeyCombo(code: UInt32(kVK_ANSI_4), modifiers: UInt32(cmdKey | shiftKey), name: "4")),
+        (.window, KeyCombo(code: UInt32(kVK_ANSI_5), modifiers: UInt32(cmdKey | shiftKey), name: "5")),
+    ]
+
+    // 重新打开引导时按实际绑定标记选项，自定义过的快捷键不属于任何预设。
+    @MainActor static func matching(_ bindings: [Shortcut: KeyCombo]) -> ShortcutPreset? {
+        if bindings == GlobalKeys.standard { return .modaDefault }
+        return systemCombos.allSatisfy { bindings[$0.0] == $0.1 } ? .systemCapture : nil
     }
 }
 
@@ -86,7 +96,7 @@ private struct OnboardingView: View {
     let onClose: () -> Void
 
     @ViewState private var step = 0
-    @ViewState private var preset: ShortcutPreset = .modaDefault
+    @ViewState private var preset: ShortcutPreset?
     @ViewState private var captureAfterFinish = false
 
     private var steps: [ModaOnboardingStep] {
@@ -131,6 +141,7 @@ private struct OnboardingView: View {
         }
         .frame(width: OnboardingWindow.defaultSize.width, height: OnboardingWindow.defaultSize.height)
         .onAppear {
+            preset = ShortcutPreset.matching(keys.bindings)
             monitor.refresh()
             if monitor.status(for: .screenCapture) != .granted && monitor.status(for: .screenCapture) != .needsRelaunch {
                 monitor.startPolling(for: .screenCapture)
@@ -208,6 +219,7 @@ private struct OnboardingView: View {
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
             if preset == .systemCapture {
                 HStack(spacing: 10) {
