@@ -277,7 +277,12 @@ struct Wave3Batch2Tests {
             "标注工具",
             "录制 GIF",
             "点选标注可调整端点或属性",
-            "滚太快了，慢一点",
+            "往下滚一点",
+            "往上滚一点",
+            "往右滚一点",
+            "往左滚一点",
+            "请滚回刚才的位置",
+            "对上后自动继续",
             "接缝微调",
             "清空当前标注并开始滚动长图？",
             "选区上的内联标注在滚动长图中无法保留。",
@@ -324,15 +329,6 @@ struct Wave3Batch2Tests {
         #expect(pause.display(in: locale) == "⌃⇧Space")
         locale.preference = .chinese
         #expect(pause.display(in: locale) == "⌃⇧空格")
-    }
-
-    @Test("Scroll capture adapts cadence for normal frames and failed matches")
-    @MainActor func scrollCaptureCadencePolicy() {
-        let normal = ScrollCapture.nextFrameInterval(matchFailed: false)
-        let retry = ScrollCapture.nextFrameInterval(matchFailed: true)
-        #expect(normal == .milliseconds(280))
-        #expect(retry == .milliseconds(180))
-        #expect(retry < normal)
     }
 
     @Test("CaptureBar and RecordingPreferences no longer use scattered @AppStorage")
