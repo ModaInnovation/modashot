@@ -100,6 +100,73 @@ struct ScrollRecognitionTests {
         #expect(pixels(image) == pixels(scene.page.cropping(to: CGRect(x: 0, y: 0, width: 600, height: 1600))!))
     }
 
+    // 预览与原页面同一段按相同比例缩小后比较，返回平均灰度差。
+    private func difference(_ glimpse: ScrollMosaic.Glimpse, _ page: CGImage, _ box: CGRect) -> Double {
+        let w = glimpse.image.width, h = glimpse.image.height
+        func gray(_ image: CGImage) -> [UInt8] {
+            let g = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+            g.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return Array(UnsafeBufferPointer(start: g.data!.assumingMemoryBound(to: UInt8.self), count: w * h))
+        }
+        let a = gray(glimpse.image), b = gray(page.cropping(to: box)!)
+        return zip(a, b).reduce(0) { $0 + abs(Double($1.0) - Double($1.1)) } / Double(a.count)
+    }
+
+    @Test("The live preview shows pending content and follows the viewport back")
+    func glimpse() async throws {
+        let scene = ScrollScene()
+        let mosaic = ScrollMosaic(.down)
+        _ = try await mosaic.track(scene.frame(0))
+        // 位移不足四分之一屏还没落块，预览也要立即跟上。
+        #expect(try await mosaic.track(scene.frame(60)) == .aligned)
+        var shown = try await mosaic.glimpse(ratio: 3)
+        #expect(difference(shown, scene.page, CGRect(x: 0, y: 0, width: 600, height: 660)) < 6)
+        #expect(abs(shown.viewport.minY - 60.0 / 660) < 0.01 && abs(shown.viewport.maxY - 1) < 0.01)
+        for offset in stride(from: 300, through: 3000, by: 300) { _ = try await mosaic.track(scene.frame(offset)) }
+        shown = try await mosaic.glimpse(ratio: 3)
+        // 长图再长，预览也只画显示得下的一段。
+        #expect(shown.image.width == 320 && shown.image.height == 960)
+        #expect(difference(shown, scene.page, CGRect(x: 0, y: 1800, width: 600, height: 1800)) < 6)
+        for offset in stride(from: 2700, through: 300, by: -300) {
+            #expect(try await mosaic.track(scene.frame(offset)) == .aligned)
+        }
+        shown = try await mosaic.glimpse(ratio: 3)
+        #expect(difference(shown, scene.page, CGRect(x: 0, y: 0, width: 600, height: 1800)) < 6)
+        #expect(abs(shown.viewport.minY - 300.0 / 1800) < 0.01)
+        #expect(await mosaic.progress.length == 3600)
+    }
+
+    @Test("The live preview keeps orientation when scrolling up, left or right", arguments: [ScrollAxis.up, .right, .left])
+    func glimpseDirections(_ axis: ScrollAxis) async throws {
+        let scene = ScrollScene(horizontal: axis.horizontal)
+        let mosaic = ScrollMosaic(axis)
+        for step in [0, 200, 400, 600, 800] {
+            #expect(try await mosaic.track(scene.frame(axis.backward ? 3000 - step : 3000 + step)) == .aligned)
+        }
+        let low = axis.backward ? 2200 : 3000
+        let box = axis.horizontal ? CGRect(x: low, y: 0, width: 1400, height: 600)
+            : CGRect(x: 0, y: low, width: 600, height: 1400)
+        let shown = try await mosaic.glimpse(ratio: 3)
+        // 密集条纹缩小后本身有采样误差，因此与错开 8 像素时的差异相比，而不是只看绝对值。
+        let gap = difference(shown, scene.page, box)
+        for slip in [-8.0, 8] {
+            let moved = box.offsetBy(dx: axis.horizontal ? slip : 0, dy: axis.horizontal ? 0 : slip)
+            let wrong = difference(shown, scene.page, moved)
+            #expect(gap * 2 < wrong, "\(axis) \(gap) \(wrong)")
+        }
+        // 片段交界不能透出底色。
+        let alpha = try #require(shown.image.dataProvider?.data as Data?)
+        let row = shown.image.bytesPerRow
+        let opaque = (0..<shown.image.height).allSatisfy { y in
+            (0..<shown.image.width).allSatisfy { alpha[y * row + $0 * 4 + 3] == 255 }
+        }
+        #expect(opaque, "\(axis)")
+        let view = shown.viewport
+        let edge = axis.horizontal ? (view.minX, view.maxX) : (view.minY, view.maxY)
+        #expect(axis.backward ? abs(edge.0) < 0.01 : abs(edge.1 - 1) < 0.01, "\(axis)")
+    }
+
     @Test("Scrolling back over captured content is not an error and adds nothing")
     func revisit() async throws {
         let scene = ScrollScene()

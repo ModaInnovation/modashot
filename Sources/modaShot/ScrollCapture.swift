@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import ModaPermissions
 import ScreenCaptureKit
 import SwiftUI
 
@@ -281,9 +282,9 @@ actor ScrollMosaic {
         let image: CGImage
         let thumbnail: CGImage
 
-        init(_ image: CGImage) {
+        init(_ image: CGImage, cross: Int) {
             self.image = image
-            let scale = CGFloat(240) / CGFloat(max(image.width, image.height))
+            let scale = CGFloat(ScrollMosaic.glimpseCross) / CGFloat(cross)
             guard scale < 1,
                 let bitmap = Artwork.bitmap(max(1, Int(ceil(CGFloat(image.width) * scale))),
                     max(1, Int(ceil(CGFloat(image.height) * scale)))) else {
@@ -298,9 +299,16 @@ actor ScrollMosaic {
     struct Progress: Equatable {
         let length: Int
         let committed: Int
+        let position: Int
         let canUndo: Bool
         let axis: ScrollAxis
     }
+    // 长图靠近当前画面的一段，供滚动时实时查看。viewport 是当前画面在图中的位置，坐标为 0 到 1。
+    struct Glimpse {
+        let image: CGImage
+        let viewport: CGRect
+    }
+    static let glimpseCross = 320
     enum Tracking: Equatable {
         case aligned
         // 与已截内容失去重叠，附带能接回去的滚动方向。还没识别出方向时为空。
@@ -326,7 +334,7 @@ actor ScrollMosaic {
     private var pending: Int { max(0, (cursor?.position ?? offset) - offset) }
     var canUndo: Bool { !steps.isEmpty }
     var progress: Progress {
-        Progress(length: length + pending, committed: offset, canUndo: canUndo || pending > 0, axis: axis)
+        Progress(length: length + pending, committed: offset, position: cursor?.position ?? offset, canUndo: canUndo || pending > 0, axis: axis)
     }
 
     // 拼接沿滚动方向累积，上、左方向只反转坐标和片段次序，原始像素始终正向。
@@ -373,7 +381,7 @@ actor ScrollMosaic {
             lead: axis.backward ? motion.tail : motion.head, trail: axis.backward ? motion.head : motion.tail)
         let (copy, nextStart) = try slice(step, extent: sample.length)
         try markMovement(from: last, to: image)
-        pieces.append(Piece(copy))
+        pieces.append(Piece(copy, cross: cross(copy)))
         steps.append(step)
         let bytes = max(1, last.bytesPerRow * last.height)
         let capacity = max(1, min(8, 32_000_000 / bytes))
@@ -530,14 +538,65 @@ actor ScrollMosaic {
         try validate(length + delta, image: step.image)
         let (copy, nextStart) = try slice(step, extent: previous.length)
         steps[steps.count - 1] = step
-        pieces[pieces.count - 1] = Piece(copy)
+        pieces[pieces.count - 1] = Piece(copy, cross: cross(copy))
         offset += delta
         start = nextStart
         cursor = (last, previous, offset)
         return length
     }
-    func finish(maxEdge: Int? = nil) throws -> CGImage {
-        try compose(maxEdge: maxEdge, consuming: false)
+    func finish() throws -> CGImage {
+        try compose(consuming: false)
+    }
+
+    // 只画显示得下的一段，耗时不随长图变长。ratio 是显示区域沿滚动方向与垂直方向的长度比。
+    func glimpse(ratio: CGFloat) throws -> Glimpse {
+        guard let last, let previous, let cursor else { throw ShotError(tr("没有可用的截图。")) }
+        let width = cross(last)
+        let extent = previous.length
+        let total = max(length, cursor.position + extent)
+        let shown = min(total, max(1, Int(CGFloat(width) * ratio)))
+        let end = min(total, max(shown, cursor.position + extent))
+        let low = end - shown
+        let scale = min(1, CGFloat(Self.glimpseCross) / CGFloat(width))
+        let full = horizontal ? CGSize(width: shown, height: width) : CGSize(width: width, height: shown)
+        guard let g = Artwork.bitmap(max(1, Int(full.width * scale)), max(1, Int(full.height * scale)))
+        else { throw ShotError(tr("无法分配长图内存。")) }
+        g.interpolationQuality = .low
+        g.translateBy(x: 0, y: CGFloat(g.height))
+        g.scaleBy(x: 1, y: -1)
+        let sx = CGFloat(g.width) / full.width
+        let sy = CGFloat(g.height) / full.height
+        func draw(_ image: CGImage, at origin: Int, count: Int) {
+            guard origin < end, origin + count > low else { return }
+            // 边界取整像素，片段交界处才不会透出底色。
+            let box = rect(origin - low, count, extent: shown, cross: width)
+            let x = (box.minX * sx).rounded()
+            let y = (box.minY * sy).rounded()
+            g.drawUpright(image, in: CGRect(
+                x: x, y: y, width: (box.maxX * sx).rounded() - x, height: (box.maxY * sy).rounded() - y))
+        }
+        var position = length - (extent - start)
+        if let tail = last.cropping(to: rect(start, extent - start, extent: extent, cross: width)) {
+            draw(tail, at: position, count: extent - start)
+        }
+        // 还没落块的内容从重叠区中间接上，盖住前一帧的固定底栏。
+        if cursor.position > offset {
+            let cut = (extent - (cursor.position - offset)) / 2
+            if let fresh = cursor.image.cropping(to: rect(cut, extent - cut, extent: extent, cross: width)) {
+                draw(fresh, at: cursor.position + cut, count: extent - cut)
+            }
+        }
+        for piece in pieces.reversed() {
+            let size = horizontal ? piece.image.width : piece.image.height
+            position -= size
+            guard position + size > low else { break }
+            draw(piece.thumbnail, at: position, count: size)
+        }
+        guard let image = g.makeImage() else { throw ShotError(tr("长图生成失败。")) }
+        let view = rect(cursor.position - low, extent, extent: shown, cross: width)
+        return Glimpse(image: image, viewport: CGRect(
+            x: view.minX / full.width, y: view.minY / full.height,
+            width: view.width / full.width, height: view.height / full.height))
     }
 
     // 用户确认后只合成一次。释放撤销帧，并在写入每块像素后立即释放该块。
@@ -553,43 +612,36 @@ actor ScrollMosaic {
             offset = 0
         }
         steps.removeAll()
-        return try compose(maxEdge: nil, consuming: true)
+        return try compose(consuming: true)
     }
 
-    private func compose(maxEdge: Int?, consuming: Bool) throws -> CGImage {
+    private func compose(consuming: Bool) throws -> CGImage {
         guard let last, let previous else { throw ShotError(tr("没有可用的截图。")) }
-        if pieces.isEmpty && maxEdge == nil { return last }
+        if pieces.isEmpty { return last }
         let content = try contentRange()
         let width = cross(last)
         let bounds = rect(0, length, extent: length, cross: width)
-        let ratio = min(1, CGFloat(maxEdge ?? max(length, width)) / CGFloat(max(length, width)))
-        let targetWidth = max(1, Int((bounds.width * ratio).rounded()))
-        let targetHeight = max(1, Int((bounds.height * ratio).rounded()))
         let tailBox = rect(start, previous.length - start, extent: previous.length, cross: width)
-        guard let g = Artwork.bitmap(targetWidth, targetHeight), let tail = last.cropping(to: tailBox)
+        guard let g = Artwork.bitmap(Int(bounds.width), Int(bounds.height)), let tail = last.cropping(to: tailBox)
         else { throw ShotError(tr("无法分配长图内存。")) }
-        g.translateBy(x: 0, y: CGFloat(targetHeight))
-        g.scaleBy(x: CGFloat(targetWidth) / bounds.width, y: -CGFloat(targetHeight) / bounds.height)
+        g.translateBy(x: 0, y: bounds.height)
+        g.scaleBy(x: 1, y: -1)
         var position = length - (previous.length - start)
         g.drawUpright(tail, in: rect(position, length - position, extent: length, cross: width))
-        let preview = (maxEdge ?? Int.max) <= 240
         // 按下标倒序访问，避免迭代器持有整份数组，导致移除时复制。
         for index in pieces.indices.reversed() {
             try Task.checkCancellation()
             autoreleasepool {
                 let piece = consuming ? pieces.removeLast() : pieces[index]
-                let image = preview ? piece.thumbnail : piece.image
                 let size = horizontal ? piece.image.width : piece.image.height
                 position -= size
-                g.drawUpright(image, in: rect(position, size, extent: length, cross: width))
+                g.drawUpright(piece.image, in: rect(position, size, extent: length, cross: width))
             }
         }
         guard let image = g.makeImage() else { throw ShotError(tr("长图生成失败。")) }
         guard content.count < width else { return image }
-        let low = (CGFloat(content.lowerBound) * ratio).rounded()
-        let count = max(1, (CGFloat(content.count) * ratio).rounded())
-        let crop = horizontal ? CGRect(x: 0, y: low, width: CGFloat(targetWidth), height: count)
-            : CGRect(x: low, y: 0, width: count, height: CGFloat(targetHeight))
+        let crop = horizontal ? CGRect(x: 0, y: CGFloat(content.lowerBound), width: bounds.width, height: CGFloat(content.count))
+            : CGRect(x: CGFloat(content.lowerBound), y: 0, width: CGFloat(content.count), height: bounds.height)
         return image.cropping(to: crop) ?? image
     }
 }
@@ -662,6 +714,38 @@ enum ScrollOverlayLayout {
     }
 }
 
+extension ScrollOverlayLayout {
+    static let previewCross: CGFloat = 160
+
+    // 实时长图放在选区旁边。纵向滚动放左右，横向滚动放上下，屏幕放不下时贴在选区内侧，鼠标事件照常穿透。
+    static func previewFrame(
+        for region: CGRect, horizontal: Bool, bar: CGRect, screenFrame: CGRect, visibleFrame: CGRect
+    ) -> CGRect {
+        let target = screenRect(for: region, on: screenFrame)
+        let area = visibleFrame.insetBy(dx: screenInset, dy: screenInset)
+        let span = horizontal ? min(max(target.width, 320), area.width) : min(max(target.height, 280), area.height)
+        let size = horizontal ? CGSize(width: span, height: previewCross) : CGSize(width: previewCross, height: span)
+        func clamped(_ x: CGFloat, _ y: CGFloat) -> CGRect {
+            CGRect(origin: CGPoint(
+                x: min(max(x, area.minX), area.maxX - size.width).rounded(),
+                y: min(max(y, area.minY), area.maxY - size.height).rounded()), size: size)
+        }
+        let outside: [CGRect]
+        let inside: [CGRect]
+        if horizontal {
+            let columns = [target.midX - span / 2, target.minX, target.maxX - span]
+            outside = [target.maxY + barGap, target.minY - barGap - size.height].flatMap { y in columns.map { clamped($0, y) } }
+            inside = [target.maxY - size.height - 8, target.minY + 8].map { clamped(target.midX - span / 2, $0) }
+        } else {
+            let rows = [target.maxY - span, target.minY]
+            outside = [target.maxX + barGap, target.minX - barGap - size.width].flatMap { x in rows.map { clamped(x, $0) } }
+            inside = [target.maxX - size.width - 8, target.minX + 8].map { clamped($0, target.midY - span / 2) }
+        }
+        return outside.first { !$0.intersects(target) && !$0.intersects(bar) }
+            ?? inside.first { !$0.intersects(bar) } ?? inside[0]
+    }
+}
+
 @MainActor
 private final class ScrollRegionBorderView: NSView {
     let targetRect: CGRect
@@ -713,6 +797,47 @@ private final class ScrollRegionBorderView: NSView {
     }
 }
 
+// 自动滚动由画面反馈推进：上一步基本到位才发下一步，页面卡顿时不会越积越多，滚不动就停。
+struct AutoScroll {
+    enum Step: Equatable { case scroll, wait, stop(moved: Bool) }
+    static let retry = Duration.milliseconds(150)
+    // 给懒加载留出时间，超过仍没有新内容才算到头。
+    static let patience = Duration.seconds(2)
+    private var target = 0
+    private var furthest = 0
+    private var moved = false
+    private var lastMove = ContinuousClock.now
+    private var lastPost: ContinuousClock.Instant?
+
+    init(from position: Int = 0, now: ContinuousClock.Instant = .now) {
+        target = position
+        furthest = position
+        lastMove = now
+    }
+
+    mutating func next(position: Int, step: Int, now: ContinuousClock.Instant = .now) -> Step {
+        if position > furthest {
+            furthest = position
+            moved = true
+            lastMove = now
+        } else if now - lastMove >= Self.patience {
+            return .stop(moved: moved)
+        }
+        if let lastPost, position < target - step / 4, now - lastPost < Self.retry { return .wait }
+        lastPost = now
+        target = position + step
+        return .scroll
+    }
+
+    // 每步约为选区的 15%，相邻两帧始终留有足够重叠。
+    static func step(for extent: CGFloat) -> CGFloat { min(120, max(16, (extent * 0.15).rounded())) }
+
+    static func wheel(_ axis: ScrollAxis, points: CGFloat) -> (vertical: Int32, horizontal: Int32) {
+        let amount = Int32(axis.backward ? points : -points)
+        return axis.horizontal ? (0, amount) : (amount, 0)
+    }
+}
+
 @MainActor
 final class ScrollCapture: ObservableObject {
     // ponytail: 单次取帧约 50 毫秒，600 点高的选区实测可跟上每秒 3000 点。仍跟不上时改用 SCStream。
@@ -727,16 +852,22 @@ final class ScrollCapture: ObservableObject {
     @Published var paused = false {
         didSet {
             (borderPanel?.contentView as? ScrollRegionBorderView)?.paused = paused
+            if paused { autoScrolling = false }
             wake()
         }
     }
     @Published var matchFailed = false {
         didSet {
             (borderPanel?.contentView as? ScrollRegionBorderView)?.matchFailed = matchFailed
+            if matchFailed { autoScrolling = false }
         }
     }
     @Published var showSeamTools = false
-    @Published var preview: CGImage?
+    @Published private(set) var preview: ScrollMosaic.Glimpse?
+    @Published private(set) var recoveryAxis: ScrollAxis?
+    @Published private(set) var autoScrolling = false
+    @Published private(set) var notice: String?
+    @Published private(set) var canAutoScroll = false
     @Published var canUndo = false
     @Published private(set) var edit: Edit?
     @Published private(set) var axis: ScrollAxis
@@ -744,7 +875,13 @@ final class ScrollCapture: ObservableObject {
     var cancelled = false
     private(set) var borderPanel: NSPanel?
     private(set) var controlPanel: NSPanel?
-    private var lastCommitted: Int?
+    private(set) var previewPanel: NSPanel?
+    private var placePreview: ((Bool) -> CGRect)?
+    private var previewed: (progress: ScrollMosaic.Progress, time: ContinuousClock.Instant)?
+    private var auto = AutoScroll()
+    private var scrollTarget: (center: CGPoint, extent: CGSize)?
+    private var pixelScale: CGFloat = 1
+    private var permissionWait: Task<Void, Never>?
     private var lostFrames = 0
     private var delay: Task<Void, Never>?
     private var waiting: CheckedContinuation<Void, Never>?
@@ -769,6 +906,54 @@ final class ScrollCapture: ObservableObject {
             }
         } onCancel: {
             Task { @MainActor [weak self] in self?.wake() }
+        }
+    }
+
+    func toggleAutoScroll() {
+        if autoScrolling {
+            autoScrolling = false
+            return
+        }
+        guard canAutoScroll, ready, edit == nil, !done else { return }
+        guard PostEventAccess.preflight() else {
+            // 首次使用时才申请权限。系统弹窗和设置窗口可能盖住选区，先暂停取帧。
+            paused = true
+            notice = tr("请先在系统设置中允许辅助功能")
+            permissionWait?.cancel()
+            permissionWait = Task { [weak self] in
+                while !Task.isCancelled, !PostEventAccess.preflight() {
+                    try? await Task.sleep(for: .seconds(1))
+                }
+                guard !Task.isCancelled else { return }
+                self?.notice = tr("已允许，可以开始自动滚动")
+            }
+            PostEventAccess.requestOrOpenSettings()
+            return
+        }
+        permissionWait?.cancel()
+        found()
+        notice = nil
+        paused = false
+        auto = AutoScroll(from: previewed?.progress.position ?? 0)
+        autoScrolling = true
+    }
+
+    private func advanceAutoScroll(_ progress: ScrollMosaic.Progress) {
+        guard autoScrolling, !done, let scrollTarget else { return }
+        let extent = progress.axis.horizontal ? scrollTarget.extent.width : scrollTarget.extent.height
+        let points = AutoScroll.step(for: extent)
+        switch auto.next(position: progress.position, step: Int(points * pixelScale)) {
+        case .wait: break
+        case .stop(let moved):
+            autoScrolling = false
+            notice = moved ? tr("已滚到头 · ↩ 完成") : tr("这里无法自动滚动，请手动滚动")
+        case .scroll:
+            let wheel = AutoScroll.wheel(progress.axis, points: points)
+            guard let event = CGEvent(
+                scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                wheel1: wheel.vertical, wheel2: wheel.horizontal, wheel3: 0) else { return }
+            event.location = scrollTarget.center
+            event.post(tap: .cghidEventTap)
         }
     }
 
@@ -909,7 +1094,8 @@ final class ScrollCapture: ObservableObject {
         keys: GlobalKeys? = nil
     ) async throws -> CGImage {
         let mosaic = ScrollMosaic(axis)
-        let size = CGSize(width: 516, height: 84)
+        pixelScale = CGFloat(source.filter.pointPixelScale)
+        let size = CGSize(width: 560, height: 72)
         if let region = source.region {
             borderPanel = makeBorderPanel(for: region, on: screen)
         }
@@ -919,9 +1105,34 @@ final class ScrollCapture: ObservableObject {
         bar.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         bar.animationBehavior = .none
         controlPanel = bar
+        if let region = source.region {
+            let target = ScrollOverlayLayout.screenRect(for: region, on: screen.frame)
+            // 事件坐标以主显示器左上角为原点。
+            let top = NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY
+            scrollTarget = (CGPoint(x: target.midX, y: top - target.midY), target.size)
+            canAutoScroll = true
+            let place = { [frame = bar.frame] (horizontal: Bool) in
+                ScrollOverlayLayout.previewFrame(
+                    for: region, horizontal: horizontal, bar: frame,
+                    screenFrame: screen.frame, visibleFrame: screen.visibleFrame)
+            }
+            placePreview = place
+            let frame = place(axis.horizontal)
+            let panel = floatingPanel(ScrollPreview(session: self), size: frame.size, origin: frame.origin, darkHUD: true)
+            panel.level = bar.level
+            panel.animationBehavior = .none
+            panel.ignoresMouseEvents = true
+            previewPanel = panel
+        }
         let hotKeyIDs = keys.map { registerHotKeys(on: $0) } ?? []
         defer {
             showSeamTools = false
+            autoScrolling = false
+            permissionWait?.cancel()
+            previewPanel?.orderOut(nil)
+            previewPanel?.contentView = nil
+            previewPanel?.close()
+            previewPanel = nil
             if let keys { keys.unregisterTemporary(hotKeyIDs) }
             borderPanel?.orderOut(nil)
             borderPanel?.contentView = nil
@@ -932,7 +1143,7 @@ final class ScrollCapture: ObservableObject {
             bar.close()
             controlPanel = nil
         }
-        let overlayIDs = Self.validOverlayIDs([borderPanel?.windowNumber, bar.windowNumber])
+        let overlayIDs = Self.validOverlayIDs([borderPanel?.windowNumber, bar.windowNumber, previewPanel?.windowNumber])
         let captureSource: CaptureSource
         if source.filter.style == .display, let displayID = screen.displayID {
             captureSource = await Self.excludingOwnOverlays(
@@ -1005,6 +1216,7 @@ final class ScrollCapture: ObservableObject {
         lostFrames = 0
         if matchFailed { matchFailed = false }
         if recovery { recovery = false }
+        if recoveryAxis != nil { recoveryAxis = nil }
     }
     private func lost(_ direction: ScrollAxis?) {
         lostFrames += 1
@@ -1012,17 +1224,29 @@ final class ScrollCapture: ObservableObject {
         let hint = direction.map { tr($0.recoveryHint) } ?? tr("请滚回刚才的位置")
         if status != hint { status = hint }
         if !recovery { recovery = true }
+        if recoveryAxis != direction { recoveryAxis = direction }
+        if notice != nil { notice = nil }
         if !matchFailed { matchFailed = true }
     }
     private func update(_ mosaic: ScrollMosaic) async throws {
         let progress = await mosaic.progress
-        if axis != progress.axis { axis = progress.axis }
+        if axis != progress.axis {
+            if axis.horizontal != progress.axis.horizontal, let frame = placePreview?(progress.axis.horizontal) {
+                previewPanel?.setFrame(frame, display: true)
+            }
+            axis = progress.axis
+        }
         if canUndo != progress.canUndo { canUndo = progress.canUndo }
-        if lastCommitted != progress.committed {
-            preview = try await mosaic.finish(maxEdge: 240)
-            lastCommitted = progress.committed
+        if let old = previewed?.progress, old.position != progress.position, notice != nil { notice = nil }
+        // 预览最多每秒刷新约 10 次，把时间留给取帧。画面停下后仍会补上最后一次。
+        if previewed.map({ $0.progress != progress && (paused || $0.time.duration(to: .now) >= .milliseconds(100)) }) ?? true {
+            let size = previewPanel?.frame.size ?? CGSize(width: ScrollOverlayLayout.previewCross, height: 400)
+            preview = try await mosaic.glimpse(
+                ratio: progress.axis.horizontal ? size.width / size.height : size.height / size.width)
+            previewed = (progress, .now)
             ready = true
         }
+        advanceAutoScroll(progress)
         let label = "\(progress.length) px"
         if status != label { status = label }
     }
@@ -1030,31 +1254,10 @@ final class ScrollCapture: ObservableObject {
 
 struct ScrollControls: View {
     @ObservedObject var session: ScrollCapture
-    private var previewAlignment: Alignment {
-        switch session.axis {
-        case .down: .bottom
-        case .up: .top
-        case .right: .trailing
-        case .left: .leading
-        }
-    }
     var body: some View {
         HStack(spacing: 7) {
             ToolButton(symbol: "xmark", title: tr("取消　Esc")) {
                 session.handleHotKey(.cancel)
-            }
-            if let preview = session.preview {
-                Image(decorative: preview, scale: 1)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 68, height: 60, alignment: previewAlignment)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8).stroke(
-                            session.matchFailed ? Color.red.opacity(0.9) : Color.white.opacity(0.22),
-                            lineWidth: session.matchFailed ? 1.5 : 0.75
-                        )
-                    )
             }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
@@ -1068,12 +1271,20 @@ struct ScrollControls: View {
                     .monospacedDigit()
                     .foregroundStyle(session.matchFailed ? Color.orange : .secondary)
                     .lineLimit(1)
-                Text(session.recovery ? tr("对上后自动继续") : tr("↩ 完成 · Esc 取消")).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                Text(session.notice ?? (session.recovery ? tr("对上后自动继续") : tr("↩ 完成 · Esc 取消"))).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
             Separator()
             ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销上次拼接　⌘Z")) { session.request(.undo) }
                 .disabled(!session.canUndo || session.edit != nil)
-            ToolButton(symbol: "plusminus.circle", title: tr("接缝微调"), active: session.showSeamTools) {
+            if session.canAutoScroll {
+                BarPillButton(
+                    symbol: "arrow.\(session.axis).circle", label: tr("自动滚动"),
+                    title: session.autoScrolling ? tr("停止自动滚动") : tr("自动滚动，可随时停止"),
+                    active: session.autoScrolling
+                ) { session.toggleAutoScroll() }
+                    .disabled(!session.ready || session.edit != nil)
+            }
+            ToolButton(symbol: "ellipsis", title: tr("接缝微调"), active: session.showSeamTools) {
                 session.showSeamTools.toggle()
             }
             .disabled(!session.canUndo || session.edit != nil)
@@ -1114,5 +1325,50 @@ struct ScrollControls: View {
             .foregroundStyle(Color.white.opacity(0.95))
             .environment(\.appearsActive, true)
             .environment(\.colorScheme, .dark)
+    }
+}
+
+struct ScrollPreview: View {
+    @ObservedObject var session: ScrollCapture
+
+    private var alignment: Alignment {
+        switch session.axis {
+        case .down: .top
+        case .up: .bottom
+        case .right: .leading
+        case .left: .trailing
+        }
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let tone: Color = session.matchFailed ? .red : (session.paused ? .orange : Theme.accent)
+        Group {
+            if let preview = session.preview {
+                Image(decorative: preview.image, scale: 1).resizable().interpolation(.medium).scaledToFit()
+                    .overlay {
+                        GeometryReader { proxy in
+                            let size = proxy.size
+                            let view = preview.viewport.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+                            RoundedRectangle(cornerRadius: 4).strokeBorder(tone, lineWidth: 2)
+                                .overlay {
+                                    // 断开时框住最后对上的位置，并指出往哪边滚。
+                                    if session.matchFailed {
+                                        Image(systemName: session.recoveryAxis.map { "arrow.\($0)" } ?? "arrow.uturn.backward")
+                                            .font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
+                                            .frame(width: 38, height: 38).background(.red, in: Circle())
+                                    }
+                                }
+                                .frame(width: view.width * size.width, height: view.height * size.height)
+                                .offset(x: view.minX * size.width, y: view.minY * size.height)
+                        }
+                    }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+        .clipShape(shape)
+        .darkHUDSurface(shape)
+        .environment(\.colorScheme, .dark)
+        .accessibilityHidden(true)
     }
 }

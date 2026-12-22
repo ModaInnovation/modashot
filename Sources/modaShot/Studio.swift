@@ -1516,7 +1516,9 @@ extension Studio {
                 }
                 if mode == .shot {
                     let image: CGImage
+                    var shot = shot
                     if let axis = shot.scroll, source.region != nil {
+                        shot.action = shot.action.landingInPreview
                         let scrolling = ScrollCapture(axis)
                         image = try await scrolling.run(
                             source: source, screen: screen, hideDesktopIcons: shot.hideDesktopIcons, keys: keys)

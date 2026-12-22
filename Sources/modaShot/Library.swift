@@ -303,6 +303,35 @@ extension EditorModel {
     }
 }
 
+// 长图整张缩进浮窗只剩一条细线，改为铺满短边，沿长边滚动查看。
+enum LongImage {
+    static func axis(_ size: CGSize) -> Axis? {
+        if size.height > size.width * 2.5 { return .vertical }
+        if size.width > size.height * 4 { return .horizontal }
+        return nil
+    }
+
+    // 分块缩小，避免单张图层超过显卡的尺寸上限。
+    static func tiles(_ image: CGImage, axis: Axis, cross: Int) -> [CGImage] {
+        let vertical = axis == .vertical
+        let length = vertical ? image.height : image.width
+        let scale = min(1, CGFloat(cross) / CGFloat(vertical ? image.width : image.height))
+        let step = max(1, Int(2048 / scale))
+        return stride(from: 0, to: length, by: step).compactMap { start in
+            autoreleasepool {
+                let count = min(step, length - start)
+                let box = vertical ? CGRect(x: 0, y: start, width: image.width, height: count)
+                    : CGRect(x: start, y: 0, width: count, height: image.height)
+                guard let part = image.cropping(to: box), let g = Artwork.bitmap(
+                    max(1, Int((box.width * scale).rounded())), max(1, Int((box.height * scale).rounded()))) else { return nil }
+                g.interpolationQuality = .high
+                g.draw(part, in: CGRect(x: 0, y: 0, width: g.width, height: g.height))
+                return g.makeImage()
+            }
+        }
+    }
+}
+
 @MainActor
 final class PreviewCard: NSObject, ObservableObject {
     enum Result: String {
@@ -325,6 +354,8 @@ final class PreviewCard: NSObject, ObservableObject {
     @Published private(set) var hovering = false
     @Published private(set) var working = false
     @Published private(set) var notice: Result?
+    let longAxis: Axis?
+    @Published private(set) var tiles: [CGImage] = []
     private(set) var panel: NSPanel?
     private var timer: Task<Void, Never>?
     private var feedback: Task<Void, Never>?
@@ -342,12 +373,28 @@ final class PreviewCard: NSObject, ObservableObject {
         let height = CGFloat(image.height)
         let factor: CGFloat = settings.output.previewSize == 0 ? 0.75 : settings.output.previewSize == 2 ? 1.3 : 1
         let scale = factor * min(264 / width, 216 / height)
+        longAxis = LongImage.axis(CGSize(width: width, height: height))
         copyScale = settings.output.copyAtOne ? entry.scale : 1
         saveScale = settings.output.saveAtOne ? entry.scale : 1
-        // 极窄的截图也要为操作栏留出一个按钮的宽度。
-        let previewWidth = max(86, (width * scale).rounded())
-        let minimumHeight: CGFloat = previewWidth < 150 ? 178 : 64
-        size = CGSize(width: previewWidth, height: max(minimumHeight, (height * scale).rounded()))
+        switch longAxis {
+        case .vertical: size = CGSize(width: (200 * factor).rounded(), height: (300 * factor).rounded())
+        case .horizontal: size = CGSize(width: (264 * factor).rounded(), height: (110 * factor).rounded())
+        default:
+            // 极窄的截图也要为操作栏留出一个按钮的宽度。
+            let previewWidth = max(86, (width * scale).rounded())
+            let minimumHeight: CGFloat = previewWidth < 150 ? 178 : 64
+            size = CGSize(width: previewWidth, height: max(minimumHeight, (height * scale).rounded()))
+        }
+        super.init()
+        if let longAxis {
+            let cross = Int(longAxis == .vertical ? size.width : size.height) * 2
+            Task { [weak self] in
+                let tiles = await Task.detached(priority: .userInitiated) {
+                    LongImage.tiles(image, axis: longAxis, cross: cross)
+                }.value
+                self?.tiles = tiles
+            }
+        }
     }
 
     func dragProvider() -> NSItemProvider {
@@ -495,15 +542,24 @@ struct PreviewView: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        Button(action: card.edit) {
-            Image(decorative: card.image, scale: 1).resizable().interpolation(.high).scaledToFit()
-                .frame(width: card.size.width, height: card.size.height)
-                .background(Color(nsColor: Theme.workspace)).clipShape(shape)
-                .overlay(shape.strokeBorder(.white.opacity(0.88), lineWidth: 2))
-                .overlay(shape.strokeBorder(.black.opacity(0.12), lineWidth: 0.5))
-                .contentShape(shape)
-        }.buttonStyle(.plain).accessibilityLabel(tr("打开截图并标注"))
-            .onDrag { card.dragProvider() }
+        picture
+            .frame(width: card.size.width, height: card.size.height)
+            .background(Color(nsColor: Theme.workspace)).clipShape(shape)
+            .overlay {
+                Group {
+                    shape.strokeBorder(.white.opacity(0.88), lineWidth: 2)
+                    shape.strokeBorder(.black.opacity(0.12), lineWidth: 0.5)
+                }.allowsHitTesting(false)
+            }
+            .contentShape(shape)
+            .overlay(alignment: .top) {
+                if card.longAxis != nil {
+                    Text(verbatim: "\(card.image.width) × \(card.image.height)")
+                        .font(.caption.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+                        .padding(.horizontal, 8).frame(height: 22).floatingSurface(Capsule())
+                        .padding(.top, 11).padding(.horizontal, 40).allowsHitTesting(false)
+                }
+            }
             .contextMenu { moreActions }
             .overlay(alignment: .topTrailing) {
                 if showingTools {
@@ -542,6 +598,33 @@ struct PreviewView: View {
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: card.hovering)
             .animation(.easeOut(duration: 0.12), value: card.notice)
             .environment(\.appearsActive, true)
+    }
+
+    @ViewBuilder private var picture: some View {
+        if let axis = card.longAxis {
+            let vertical = axis == .vertical
+            let layout = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            ScrollView(vertical ? .vertical : .horizontal) {
+                layout {
+                    ForEach(card.tiles.indices, id: \.self) { index in
+                        Image(decorative: card.tiles[index], scale: 1).resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: vertical ? card.size.width : nil, height: vertical ? nil : card.size.height)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture(perform: card.edit)
+                .onDrag { card.dragProvider() }
+                .accessibilityElement().accessibilityLabel(tr("打开截图并标注")).accessibilityAddTraits(.isButton)
+                .accessibilityAction { card.edit() }
+            }
+        } else {
+            Button(action: card.edit) {
+                Image(decorative: card.image, scale: 1).resizable().interpolation(.high).scaledToFit()
+                    .frame(width: card.size.width, height: card.size.height).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel(tr("打开截图并标注"))
+                .onDrag { card.dragProvider() }
+        }
     }
 
     @ViewBuilder private var moreActions: some View {

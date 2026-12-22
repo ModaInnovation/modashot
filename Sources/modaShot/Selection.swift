@@ -420,6 +420,7 @@ final class SelectionSession: ObservableObject {
     private let content: SCShareableContent
     private var windows: [SCWindow]?
     private weak var active: SelectionView?
+    var clickedWindow: SCWindow?
     let completion: (CaptureSource?, Mode, NSScreen?, Int, ShotOptions) -> Void
     var onLiveCapture: (() -> Void)?
     private var closed = false
@@ -669,7 +670,7 @@ final class SelectionSession: ObservableObject {
     func window(at point: CGPoint) -> SCWindow? {
         if windows == nil { windows = Self.orderedWindows(content) }
         return windows?.first { window in
-            let selectable = mode == .shot || (window.windowLayer == 0
+            let selectable = (mode == .shot && shot.scroll == nil) || (window.windowLayer == 0
                 && window.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier)
             return selectable && window.frame.contains(point)
         }
@@ -877,7 +878,8 @@ final class SelectionSession: ObservableObject {
             var globalRect: CGRect?
             if let box {
                 let point = cocoaPoint(for: box.center, in: view)
-                let target = externalWindow(in: box, on: view.display)
+                // 单击选中的窗口可能被其他窗口挡住一部分，不能再按位置猜。
+                let target = clickedWindow ?? externalWindow(in: box, on: view.display)
                 shot.targetPID = target?.owningApplication?.processID
                 shot.sourceApp = (shot.scroll != nil ? target : window(atNSPoint: point))?.owningApplication?.applicationName
                     ?? target?.owningApplication?.applicationName ?? shot.sourceApp
@@ -1059,7 +1061,7 @@ final class SelectionView: NSView {
     }
     private func updateSnappedWindow() {
         guard let session, session.scope == .area, selection.isEmpty, drag == nil,
-            !session.multiArea, session.shot.scroll == nil, !session.inspecting, !session.shot.isPrivate else {
+            !session.multiArea, !session.inspecting, !session.shot.isPrivate else {
             if snappedWindow != nil || !snappedRect.isEmpty {
                 snappedWindow = nil
                 snappedRect = .zero
@@ -1155,6 +1157,7 @@ final class SelectionView: NSView {
         }
         drag = BoxDrag(
             cursorPoint, selection: selection, radius: handleRadius, forceNew: event.modifierFlags.contains(.option))
+        if case .fresh = drag?.kind { session.clickedWindow = nil }
         if let model = session.inlineEditor { model.selection = nil }
         bar?.isHidden = true
     }
@@ -1194,15 +1197,20 @@ final class SelectionView: NSView {
         if !valid {
             // 区域模式下单击未拖拽且鼠标下有自动吸附窗口时，直接选中该窗口并弹出完整工具条。
             if case .fresh = drag.kind, session.scope == .area, !session.multiArea,
-                session.shot.scroll == nil, !session.inspecting, !session.shot.isPrivate,
+                !session.inspecting, !session.shot.isPrivate,
                 let snapped = snappedWindow, !snappedRect.isEmpty {
                 selection = snappedRect.integral.intersection(bounds)
                 session.shot.sourceApp = snapped.owningApplication?.applicationName
                 session.shot.targetPID = snapped.owningApplication?.processID
+                session.clickedWindow = snapped
                 snappedWindow = nil
                 snappedRect = .zero
                 canvas?.frame = selection
                 session.updateArea(selection)
+                if session.shot.scroll != nil, !event.modifierFlags.contains(.shift) {
+                    session.confirm()
+                    return
+                }
                 placeBar()
                 bar?.isHidden = false
                 window?.invalidateCursorRects(for: self)
@@ -1215,7 +1223,8 @@ final class SelectionView: NSView {
         }
         snappedWindow = nil
         snappedRect = .zero
-        if case .fresh = drag.kind, session.mode == .shot, session.instantShot,
+        // 滚动截图选完立即开始，按住 ⇧ 松手可先调整选区。
+        if case .fresh = drag.kind, session.mode == .shot, session.instantShot || session.shot.scroll != nil,
             !event.modifierFlags.contains(.shift), valid,
             session.inlineEditor == nil {
             if session.multiArea {
@@ -1428,10 +1437,10 @@ final class SelectionView: NSView {
                 label = tr("C 复制 HEX　⇧C 复制 RGB　Esc 退出取色")
             } else if session.multiArea {
                 label = session.instantShot ? tr("拖动添加　⇧ 标注　回车完成　Esc 取消全部") : tr("框选后按 B 添加　回车完成　Esc 取消全部")
-            } else if session.shot.scroll != nil {
-                label = tr("拖动选择滚动区域　Esc 取消")
             } else if let appName = snappedWindow?.owningApplication?.applicationName, !snappedRect.isEmpty {
-                label = "\(appName) · \(tr("单击选窗　拖拽框选"))"
+                label = "\(appName) · \(session.shot.scroll == nil ? tr("单击选窗　拖拽框选") : tr("单击开始长图　拖动框选"))"
+            } else if session.shot.scroll != nil {
+                label = tr("单击窗口或拖动框选，松手开始　⇧ 先调整　Esc 取消")
             } else if session.mode == .shot {
                 label = session.instantShot ? tr("拖动截图　⇧ 保留选区　空格/Tab 切换窗口　Esc 取消") : tr("拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消")
                 if session.canInspect && bounds.width >= 720 { label += "　" + tr("Z 取色") }
@@ -1475,7 +1484,7 @@ final class SelectionView: NSView {
     }
 }
 
-private struct BarPillButton: View {
+struct BarPillButton: View {
     let symbol: String
     let label: String?
     let title: String

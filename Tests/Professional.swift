@@ -459,8 +459,6 @@ extension Smoke {
             let last = axis.horizontal ? CGRect(x: edge, y: 0, width: 800, height: full.height)
                 : CGRect(x: 0, y: edge, width: full.width, height: 800)
             try check(try await mosaic.append(full.cropping(to: last)!) == 1800, "续截失败。")
-            let preview = try await mosaic.finish(maxEdge: 240)
-            try check(max(preview.width, preview.height) == 240, "预览图尺寸异常。")
             let result = try await mosaic.takeImage()
             try check(await !mosaic.canUndo, "最终合成后仍持有撤销帧。")
             let withBars = try await pinned.takeImage()

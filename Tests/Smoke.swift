@@ -167,7 +167,7 @@ struct Smoke {
         let toolKeys = DrawingTool.allCases.map(\.rawValue) + AnnotationFont.allCases.map(\.rawValue)
         let styleKeys = ArrowShape.allCases.map { $0.rawValue + "箭头" }
         let deliveryKeys = ["隐私截图", "核对遮挡", "搜索截图", "录制缓存", "复制文件路径", "上一张截图", "调整截图范围", "移除中间区域", "批量处理截图…", "复制二维码内容", "文件大小上限"]
-        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色", "长图", "滚动长图", "选择滚动方向", "贴图", "展开标注工具　E", "收起标注工具　Esc", "滚动截图（向下）　L", "更多捕捉", "滚动方向", "帮助", "E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消", "V/A/R/O/T/M 切换工具　⌘Z 撤销　Esc 收起标注　↩ 完成", "拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消", "拖动选择滚动区域　Esc 取消", "↩ 完成 · Esc 取消", "完成　↩", "撤销上次拼接　⌘Z", "识别文字", "更多工具", "显示或隐藏样式与背景　I", "已复制 %@", "放弃录制", "放弃本次录制？", "保留选区动作栏", "当前流程：框选松手 → %@ → %@", "快捷键速查", "全局快捷键", "选区动作与窗口悬停", "选区内联标注", "滚动拼接", "贴图窗口", "⌘C 复制　O 文字　P 贴图　↩ 截图", "单击/↩ 截图　⌘C 复制　O 文字　P 贴图　空格 区域　Esc 取消", "反馈问题…", "导出诊断包…", "反馈与问题报告", "附件", "导出诊断包时附加当前标注截图", "默认不附带截图图像或 OCR 原文，开启后仅在手动导出诊断包时附带当前标注图。"]
+        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色", "长图", "滚动长图", "选择滚动方向", "贴图", "展开标注工具　E", "收起标注工具　Esc", "滚动截图（向下）　L", "更多捕捉", "滚动方向", "帮助", "E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消", "V/A/R/O/T/M 切换工具　⌘Z 撤销　Esc 收起标注　↩ 完成", "拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消", "单击窗口或拖动框选，松手开始　⇧ 先调整　Esc 取消", "↩ 完成 · Esc 取消", "完成　↩", "撤销上次拼接　⌘Z", "识别文字", "更多工具", "显示或隐藏样式与背景　I", "已复制 %@", "放弃录制", "放弃本次录制？", "保留选区动作栏", "当前流程：框选松手 → %@ → %@", "快捷键速查", "全局快捷键", "选区动作与窗口悬停", "选区内联标注", "滚动拼接", "贴图窗口", "⌘C 复制　O 文字　P 贴图　↩ 截图", "单击/↩ 截图　⌘C 复制　O 文字　P 贴图　空格 区域　Esc 取消", "反馈问题…", "导出诊断包…", "反馈与问题报告", "附件", "导出诊断包时附加当前标注截图", "默认不附带截图图像或 OCR 原文，开启后仅在手动导出诊断包时附带当前标注图。"]
         for key in menuKeys + toolKeys + styleKeys + deliveryKeys + selectionKeys + SettingsPage.allCases.map(\.rawValue) {
             try check(locale.string(key) != key, "缺少英文文案：" + key)
         }
@@ -467,6 +467,46 @@ struct Smoke {
             && scrollResult?.1.scroll == .down && scrollResult?.1.annotations == nil
             && scrollResult?.0?.frozen == nil && scrollResult?.0?.region == scrollView.selection.integral,
             "动作态按 L 触发滚动长图未清理标注、隐藏窗口或解除冻结帧。")
+        // 从滚动截图进入时，松手即开始，按住 ⇧ 先保留选区，单击则选中指针下的窗口。
+        func scrolling() -> (SelectionSession, SelectionView) {
+            scrollResult = nil
+            let session = SelectionSession(
+                mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)
+            ) { source, _, _, _, shot in scrollResult = (source, shot) }
+            session.shot.scroll = .down
+            let view = SelectionView(session: session, display: display, screen: screen)
+            session.activate(view)
+            return (session, view)
+        }
+        let (dragging, dragged) = scrolling()
+        drag(dragged, start, end)
+        try check(dragging.phase == .idle && scrollResult?.1.scroll == .down
+            && scrollResult?.0?.region == CGRect(x: 80, y: 90, width: 220, height: 130), "滚动截图松手后没有立即开始。")
+        let (paused, pausedView) = scrolling()
+        drag(pausedView, start, end, shift: true)
+        try check(scrollResult == nil && paused.hasArea, "按住 ⇧ 松手应保留滚动选区。")
+        key(pausedView, kVK_Return)
+        try check(scrollResult?.0?.region?.width == 220, "调整后按回车没有开始滚动截图。")
+        let (snapping, snapView) = scrolling()
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let spot = SelectionSession.orderedWindows(content)
+            .filter { $0.windowLayer == 0 && $0.owningApplication?.processID != ownPID }
+            .map { CGPoint(x: $0.frame.midX - display.frame.minX, y: $0.frame.midY - display.frame.minY) }
+            .first { snapView.bounds.contains($0) && snapView.bar?.frame.contains($0) != true }
+        if let spot {
+            snapView.mouseMoved(with: NSEvent.mouseEvent(
+                with: .mouseMoved, location: snapView.convert(spot, to: nil), modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 1, clickCount: 0, pressure: 0)!)
+            guard let window = snapView.snappedWindow else { throw ShotError("滚动截图没有识别指针下的窗口。") }
+            let expected = snapView.snappedRect.integral.intersection(snapView.bounds)
+            drag(snapView, spot, spot)
+            try check(window.windowLayer == 0 && scrollResult?.0?.region == expected
+                && scrollResult?.1.targetPID == window.owningApplication?.processID,
+                "单击窗口后没有以该窗口开始滚动截图。")
+        } else {
+            snapping.abandon()
+            print("当前屏幕没有其他应用窗口，跳过单击选窗")
+        }
         // 验证二次 Esc：标注态 Esc -> 动作态，再按 Esc -> 退出选区。
         let (escSession, escView) = picker()
         drag(escView, start, end)

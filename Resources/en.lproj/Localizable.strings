@@ -584,7 +584,15 @@
 "贴图" = "Pin";
 "展开标注工具" = "Show Annotation Tools";
 "收起标注工具" = "Hide Annotation Tools";
-"拖动选择滚动区域　Esc 取消" = "Drag to select scrolling area   Esc Cancel";
+"单击窗口或拖动框选，松手开始　⇧ 先调整　Esc 取消" = "Click a window or drag, release to start   ⇧ Adjust first   Esc Cancel";
+"单击开始长图　拖动框选" = "Click to start scrolling capture   Drag to select";
+"自动滚动" = "Auto-Scroll";
+"停止自动滚动" = "Stop Auto-Scroll";
+"自动滚动，可随时停止" = "Scroll automatically. Stop at any time.";
+"请先在系统设置中允许辅助功能" = "Allow Accessibility in System Settings first";
+"已允许，可以开始自动滚动" = "Allowed. Auto-scroll is ready.";
+"已滚到头 · ↩ 完成" = "Reached the end · ↩ Done";
+"这里无法自动滚动，请手动滚动" = "Can’t auto-scroll here. Scroll manually.";
 "↩ 完成 · Esc 取消" = "↩ Done · Esc Cancel";
 "完成　↩" = "Done  ↩";
 "撤销上次拼接　⌘Z" = "Undo last stitch  ⌘Z";
