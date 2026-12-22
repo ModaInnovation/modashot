@@ -24,7 +24,7 @@ To capture a menu that disappears when you click away, open it and press <kbd>�
 ## What you can do
 
 - **Capture up to six areas.** Choose **Capture Multiple Areas** to take several shots of the same frozen screen. Annotate each one, rearrange them and save separate files or stitch them into a row, column or numbered grid.
-- **Capture beyond the screen.** Scroll up or down through a conversation, or left or right across a spreadsheet. Preview each join, undo a step or adjust the alignment one pixel at a time.
+- **Capture beyond the screen.** Scroll up or down through a conversation, or left or right across a spreadsheet. The direction is detected as you scroll, and if you go too far, modaShot tells you which way to scroll back. Preview each join, undo a step or adjust the alignment one pixel at a time.
 - **Review a design.** Measure gaps in source pixels, magnify a detail up to 4× or sample a color. Choose **Compare Images…** to drag a divider between two versions or overlay them and adjust the opacity.
 - **Copy text or pin a reference.** Read text and QR codes on your Mac. Keep a screenshot above other windows while you work, then adjust its zoom or opacity.
 - **Redact before sharing.** Private Capture suggests masks for email addresses, long numbers, IP addresses and your own keywords. Check the suggestions and drag to cover anything it missed before you copy or save.

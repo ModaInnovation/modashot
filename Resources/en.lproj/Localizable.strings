@@ -705,7 +705,12 @@
 "标注工具" = "Annotation Tools";
 "录制 GIF" = "Record GIF";
 "点选标注可调整端点或属性" = "Select an annotation to adjust handles or style";
-"滚太快了，慢一点" = "Too fast, slow down";
+"往下滚一点" = "Scroll down a bit";
+"往上滚一点" = "Scroll up a bit";
+"往右滚一点" = "Scroll right a bit";
+"往左滚一点" = "Scroll left a bit";
+"请滚回刚才的位置" = "Scroll back";
+"对上后自动继续" = "Resumes once matched";
 "接缝微调" = "Fine-tune Seam";
 "清空当前标注并开始滚动长图？" = "Clear annotations and start scrolling capture?";
 "选区上的内联标注在滚动长图中无法保留。" = "Inline annotations on the selection cannot be kept in a scrolling capture.";
