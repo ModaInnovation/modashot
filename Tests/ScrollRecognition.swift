@@ -199,4 +199,93 @@ struct ScrollRecognitionTests {
         for offset in [0, 200, 390, 610] { _ = try await plain.track(open.frame(offset)) }
         #expect(try await plain.takeImage().width == 600)
     }
+
+    private func play(_ page: CGImage, _ offsets: [Int], view: Int, chrome: ((CGImage) -> CGImage)? = nil) async throws -> (image: CGImage, end: Int) {
+        let mosaic = ScrollMosaic(.down)
+        var end = offsets[0]
+        for offset in offsets {
+            let frame = page.cropping(to: CGRect(x: 0, y: offset, width: page.width, height: view))!
+            if try await mosaic.track(chrome?(frame) ?? frame) == .aligned { end = max(end, offset) }
+        }
+        return (try await mosaic.takeImage(), end)
+    }
+
+    @Test("Ruled tables with sparse columns never join on the wrong row", arguments: [(2, 48, 97), (3, 42, 55), (3, 60, 20), (5, 48, 150)])
+    func ruledTable(_ table: (Int, Int, Int)) async throws {
+        let (columns, height, step) = table
+        let page = drawPage(1200, height * 70) {
+            for row in 0..<70 {
+                fillBox(0, row * height, 1200, 2, 0.86)
+                drawText("\(row + 1)", 20, row * height + 8, 22)
+                for column in 1..<columns { drawText("\(100 + (row * 7919 + column * 104_729) % 900)", 20 + column * 200, row * height + 8, 22) }
+            }
+        }
+        let (image, end) = try await play(page, Array(stride(from: 0, through: 1200, by: step)), view: 900)
+        #expect(end > 900)
+        #expect(pixels(image) == pixels(page.cropping(to: CGRect(x: 0, y: 0, width: 1200, height: end + 900))!))
+    }
+
+    @Test("Narrow content in a wide region is tracked instead of treated as still")
+    func narrowContent() async throws {
+        let page = drawPage(2400, 32 * 110) {
+            for row in 0..<110 {
+                let long = (0..<8).map { "word\((row * 31 + $0 * 17) % 97)" }.joined(separator: " ")
+                drawText(row > 25 && row < 85 ? "f\(row * 7919 % 9973).txt" : "\(row) " + long, 10, row * 32, 24, mono: true)
+            }
+        }
+        let (image, end) = try await play(page, Array(stride(from: 0, through: 64 * 32, by: 96)), view: 1280)
+        #expect(end >= 60 * 32)
+        #expect(pixels(image) == pixels(page.cropping(to: CGRect(x: 0, y: 0, width: 2400, height: end + 1280))!))
+    }
+
+    @Test("Repeated log prefixes are content, not a fixed sidebar", arguments: [96, 45])
+    func logPrefix(_ step: Int) async throws {
+        let page = drawPage(1400, 32 * 80) {
+            for row in 0..<80 {
+                let tail = (0..<6).map { "item\((row * 37 + $0 * 13) % 89)" }.joined(separator: " ")
+                drawText("2026-12-22 INFO  worker-1  " + tail, 10, row * 32, 24, mono: true)
+            }
+        }
+        let (image, end) = try await play(page, Array(stride(from: 0, through: 1440, by: step)), view: 960)
+        #expect(end >= 1390)
+        #expect(pixels(image) == pixels(page.cropping(to: CGRect(x: 0, y: 0, width: 1400, height: end + 960))!))
+    }
+
+    @Test("A tall fixed header is neither stamped into the body nor used to trim the sides", arguments: [200, 250, 290])
+    func tallHeader(_ height: Int) async throws {
+        let page = drawPage(1200, 2400) {
+            for row in 0..<54 { drawText("\(row) " + (0..<6).map { "text\((row * 41 + $0 * 23) % 101)" }.joined(separator: " "), 10, row * 44, 26) }
+        }
+        let (image, end) = try await play(page, [0, 200, 440, 590, 800, 1000], view: 900) { frame in
+            drawPage(1200, 900) {
+                NSGraphicsContext.current!.cgContext.drawUpright(frame, in: CGRect(x: 0, y: 0, width: 1200, height: 900))
+                fillBox(0, 0, 1200, height, 0.9)
+                for row in 0..<(height / 50) { drawText("HEADER \(row) pinned toolbar across the whole region width", 10, 8 + row * 50, 28) }
+            }
+        }
+        #expect(end == 1000 && image.width == 1200 && image.height == 1900)
+        let body = CGRect(x: 0, y: height, width: 1200, height: 1900 - height)
+        #expect(pixels(image.cropping(to: body)!) == pixels(page.cropping(to: body)!))
+    }
+}
+
+private func drawPage(_ width: Int, _ height: Int, _ body: () -> Void) -> CGImage {
+    let g = Artwork.bitmap(width, height)!
+    g.setFillColor(gray: 1, alpha: 1)
+    g.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    g.translateBy(x: 0, y: CGFloat(height))
+    g.scaleBy(x: 1, y: -1)
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: g, flipped: true)
+    body()
+    return g.makeImage()!
+}
+private func drawText(_ text: String, _ x: Int, _ y: Int, _ size: CGFloat, mono: Bool = false) {
+    let font = mono ? NSFont.monospacedSystemFont(ofSize: size, weight: .regular) : NSFont.systemFont(ofSize: size)
+    (text as NSString).draw(at: CGPoint(x: x, y: y), withAttributes: [.font: font, .foregroundColor: NSColor(white: 0.1, alpha: 1)])
+}
+private func fillBox(_ x: Int, _ y: Int, _ width: Int, _ height: Int, _ gray: CGFloat) {
+    NSColor(white: gray, alpha: 1).setFill()
+    NSRect(x: x, y: y, width: width, height: height).fill()
 }
