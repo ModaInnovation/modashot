@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import ModaAppCore
+import SwiftUI
 import Testing
 @testable import modaShot
 
@@ -281,7 +282,7 @@ struct Wave3Batch2Tests {
             "清空当前标注并开始滚动长图？",
             "选区上的内联标注在滚动长图中无法保留。",
             "继续滚动",
-            "支持松手后微调选区",
+            "截图后 30 秒内可调整范围",
             "录完自动保存到默认文件夹",
             "历史与存储",
             "管理已编辑草稿、截图历史与录制缓存。",
@@ -431,4 +432,67 @@ struct Wave3Batch2Tests {
 
 private final class MarkedTextStubView: NSTextView {
     override func hasMarkedText() -> Bool { true }
+
+    @Test("Size presets highlight exactly the nearest value")
+    @MainActor func sizePresetHighlightsNearest() throws {
+        let img = try #require(Artwork.bitmap(20, 20)?.makeImage())
+        let model = EditorModel(Artwork(img), name: "preset-test") { _ in }
+        model.tool = .arrow
+        for (width, expected) in [(CGFloat(1), CGFloat(2)), (4, 4), (5, 4), (6, 7), (14, 7)] {
+            var ink = model.ink
+            ink.width = width
+            model.updateInk(ink)
+            #expect(model.selectedPreset == expected)
+        }
+        model.tool = .text
+        model.applyPreset(36)
+        #expect(model.ink.fontSize == 36 && model.selectedPreset == 36)
+    }
+
+    @Test("Replacing previews without stacking keeps pinned images")
+    @MainActor func unstackedCaptureKeepsPins() throws {
+        let suite = "com.modashot.wave3b2.pins.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let board = NSPasteboard.withUniqueName()
+        defer { defaults.removePersistentDomain(forName: suite); board.releaseGlobally() }
+        let img = try #require(Artwork.bitmap(20, 20)?.makeImage())
+        let screen = try #require(NSScreen.main)
+        let studio = Studio(defaults: defaults)
+        studio.settings.output.stack = false
+        studio.registerPin(PinnedImage(image: img))
+        let photo = PhotoEntry(name: "pin", source: img, url: studio.sessionURL.appendingPathComponent("pin.png"))
+        studio.presentScreenshot(
+            Recent(media: .image(photo)), image: img, screen: screen, action: .clipboard, pasteboard: board)
+        #expect(studio.pins.count == 1)
+    }
+
+    @Test("Onboarding marks the preset that matches the current shortcuts")
+    @MainActor func onboardingPresetMatchesBindings() {
+        var bindings = GlobalKeys.standard
+        #expect(ShortcutPreset.matching(bindings) == .modaDefault)
+        bindings[.window] = nil
+        #expect(ShortcutPreset.matching(bindings) == nil)
+    }
+
+    @Test("Recording quality contributes two usable submenus to the capture bar menu")
+    @MainActor func recordingQualityMenu() {
+        let menu = NSHostingMenu(rootView: RecordingQuality(
+            gif: false, fps: .constant(30), size: .constant(2560), inMenu: true))
+        menu.delegate?.menuNeedsUpdate?(menu)
+        menu.update()
+        #expect(menu.items.count == 2 && menu.items.allSatisfy { $0.isEnabled && $0.submenu != nil })
+    }
+
+    @Test("Every literal SF Symbol used in views exists")
+    func symbolNamesResolve() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/modaShot")
+        let pattern = #/(?:systemName: |systemImage: |symbol: |ModaSettingRow\(tr\("[^"]*"\), )"([a-z0-9.]+)"/#
+        for file in try FileManager.default.contentsOfDirectory(at: sources, includingPropertiesForKeys: nil)
+            where file.pathExtension == "swift" {
+            for match in try String(contentsOf: file, encoding: .utf8).matches(of: pattern) {
+                #expect(NSImage(systemSymbolName: String(match.1), accessibilityDescription: nil) != nil, "\(match.1)")
+            }
+        }
+    }
 }

@@ -5,6 +5,9 @@ struct PrivacyMask: Identifiable {
     let id = UUID()
     let box: CGRect
     var enabled = true
+    // 核对窗口按输出成图的颜色显示遮挡，不随外观变化。
+    static let color = NSColor(hex: 0x252830)
+    static let fill = Color(nsColor: color)
 
     static func detect(_ lines: [RecognizedLine], rules: String, bounds: CGRect) -> [Self] {
         let words = rules.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -25,7 +28,7 @@ struct PrivacyMask: Identifiable {
         g.scaleBy(x: 1, y: -1)
         g.drawUpright(source, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))
         g.setBlendMode(.copy)
-        g.setFillColor(NSColor(hex: 0x252830).cgColor)
+        g.setFillColor(color.cgColor)
         for mask in masks where mask.enabled { g.fill(mask.box.integral) }
         guard let result = g.makeImage() else { throw ShotError(tr("无法生成图片。")) }
         return result
@@ -125,7 +128,7 @@ struct PrivacyView: View {
                 Button(tr("取消")) { review.window?.close() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button(tr("确认并保存…")) { review.confirm(save: true) }.disabled(review.scanning)
-                Button(tr("确认并复制")) { review.confirm(save: false) }.buttonStyle(.borderedProminent).disabled(review.scanning)
+                Button(tr("确认并复制")) { review.confirm(save: false) }.buttonStyle(.borderedProminent).tint(Theme.accentFill).disabled(review.scanning)
             }.disabled(review.exporting)
         }.padding(22).frame(minWidth: 680, minHeight: 430).tint(Theme.accent)
             .background(Color(nsColor: Theme.workspace))
@@ -142,13 +145,13 @@ struct PrivacyView: View {
                 .overlay {
                     ForEach(review.masks) { mask in
                         let rect = mask.box.applying(transform)
-                        Rectangle().fill(mask.enabled ? Theme.ink : Color.clear)
+                        Rectangle().fill(mask.enabled ? PrivacyMask.fill : Color.clear)
                             .overlay(Rectangle().stroke(Theme.accent, lineWidth: 1))
                             .frame(width: rect.width, height: rect.height).position(rect.center)
                     }
                     if let draft {
                         let rect = draft.applying(transform)
-                        Rectangle().fill(Theme.ink.opacity(0.7)).frame(width: rect.width, height: rect.height).position(rect.center)
+                        Rectangle().fill(PrivacyMask.fill.opacity(0.7)).frame(width: rect.width, height: rect.height).position(rect.center)
                     }
                 }.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 0).onChanged { event in
                     draft = CGRect(event.startLocation, event.location).applying(transform.inverted()).integral.intersection(bounds)

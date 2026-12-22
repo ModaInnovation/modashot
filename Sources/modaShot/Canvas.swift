@@ -346,6 +346,33 @@ final class EditorModel: ObservableObject {
         }
         replace(state)
     }
+    // 选区工具条与编辑器底栏共用一组粗细档位，只高亮最接近当前值的一档。
+    var sizePresets: [CGFloat] {
+        switch activeTool {
+        case .mosaic: [6, 12, 20]
+        case .text, .number: [16, 24, 36]
+        case .marker: [10, 18, 28]
+        default: [2, 4, 7]
+        }
+    }
+    var sizeLabel: String {
+        switch activeTool {
+        case .number: tr("直径")
+        case .text: tr("字号")
+        case .mosaic: tr("马赛克大小")
+        default: tr("粗细")
+        }
+    }
+    private var usesFontSize: Bool { [.text, .number].contains(activeTool) }
+    var selectedPreset: CGFloat? {
+        let current = usesFontSize ? ink.fontSize : ink.width
+        return sizePresets.min { abs($0 - current) < abs($1 - current) }
+    }
+    func applyPreset(_ value: CGFloat) {
+        var updated = ink
+        if usesFontSize { updated.fontSize = value } else { updated.width = value }
+        updateInk(updated)
+    }
     @discardableResult
     func adjustStyleSize(by direction: CGFloat) -> Bool {
         let tool = activeTool
@@ -353,20 +380,17 @@ final class EditorModel: ObservableObject {
         let sign: CGFloat = direction < 0 ? -1 : 1
         var updated = ink
         let value: CGFloat
-        let label: String
         if [.text, .number].contains(tool) {
             value = min(64, max(10, (updated.fontSize + sign * 2).rounded()))
             updated.fontSize = value
-            label = tool == .number ? tr("直径") : tr("字号")
         } else {
             let range: ClosedRange<CGFloat> = tool == .mosaic ? 3...40 : 1...(tool == .marker ? 36 : 14)
             let step: CGFloat = (tool == .mosaic || tool == .marker) ? 2 : 1
             value = min(range.upperBound, max(range.lowerBound, (updated.width + sign * step).rounded()))
             updated.width = value
-            label = tool == .mosaic ? tr("马赛克大小") : tr("粗细")
         }
         if updated != ink { updateInk(updated) }
-        notify("\(label) \(Int(value)) px")
+        notify("\(sizeLabel) \(Int(value)) px")
         return true
     }
     @discardableResult

@@ -299,6 +299,7 @@ final class GlobalKeys: ObservableObject {
 struct ShortcutPreferences: View {
     @ObservedObject var keys: GlobalKeys
     @ObservedObject var settings: ScreenshotSettings
+    @ViewState private var confirmingReset = false
 
     var body: some View {
         VStack(spacing: 16) {
@@ -356,11 +357,10 @@ struct ShortcutPreferences: View {
                         CapturePlanSettings(settings: settings, key: key, plan: Binding(
                             get: { settings.plans[key.rawValue] ?? CapturePlan() },
                             set: { settings.plans[key.rawValue] = $0 }))
-                            .padding(.top, 4)
-                            .padding(.bottom, 10)
                     } label: {
                         planRow(key, settings.plan(key)?.symbol ?? "rectangle.dashed")
                     }
+                    .disclosureGroupStyle(PlanDisclosureStyle(title: settings.plan(key)?.title(for: key) ?? key.title))
                     .id(key)
                     if key != Shortcut.plans.last { ModaSettingsDivider() }
                 }
@@ -382,9 +382,15 @@ struct ShortcutPreferences: View {
             Spacer(minLength: 8)
             Button(tr("恢复默认快捷键")) {
                 keys.cancel()
-                keys.reset()
+                confirmingReset = true
             }
             .buttonStyle(ActionStyle())
+            .alert(tr("恢复默认快捷键？"), isPresented: $confirmingReset) {
+                Button(tr("取消"), role: .cancel) {}
+                Button(tr("恢复默认"), role: .destructive) { keys.reset() }
+            } message: {
+                Text(tr("你设置的全部快捷键会被替换。"))
+            }
         }
         .padding(.top, 2)
     }
@@ -441,6 +447,27 @@ struct ShortcutPreferences: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(accent ? ModaTheme.selectedBorder : ModaTheme.line, lineWidth: 0.6))
+    }
+}
+
+// 系统样式会让标题行右侧内缩，与上方快捷键行的右边缘对不齐。
+private struct PlanDisclosureStyle: DisclosureGroupStyle {
+    let title: String
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Button { configuration.isExpanded.toggle() } label: {
+                    Image(systemName: configuration.isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(ModaTheme.quiet)
+                        .frame(width: 14, height: 28).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityValue(configuration.isExpanded ? tr("已展开") : tr("已折叠"))
+                configuration.label
+            }
+            if configuration.isExpanded { configuration.content }
+        }
     }
 }
 

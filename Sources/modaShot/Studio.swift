@@ -123,7 +123,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private var countdown: NSPanel?
     private(set) var scanNotice: NSPanel?
     private(set) var scanNoticeText: String?
-    private var cancelKey: Any?
+    private var cancelKeys: [UInt32] = []
     private var recorder: Recorder?
     let recordings: RecordingStore
     let drafts: DraftLibrary
@@ -278,6 +278,13 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         ] { edit.addItem(withTitle: name, action: NSSelectorFromString(action), keyEquivalent: key) }
         editItem.submenu = edit
         menuBar.addItem(editItem)
+        // 搜索、批量、对比和核对窗口没有自行处理 ⌘W 与 ⌘M。
+        let windowItem = NSMenuItem(title: tr("窗口"), action: nil, keyEquivalent: "")
+        let windowMenu = NSMenu(title: tr("窗口"))
+        windowMenu.addItem(withTitle: tr("最小化"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: tr("关闭窗口"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowItem.submenu = windowMenu
+        menuBar.addItem(windowItem)
         NSApp.mainMenu = menuBar
     }
     func statusIcon() -> NSImage {
@@ -1009,7 +1016,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         _ entry: Recent, image: CGImage, screen: NSScreen, action: ScreenshotAction, folder: URL? = nil,
         pasteboard: NSPasteboard? = nil, png: Task<Data, Error>? = nil
     ) {
-        if !settings.output.stack { closePreviews() }
+        if !settings.output.stack { closeCards() }
         let output = settings.output
         if action.saves {
             let folder = folder ?? settings.folder
@@ -1062,7 +1069,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             return
         }
         clipPreview?.close()
-        if !settings.output.stack { closePreviews() }
+        if !settings.output.stack { closeCards() }
         let card = RecordingPreview(entry: entry, clip: clip)
         clipPreview = card
         card.onClose = { [weak self] in
@@ -1073,9 +1080,13 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         arrangePreviews()
     }
     func closePreviews() {
+        closeCards()
+        closePins()
+    }
+    // 关闭堆叠只替换上一张浮窗，用户主动置顶的图片保留。
+    private func closeCards() {
         for card in previews { card.close() }
         if clipPreview?.model.progress == nil { clipPreview?.close() }
-        closePins()
     }
     private func arrangePreviews() {
         var offsets: [CGFloat: CGFloat] = [:]
@@ -1384,20 +1395,15 @@ extension Studio {
         countdown?.close()
         countdown?.contentView = nil
         countdown = nil
-        if let cancelKey {
-            NSEvent.removeMonitor(cancelKey)
-            self.cancelKey = nil
-        }
+        keys.unregisterTemporary(cancelKeys)
+        cancelKeys = []
     }
     private func wait(_ seconds: Int, screen: NSScreen) async throws {
         guard seconds > 0 else { return }
-        cancelKey = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 {
-                self?.cancelCapture()
-                return nil
-            }
-            return event
-        }
+        // 倒计时期间焦点在目标应用，本地事件监听收不到 Esc。
+        cancelKeys = keys.registerTemporary([
+            .init(code: UInt32(kVK_Escape), modifiers: 0) { [weak self] in self?.cancelCapture() }
+        ])
         defer { endCountdown() }
         let p = screen.visibleFrame.center.offset(-58, -62)
         for n in (1...seconds).reversed() {
@@ -1585,8 +1591,8 @@ extension Studio {
         a.messageText = mic ? tr("允许 modaShot 访问麦克风") : tr("允许 modaShot 捕捉屏幕")
         a.informativeText =
             mic
-            ? tr("在「隐私与安全性」的「麦克风」中允许 modaShot，或在录制栏关闭麦克风。")
-            : tr("在「隐私与安全性」的「屏幕与系统音频录制」中打开 modaShot。按系统提示重新打开应用，之后可以从菜单栏开始捕捉。")
+            ? tr("在系统设置的「麦克风」中允许 modaShot，或在录制栏关闭麦克风。")
+            : tr("在系统设置的「录屏与系统录音」中打开 modaShot。按系统提示重新打开应用，之后可以从菜单栏开始捕捉。")
         a.addButton(withTitle: tr("打开系统设置"))
         a.addButton(withTitle: tr("稍后"))
         NSApp.activate(ignoringOtherApps: true)

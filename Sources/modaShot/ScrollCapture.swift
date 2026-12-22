@@ -705,7 +705,7 @@ struct ScrollControls: View {
                     Text(tr("完成"))
                     Text("↩").font(.caption.weight(.semibold)).opacity(0.85)
                 }
-            }.primaryAction(Theme.accent).disabled(!session.ready || session.edit != nil)
+            }.primaryAction().disabled(!session.ready || session.edit != nil)
                 .help(tr("完成　↩"))
         }.padding(.horizontal, 10).padding(.vertical, 8)
             .darkHUDSurface(RoundedRectangle(cornerRadius: 20, style: .continuous))

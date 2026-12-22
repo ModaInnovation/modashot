@@ -68,12 +68,12 @@ struct CaptureHistory: View {
                 Picker(tr("来源"), selection: $source) {
                     Text(tr("所有应用")).tag("")
                     ForEach(apps, id: \.self) { Text($0).tag($0) }
-                }.labelsHidden().frame(width: 155)
+                }.labelsHidden().fixedSize()
                 Picker(tr("日期"), selection: $days) {
                     Text(tr("全部日期")).tag(0)
                     Text(tr("最近 24 小时")).tag(1)
                     ForEach([7, 30], id: \.self) { Text(tr("近 %ld 天", $0)).tag($0) }
-                }.labelsHidden().frame(width: 120)
+                }.labelsHidden().fixedSize()
             }
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 12)], spacing: 12) {

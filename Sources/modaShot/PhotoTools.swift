@@ -354,7 +354,7 @@ struct BackgroundPresets: View {
                 naming = true
             } label: {
                 Image(systemName: "plus")
-            }.help(tr("保存背景预设"))
+            }.help(tr("保存背景预设")).accessibilityLabel(tr("保存背景预设"))
                 .alert(tr("保存背景预设"), isPresented: $naming) {
                     TextField(tr("名称"), text: $name)
                     Button(tr("取消"), role: .cancel) {}
@@ -418,35 +418,9 @@ struct PinView: View {
             }
             .overlay(alignment: .bottom) {
                 if hover {
-                    HStack(spacing: 3) {
-                        pinBarButton("square.on.square", tr("复制　⌘C")) { pin.copyImage() }
-                        pinBarButton("square.and.arrow.down", tr("保存　⌘S")) { pin.saveImage() }
-                        pinBarButton("text.viewfinder", tr("OCR 识别文字")) { pin.ocrText() }
-                        pinBarButton("pencil", tr("在编辑器中标注")) { pin.editInEditor() }
-                        Divider().frame(height: 14).opacity(0.35)
-                        pinBarButton("minus.magnifyingglass", tr("缩小")) { pin.zoomOut() }
-                        pinBarButton("plus.magnifyingglass", tr("放大")) { pin.zoomIn() }
-                        pinBarButton("1.magnifyingglass", tr("恢复 100% 尺寸")) { pin.resetZoom() }
-                        Slider(value: $pin.opacity, in: 0.25...1).frame(width: 48).help(tr("透明度"))
-                        pinBarButton("xmark", tr("取消置顶")) { pin.close() }
-                    }
-                    .padding(.horizontal, 6).padding(.vertical, 4)
-                    .darkHUDSurface(Capsule())
-                    .foregroundStyle(Color.white.opacity(0.95))
-                    .environment(\.colorScheme, .dark)
-                    .padding(6)
+                    PinBar(pin: pin).padding(6)
                 }
             }.onHover { hover = $0 }
-    }
-
-    private func pinBarButton(_ symbol: String, _ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 12, weight: .medium))
-                .frame(width: 24, height: 24).contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .help(title)
-        .accessibilityLabel(title)
     }
 
     @ViewBuilder private var pinMenu: some View {
@@ -457,7 +431,53 @@ struct PinView: View {
         Divider()
         Button(tr("恢复 100% 尺寸")) { pin.resetZoom() }
         Divider()
-        Button(tr("关闭")) { pin.close() }
+        Button(tr("关闭贴图")) { pin.close() }
         Button(tr("关闭全部贴图")) { Studio.shared.closePins() }
+    }
+}
+
+// 贴图可以比完整工具条窄。放不下时依次收起缩放与透明度，再收起其余操作，始终保留关闭按钮。
+struct PinBar: View {
+    @ObservedObject var pin: PinnedImage
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            bar { actions; zoom; close }
+            bar { actions; close }
+            bar { close }
+        }
+        .foregroundStyle(Color.white.opacity(0.95))
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func bar<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 3, content: content)
+            .padding(.horizontal, 6).padding(.vertical, 4)
+            .darkHUDSurface(Capsule())
+    }
+    @ViewBuilder private var actions: some View {
+        button("square.on.square", tr("复制　⌘C")) { pin.copyImage() }
+        button("square.and.arrow.down", tr("保存　⌘S")) { pin.saveImage() }
+        button("text.viewfinder", tr("OCR 识别文字")) { pin.ocrText() }
+        button("pencil", tr("在编辑器中标注")) { pin.editInEditor() }
+    }
+    @ViewBuilder private var zoom: some View {
+        Divider().frame(height: 14).opacity(0.35)
+        button("minus.magnifyingglass", tr("缩小")) { pin.zoomOut() }
+        button("plus.magnifyingglass", tr("放大")) { pin.zoomIn() }
+        button("1.magnifyingglass", tr("恢复 100% 尺寸")) { pin.resetZoom() }
+        Slider(value: $pin.opacity, in: 0.25...1).frame(width: 48)
+            .help(tr("不透明度")).accessibilityLabel(tr("不透明度"))
+    }
+    private var close: some View { button("xmark", tr("取消置顶")) { pin.close() } }
+
+    private func button(_ symbol: String, _ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .medium))
+                .frame(width: 24, height: 24).contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
     }
 }

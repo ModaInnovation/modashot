@@ -449,7 +449,6 @@ struct UpdateSettings: View {
 }
 
 struct GeneralPreferences: View {
-    @Bindable private var appLocale = ModaLocale.shared
     @ObservedObject var loginItem: LoginItemController
     let diagnostics: DiagnosticCenter
     let diagnosticSections: () -> [DiagnosticSection]
@@ -459,41 +458,9 @@ struct GeneralPreferences: View {
             ModaSettingsSection(tr("应用"), subtitle: tr("外观、语言和登录启动行为。")) {
                 ModaAppearanceRow(preference: .shared, locale: .shared, symbol: "circle.lefthalf.filled")
                 ModaSettingsDivider()
-                ModaSettingRow(tr("语言"), "globe") {
-                    Picker(tr("语言"), selection: $appLocale.preference) {
-                        Text(tr("跟随系统")).tag(ModaLanguage.system)
-                        Text(tr("简体中文")).tag(ModaLanguage.chinese)
-                        Text(verbatim: "English").tag(ModaLanguage.english)
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                }
+                ModaLanguageRow(symbol: "globe")
                 ModaSettingsDivider()
-                ModaSettingRow(
-                    tr("登录时启动 modaShot"),
-                    "power",
-                    detail: loginItem.isAvailable ? nil : tr("请从应用程序文件夹打开 modaShot.app。")
-                ) {
-                    Toggle(
-                        tr("登录时启动 modaShot"),
-                        isOn: Binding(get: { loginItem.isEnabled }, set: loginItem.setEnabled)
-                    )
-                    .labelsHidden()
-                    .disabled(!loginItem.isAvailable || loginItem.requiresApproval)
-                }
-                if loginItem.requiresApproval || (loginItem.lastError?.isEmpty == false) {
-                    HStack(spacing: 10) {
-                        Text(loginItem.requiresApproval ? tr("等待系统批准") : (loginItem.lastError ?? ""))
-                            .font(.system(size: 12))
-                            .foregroundStyle(ModaTheme.quiet)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 8)
-                        Button(tr("打开登录项…"), action: loginItem.openSystemSettings)
-                            .buttonStyle(ActionStyle())
-                    }
-                    .padding(.leading, 35)
-                    .padding(.bottom, 10)
-                }
+                ModaLoginItemRow(controller: loginItem, symbol: "power")
             }
             ModaDiagnosticsSection(
                 config: ModaShotDiagnostics.feedbackConfig,
@@ -610,8 +577,8 @@ struct ScreenshotSettingsView: View {
                 }
                 if settings.freezeScreen {
                     ModaSettingsDivider()
-                    ModaSettingRow(tr("支持松手后微调选区"), "crop") {
-                        Toggle(tr("支持松手后微调选区"), isOn: $settings.allowReframe).labelsHidden()
+                    ModaSettingRow(tr("截图后 30 秒内可调整范围"), "crop") {
+                        Toggle(tr("截图后 30 秒内可调整范围"), isOn: $settings.allowReframe).labelsHidden()
                     }
                 }
                 ModaSettingsDivider()
@@ -688,7 +655,7 @@ struct RecordingPreferences: View {
         VStack(alignment: .leading, spacing: 16) {
             ModaSettingsSection(tr("录制结束后")) {
                 ModaSettingRow(tr("完成后打开"), "arrow.right.to.line") {
-                    Picker(tr("录制结束后"), selection: $settings.recordingPreview) {
+                    Picker(tr("完成后打开"), selection: $settings.recordingPreview) {
                         Text(tr("预览浮窗")).tag(true)
                         Text(tr("打开编辑器")).tag(false)
                     }
@@ -733,23 +700,28 @@ struct RecordingQuality: View {
     let gif: Bool
     @Binding var fps: Int
     @Binding var size: Int
+    // 设置行放进菜单会拆成空白项和重复标题，菜单内只提供选择器本身。
+    var inMenu = false
     var body: some View {
-        ModaSettingRow(tr("帧率"), "speedometer") {
-            Picker(tr("帧率"), selection: $fps) {
-                ForEach(gif ? [8, 12, 15, 20, 24] : [24, 30, 60], id: \.self) { n in Text("\(n) fps").tag(n) }
-            }
-            .labelsHidden()
-            .fixedSize()
+        if inMenu {
+            fpsPicker
+            sizePicker
+        } else {
+            ModaSettingRow(tr("帧率"), "speedometer") { fpsPicker.labelsHidden().fixedSize() }
+            ModaSettingsDivider()
+            ModaSettingRow(tr("最长边"), "aspectratio") { sizePicker.labelsHidden().fixedSize() }
         }
-        ModaSettingsDivider()
-        ModaSettingRow(tr("最长边"), "rectangle.resize") {
-            Picker(tr("最长边"), selection: $size) {
-                ForEach(gif ? [480, 640, 800, 960, 1280] : [1280, 1920, 2560, 3840], id: \.self) { n in
-                    Text("\(n) px").tag(n)
-                }
+    }
+    private var fpsPicker: some View {
+        Picker(tr("帧率"), selection: $fps) {
+            ForEach(gif ? [8, 12, 15, 20, 24] : [24, 30, 60], id: \.self) { Text(verbatim: "\($0) fps").tag($0) }
+        }
+    }
+    private var sizePicker: some View {
+        Picker(tr("最长边"), selection: $size) {
+            ForEach(gif ? [480, 640, 800, 960, 1280] : [1280, 1920, 2560, 3840], id: \.self) {
+                Text(verbatim: "\($0) px").tag($0)
             }
-            .labelsHidden()
-            .fixedSize()
         }
     }
 }

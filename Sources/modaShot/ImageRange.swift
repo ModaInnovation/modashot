@@ -121,7 +121,7 @@ struct ImageRangeSheet: View {
                     Picker(tr("移除"), selection: $columns) {
                         Text(tr("行")).tag(false)
                         Text(tr("列")).tag(true)
-                    }.pickerStyle(.segmented).frame(width: 170).onChange(of: columns) { box = .zero }
+                    }.pickerStyle(.segmented).fixedSize().onChange(of: columns) { box = .zero }
                 }
             }
             if let image {

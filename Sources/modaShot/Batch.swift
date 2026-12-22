@@ -268,9 +268,9 @@ private struct BatchView: View {
                             Text(item.filename(at: index)).lineLimit(1).truncationMode(.middle)
                             Spacer()
                             Button { images.swapAt(index, index - 1) } label: { Image(systemName: "arrow.up") }
-                                .disabled(index == 0).help(tr("上移"))
+                                .disabled(index == 0).help(tr("上移")).accessibilityLabel(tr("上移"))
                             Button { images.swapAt(index, index + 1) } label: { Image(systemName: "arrow.down") }
-                                .disabled(index == images.count - 1).help(tr("下移"))
+                                .disabled(index == images.count - 1).help(tr("下移")).accessibilityLabel(tr("下移"))
                         }.padding(10).background(item.selected ? Theme.accent.opacity(0.08) : Theme.card,
                             in: RoundedRectangle(cornerRadius: 12))
                             .contextMenu {
@@ -306,7 +306,7 @@ private struct BatchView: View {
                         try ClipboardRequest().write(BatchImage.orderedFiles(selected))
                         status = tr("已复制，临时文件保留至退出")
                     } catch { status = error.localizedDescription }
-                }.disabled(selected.isEmpty).buttonStyle(.borderedProminent)
+                }.disabled(selected.isEmpty).buttonStyle(.borderedProminent).tint(Theme.accentFill)
             }
         }.disabled(busy).padding(18).frame(width: 630, height: min(620, 182 + CGFloat(entries.count) * 80))
             .background(Color(nsColor: Theme.workspace)).tint(Theme.accent)

@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import Combine
+import ModaDesign
 import ModaPermissions
 import ScreenCaptureKit
 import SwiftUI
@@ -1408,7 +1409,7 @@ final class SelectionView: NSView {
             outline.lineWidth = 2
             outline.stroke()
             let tag = CGRect(x: item.box.minX, y: item.box.minY, width: 22, height: 22)
-            Theme.tint.setFill()
+            ModaTheme.nsAccentFill.setFill()
             NSBezierPath(ovalIn: tag).fill()
             let label = NSAttributedString(string: String(index + 1), attributes: [
                 .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white])
@@ -1483,7 +1484,7 @@ private struct BarPillButton: View {
             HStack(spacing: 4) {
                 Image(systemName: symbol).font(.system(size: 13.5, weight: .medium))
                 if let label {
-                    Text(label).font(.system(size: 12.5, weight: active ? .semibold : .medium)).lineLimit(1)
+                    Text(label).font(.system(size: 12.5, weight: active ? .semibold : .medium)).lineLimit(1).fixedSize()
                 }
             }
             .padding(.horizontal, label == nil ? 0 : 9)
@@ -1661,7 +1662,7 @@ struct CaptureBar: View {
             }
             Button { session.confirm() } label: {
                 Text(confirmTitle).lineLimit(1).frame(minWidth: 46, maxWidth: max(60, min(140, availableWidth - 460)))
-            }.primaryAction(session.mode.isMovie ? .red : Theme.accent)
+            }.primaryAction(session.mode.isMovie ? .red : Theme.accentFill)
                 .help(confirmHelp)
                 .disabled(session.scope == .area && !session.hasArea && session.collected.isEmpty)
         }
@@ -1688,7 +1689,7 @@ struct CaptureBar: View {
             directToolIcon(tool)
                 .frame(width: 28, height: 30)
                 .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.92))
-                .background(isActive ? Theme.accent : .clear, in: Circle())
+                .background(isActive ? Theme.accentFill : .clear, in: Circle())
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -1774,7 +1775,7 @@ struct CaptureBar: View {
                             .frame(width: 26, height: 32)
                             .contentShape(Rectangle())
                     }
-                    .menuStyle(.borderlessButton).fixedSize()
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .help(tr("选择滚动方向")).accessibilityLabel(tr("选择滚动方向"))
                 }
             }
@@ -1795,7 +1796,7 @@ struct CaptureBar: View {
                 if !compactBar {
                     Image(systemName: symbol).font(.system(size: 11.5, weight: .medium))
                 }
-                Text(title).font(.system(size: 12.5, weight: active ? .semibold : .medium)).lineLimit(1)
+                Text(title).font(.system(size: 12.5, weight: active ? .semibold : .medium)).lineLimit(1).fixedSize()
             }
             .padding(.horizontal, compactBar ? 7 : 8)
             .frame(height: 28)
@@ -1828,7 +1829,7 @@ struct CaptureBar: View {
                     .frame(width: 26, height: 32)
                     .contentShape(Rectangle())
             }
-            .menuStyle(.borderlessButton).fixedSize()
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .help(tr("选择滚动方向")).accessibilityLabel(tr("选择滚动方向"))
         }
     }
@@ -1898,7 +1899,8 @@ struct CaptureBar: View {
             RecordingQuality(
                 gif: gif,
                 fps: gif ? $settings.gifFPS : $settings.videoFPS,
-                size: gif ? $settings.gifSize : $settings.videoSize
+                size: gif ? $settings.gifSize : $settings.videoSize,
+                inMenu: true
             )
             Divider()
             Toggle(tr("显示指针"), isOn: Binding(get: { !settings.recordHideCursor }, set: { settings.recordHideCursor = !$0 }))

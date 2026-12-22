@@ -63,7 +63,7 @@ private struct StartView: View {
                 Spacer()
                 Button(action: studio.showSettings) {
                     Image(systemName: "gearshape").font(.title3).frame(width: 30, height: 30)
-                }.buttonStyle(.plain).help(tr("设置")).keyboardShortcut(",")
+                }.buttonStyle(.plain).help(tr("设置")).accessibilityLabel(tr("设置")).keyboardShortcut(",")
             }
             VStack(spacing: 2) {
                 action(.screenshot, "rectangle.dashed")
