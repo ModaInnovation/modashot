@@ -454,6 +454,7 @@ struct Smoke {
             scrollResult = (source, shot)
         }
         scrollPicker.onLiveCapture = { liveCaptureTriggered += 1 }
+        scrollPicker.confirmDiscardAnnotations = { true }
         let scrollView = SelectionView(session: scrollPicker, display: display, screen: screen)
         scrollPicker.activate(scrollView)
         drag(scrollView, start, end)
@@ -1557,7 +1558,7 @@ struct Smoke {
             demo.image = NSImage(cgImage: input, size: demo.frame.size)
             demo.imageScaling = .scaleAxesIndependently
             overlay.frame = demo.bounds
-            overlay.bar?.isHidden = false
+            overlay.showBar()
             overlay.selection = CGRect(x: 224, y: 132, width: 750, height: 417)
             demo.addSubview(overlay)
             win.contentView = demo
