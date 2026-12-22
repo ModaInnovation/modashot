@@ -452,11 +452,16 @@ final class SelectionSession: ObservableObject {
     }
     static func orderedWindows(_ content: SCShareableContent) -> [SCWindow] {
         let available = content.windows.filter {
-            $0.windowLayer >= 0 && $0.isOnScreen && $0.frame.width > 12
-                && $0.frame.height > 12 && $0.windowLayer < CGWindowLevelForKey(.screenSaverWindow)
+            $0.isOnScreen && $0.frame.width > 12 && $0.frame.height > 12
+                && isSelectable(layer: $0.windowLayer, bundleID: $0.owningApplication?.bundleIdentifier)
         }
         let byID = Dictionary(uniqueKeysWithValues: available.map { ($0.windowID, $0) })
         return visibleWindowIDs().compactMap { byID[$0] }
+    }
+    static func isSelectable(layer: Int, bundleID: String?) -> Bool {
+        guard layer >= 0, layer < CGWindowLevelForKey(.screenSaverWindow) else { return false }
+        // 程序坞在所在屏幕铺了一层整屏透明窗口，层级高于普通窗口，不排除会挡住其下所有窗口的命中。
+        return !(bundleID == "com.apple.dock" && layer == CGWindowLevelForKey(.dockWindow))
     }
     fileprivate static func visibleWindows() -> [[String: Any]] {
         let ordered = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
