@@ -100,6 +100,58 @@ struct ScrollRecognitionTests {
         #expect(pixels(image) == pixels(scene.page.cropping(to: CGRect(x: 0, y: 0, width: 600, height: 1600))!))
     }
 
+    // 模拟采集流的一帧，颜色整体略暗。
+    private func streamed(_ image: CGImage) throws -> CVPixelBuffer {
+        var made: CVPixelBuffer?
+        CVPixelBufferCreate(nil, image.width, image.height, kCVPixelFormatType_32BGRA, nil, &made)
+        let buffer = try #require(made)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let g = try #require(CGContext(
+            data: CVPixelBufferGetBaseAddress(buffer), width: image.width, height: image.height, bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(buffer), space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue))
+        let box = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        g.draw(image, in: box)
+        g.setFillColor(gray: 0, alpha: 0.015)
+        g.fill(box)
+        return buffer
+    }
+
+    @Test("Stream frames bridge sudden jumps without leaking their colors into the result")
+    func bridge() async throws {
+        let scene = ScrollScene()
+        // 两张截图还有重叠时，流帧只用来推算位移，成图必须逐字节一致。
+        var mosaic = ScrollMosaic(.down)
+        #expect(try await mosaic.track(scene.frame(0)) == .aligned)
+        #expect(try await mosaic.track(scene.frame(500)) != .aligned)
+        #expect(try await mosaic.track(scene.frame(500), through: [streamed(scene.frame(250))]) == .aligned)
+        #expect(try await mosaic.track(scene.frame(800)) == .aligned)
+        var image = try await mosaic.takeImage()
+        #expect(pixels(image) == pixels(scene.page.cropping(to: CGRect(x: 0, y: 0, width: 600, height: 1400))!))
+        // 中间一段没有截图拍到，才用流帧补上，位置仍然准确。
+        mosaic = ScrollMosaic(.down)
+        _ = try await mosaic.track(scene.frame(0))
+        #expect(try await mosaic.track(
+            scene.frame(900), through: [streamed(scene.frame(300)), streamed(scene.frame(600))]) == .aligned)
+        image = try await mosaic.takeImage()
+        #expect(image.height == 1500)
+        func part(_ image: CGImage, _ y: Int, _ height: Int) -> CGImage {
+            image.cropping(to: CGRect(x: 0, y: y, width: 600, height: height))!
+        }
+        for y in [0, 1200] { #expect(pixels(part(image, y, 300)) == pixels(part(scene.page, y, 300))) }
+        let middle = try StripSamples(part(scene.page, 450, 600), horizontal: false)
+        #expect(middle.shift(to: try StripSamples(part(image, 450, 600), horizontal: false)) == 0)
+    }
+
+    @Test("Capture pacing keeps overlap and never waits while speeding up")
+    @MainActor func pacing() {
+        #expect(ScrollCapture.pause(extent: 1000, speed: 500, before: 500) == 0.1)
+        #expect(ScrollCapture.pause(extent: 1000, speed: 5000, before: 5000) == 0.05)
+        #expect(ScrollCapture.pause(extent: 1000, speed: 2000, before: 500) == 0)
+        #expect(ScrollCapture.pause(extent: 1000, speed: 0, before: 0) == 0.1)
+    }
+
     // 预览与原页面同一段按相同比例缩小后比较，返回平均灰度差。
     private func difference(_ glimpse: ScrollMosaic.Glimpse, _ page: CGImage, _ box: CGRect) -> Double {
         let w = glimpse.image.width, h = glimpse.image.height

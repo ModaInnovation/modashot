@@ -1,0 +1,140 @@
+import AppKit
+import CoreVideo
+
+// 滚动截图的像素缓冲，统一为 sRGB、BGRA。长图画布映射到临时文件，不计入进程的私有内存。
+final class ScrollPixels: @unchecked Sendable {
+    let base: UnsafeMutableRawPointer
+    let width: Int
+    let height: Int
+    let rowBytes: Int
+    private let release: () -> Void
+    private static let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private static let info = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+
+    private init(_ base: UnsafeMutableRawPointer, _ width: Int, _ height: Int, _ rowBytes: Int, release: @escaping () -> Void) {
+        self.base = base
+        self.width = width
+        self.height = height
+        self.rowBytes = rowBytes
+        self.release = release
+    }
+    deinit { release() }
+
+    // 直接读取采集流的一帧，不复制。
+    convenience init?(_ buffer: CVPixelBuffer) {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+            CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+            return nil
+        }
+        self.init(base, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), CVPixelBufferGetBytesPerRow(buffer)) {
+            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+        }
+    }
+
+    // onDisk 时映射到临时文件，拿不到足够的磁盘空间就用普通内存。
+    convenience init?(width: Int, height: Int, onDisk: Bool) {
+        let rowBytes = (width * 4 + 63) / 64 * 64
+        let count = rowBytes * height
+        guard width > 0, height > 0 else { return nil }
+        let file = onDisk ? Self.temporaryFile(count) : nil
+        let base = mmap(nil, count, PROT_READ | PROT_WRITE, file == nil ? MAP_ANON | MAP_PRIVATE : MAP_SHARED, file ?? -1, 0)
+        if let file { close(file) }
+        guard let base, base != MAP_FAILED else { return nil }
+        self.init(base, width, height, rowBytes) { munmap(base, count) }
+    }
+
+    convenience init?(_ image: CGImage) {
+        self.init(width: image.width, height: image.height, onDisk: false)
+        guard let g = context else { return nil }
+        g.setBlendMode(.copy)
+        g.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    }
+
+    private static func temporaryFile(_ count: Int) -> Int32? {
+        let folder = FileManager.default.temporaryDirectory
+        var path = Array(folder.appendingPathComponent("modaShot-scroll-XXXXXX").path.utf8CString)
+        let file = mkstemp(&path)
+        guard file >= 0 else { return nil }
+        // 立即删除目录项，任何方式退出后系统都会回收，不会留下截图内容。
+        unlink(path)
+        // 先占好全部空间。映射写入时才发现磁盘已满，进程会直接崩溃。
+        var store = fstore_t(fst_flags: UInt32(F_ALLOCATEALL), fst_posmode: F_PEOFPOSMODE, fst_offset: 0,
+            fst_length: off_t(count), fst_bytesalloc: 0)
+        guard fcntl(file, F_PREALLOCATE, &store) != -1, ftruncate(file, off_t(count)) == 0 else {
+            close(file)
+            return nil
+        }
+        return file
+    }
+
+    // 坐标原点在左上角，与像素行的次序一致。
+    var context: CGContext? {
+        CGContext(data: base, width: width, height: height, bitsPerComponent: 8, bytesPerRow: rowBytes,
+            space: Self.space, bitmapInfo: Self.info)
+    }
+
+    // 直接引用这块像素，不复制。
+    func image(_ box: CGRect? = nil) -> CGImage? {
+        let box = box ?? CGRect(x: 0, y: 0, width: width, height: height)
+        let w = Int(box.width), h = Int(box.height)
+        guard w > 0, h > 0, CGRect(x: 0, y: 0, width: width, height: height).contains(box) else { return nil }
+        let start = base + Int(box.minY) * rowBytes + Int(box.minX) * 4
+        let owner = Unmanaged.passRetained(self)
+        guard let provider = CGDataProvider(
+            dataInfo: owner.toOpaque(), data: start, size: (h - 1) * rowBytes + w * 4,
+            releaseData: { info, _, _ in info.map { Unmanaged<ScrollPixels>.fromOpaque($0).release() } })
+        else {
+            owner.release()
+            return nil
+        }
+        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: rowBytes,
+            space: Self.space, bitmapInfo: CGBitmapInfo(rawValue: Self.info), provider: provider, decode: nil,
+            shouldInterpolate: true, intent: .defaultIntent)
+    }
+
+    func copy(_ box: CGRect, from source: ScrollPixels, at origin: CGPoint) {
+        let count = Int(box.width) * 4
+        for row in 0..<Int(box.height) {
+            memcpy(base + (Int(origin.y) + row) * rowBytes + Int(origin.x) * 4,
+                source.base + (Int(box.minY) + row) * source.rowBytes + Int(box.minX) * 4, count)
+        }
+    }
+
+    // 按 lines × lanes 求平均亮度，lines 为空时沿滚动方向保留逐像素精度，lanes 为空时垂直方向保留。结果每个滚动位置占一行。
+    func brightness(horizontal: Bool, lines: Int?, lanes: Int?) -> [UInt8] {
+        let columns = horizontal ? lines ?? width : lanes ?? width
+        let rows = horizontal ? lanes ?? height : lines ?? height
+        func part(_ index: Int, _ count: Int, _ size: Int) -> Range<Int> {
+            let low = index * size / count
+            return low..<max(low + 1, (index + 1) * size / count)
+        }
+        let width = width
+        var result = [UInt8](repeating: 0, count: columns * rows)
+        withUnsafeTemporaryAllocation(of: UInt32.self, capacity: width) { sums in
+            result.withUnsafeMutableBufferPointer { result in
+                let sums = sums.baseAddress!
+                for row in 0..<rows {
+                    sums.initialize(repeating: 0, count: width)
+                    let down = part(row, rows, height)
+                    for y in down {
+                        let line = (base + y * rowBytes).assumingMemoryBound(to: UInt8.self)
+                        for x in 0..<width {
+                            // BGRA 次序的亮度权重，合计 256。
+                            sums[x] &+= UInt32(line[x &* 4]) &* 29 &+ UInt32(line[x &* 4 &+ 1]) &* 150 &+ UInt32(line[x &* 4 &+ 2]) &* 77
+                        }
+                    }
+                    for column in 0..<columns {
+                        let across = part(column, columns, width)
+                        var total = 0
+                        for x in across { total &+= Int(sums[x]) }
+                        result[horizontal ? column &* rows &+ row : row &* columns &+ column] =
+                            UInt8(total / (256 * across.count * down.count))
+                    }
+                }
+            }
+        }
+        return result
+    }
+}
