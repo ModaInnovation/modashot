@@ -1591,8 +1591,8 @@ extension Studio {
         a.messageText = mic ? tr("允许 modaShot 访问麦克风") : tr("允许 modaShot 捕捉屏幕")
         a.informativeText =
             mic
-            ? tr("在「隐私与安全性」的「麦克风」中允许 modaShot，或在录制栏关闭麦克风。")
-            : tr("在「隐私与安全性」的「录屏与系统录音」中打开 modaShot。按系统提示重新打开应用，之后可以从菜单栏开始捕捉。")
+            ? tr("在系统设置的「麦克风」中允许 modaShot，或在录制栏关闭麦克风。")
+            : tr("在系统设置的「录屏与系统录音」中打开 modaShot。按系统提示重新打开应用，之后可以从菜单栏开始捕捉。")
         a.addButton(withTitle: tr("打开系统设置"))
         a.addButton(withTitle: tr("稍后"))
         NSApp.activate(ignoringOtherApps: true)
