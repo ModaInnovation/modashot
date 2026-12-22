@@ -13,25 +13,30 @@ permissions:
   contents: read
   actions: read
 
+# MODA_MAC_RUNNER 为自托管虚拟机标签，用于 main、标签和本仓库分支的 PR；删除该变量即切回 GitHub 托管机。fork 的 PR 始终用托管机。
 jobs:
   ci:
     if: github.ref_type != 'tag' && github.event_name != 'release'
-    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@524d14a83522c0cae7b693488cf2a0ef5a396a63
+    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@1caf09ef6aa71dd1cf77951d8cf56c8636389740
     with:
+      runs_on: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && vars.MODA_MAC_RUNNER || 'xcode-27' }}
+      developer_dir: /Applications/Xcode_27.3.0.app/Contents/Developer
       build_mode: swiftpm
       extra_resources: 'Lago.jpg Sounds'
       test_command: 'bash Tests/run.sh --ci'
       post_bundle_script: 'Scripts/intents.sh'
       expected_feed_url: 'https://modainnovation.com/modashot/releases/latest/download/appcast.xml'
-      infra_ref: 524d14a83522c0cae7b693488cf2a0ef5a396a63
+      infra_ref: 1caf09ef6aa71dd1cf77951d8cf56c8636389740
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository_id == '1500125019' && vars.MODASHOT_LOCAL_SIGNING != 'true'
     permissions:
       contents: write
       actions: read
-    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@524d14a83522c0cae7b693488cf2a0ef5a396a63
+    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@1caf09ef6aa71dd1cf77951d8cf56c8636389740
     with:
+      runs_on: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && vars.MODA_MAC_RUNNER || 'xcode-27' }}
+      developer_dir: /Applications/Xcode_27.3.0.app/Contents/Developer
       build_mode: swiftpm
       extra_resources: 'Lago.jpg Sounds'
       test_command: 'bash Tests/run.sh --ci'
@@ -42,7 +47,7 @@ jobs:
       signing_cert_sha256: '1C:19:0B:E8:9E:4A:6E:CE:3A:2C:28:EE:E6:17:7B:B4:4D:3A:04:95:00:D5:78:D3:F4:71:D1:AB:A8:48:FA:05'
       require_signing_cert_sha256: true
       require_r2_upload: true
-      infra_ref: 524d14a83522c0cae7b693488cf2a0ef5a396a63
+      infra_ref: 1caf09ef6aa71dd1cf77951d8cf56c8636389740
     secrets: inherit
 
   verify-downloads:
@@ -51,7 +56,8 @@ jobs:
     if: ${{ !cancelled() && (needs.release.result == 'success' || github.event_name == 'release') }}
     permissions:
       contents: read
-    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@524d14a83522c0cae7b693488cf2a0ef5a396a63
+    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@1caf09ef6aa71dd1cf77951d8cf56c8636389740
     with:
+      runs_on: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && vars.MODA_MAC_RUNNER || 'xcode-27' }}
       extra_download_urls: 'https://modainnovation.com/modashot/download'
-      infra_ref: 524d14a83522c0cae7b693488cf2a0ef5a396a63
+      infra_ref: 1caf09ef6aa71dd1cf77951d8cf56c8636389740
