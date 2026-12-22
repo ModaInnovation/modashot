@@ -832,6 +832,12 @@ struct AutoScroll {
     // 每步约为选区的 15%，相邻两帧始终留有足够重叠。
     static func step(for extent: CGFloat) -> CGFloat { min(120, max(16, (extent * 0.15).rounded())) }
 
+    // 指针放在选区中央，控制条压在中央时让到旁边。
+    static func anchor(in region: CGRect, avoiding bar: CGRect) -> CGPoint {
+        let spots = [0.5, 0.3, 0.7].map { CGPoint(x: region.midX, y: region.minY + region.height * $0) }
+        return spots.first { !bar.contains($0) } ?? spots[0]
+    }
+
     static func wheel(_ axis: ScrollAxis, points: CGFloat) -> (vertical: Int32, horizontal: Int32) {
         let amount = Int32(axis.backward ? points : -points)
         return axis.horizontal ? (0, amount) : (amount, 0)
@@ -866,7 +872,8 @@ final class ScrollCapture: ObservableObject {
     @Published private(set) var preview: ScrollMosaic.Glimpse?
     @Published private(set) var recoveryAxis: ScrollAxis?
     @Published private(set) var autoScrolling = false
-    @Published private(set) var notice: String?
+    @Published private(set) var notice: String? { didSet { noticed = .now } }
+    private var noticed = ContinuousClock.now
     @Published private(set) var canAutoScroll = false
     @Published var canUndo = false
     @Published private(set) var edit: Edit?
@@ -879,7 +886,8 @@ final class ScrollCapture: ObservableObject {
     private var placePreview: ((Bool) -> CGRect)?
     private var previewed: (progress: ScrollMosaic.Progress, time: ContinuousClock.Instant)?
     private var auto = AutoScroll()
-    private var scrollTarget: (center: CGPoint, extent: CGSize)?
+    // 选区与控制条，屏幕坐标。
+    private var scrollTarget: (region: CGRect, bar: CGRect)?
     private var pixelScale: CGFloat = 1
     private var permissionWait: Task<Void, Never>?
     private var lostFrames = 0
@@ -914,7 +922,7 @@ final class ScrollCapture: ObservableObject {
             autoScrolling = false
             return
         }
-        guard canAutoScroll, ready, edit == nil, !done else { return }
+        guard canAutoScroll, let scrollTarget, ready, edit == nil, !done else { return }
         guard PostEventAccess.preflight() else {
             // 首次使用时才申请权限。系统弹窗和设置窗口可能盖住选区，先暂停取帧。
             paused = true
@@ -935,12 +943,23 @@ final class ScrollCapture: ObservableObject {
         notice = nil
         paused = false
         auto = AutoScroll(from: previewed?.progress.position ?? 0)
+        // 滚轮事件由指针所在的窗口接收。只在开始时移动一次指针，之后用户随时可以移开来停止。
+        let center = AutoScroll.anchor(in: scrollTarget.region, avoiding: scrollTarget.bar)
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        CGWarpMouseCursorPosition(CGPoint(x: center.x, y: top - center.y))
+        CGAssociateMouseAndMouseCursorPosition(1)
         autoScrolling = true
     }
 
     private func advanceAutoScroll(_ progress: ScrollMosaic.Progress) {
         guard autoScrolling, !done, let scrollTarget else { return }
-        let extent = progress.axis.horizontal ? scrollTarget.extent.width : scrollTarget.extent.height
+        let pointer = NSEvent.mouseLocation
+        guard scrollTarget.region.contains(pointer), !scrollTarget.bar.contains(pointer) else {
+            autoScrolling = false
+            notice = tr("指针移出选区，已停止自动滚动")
+            return
+        }
+        let extent = progress.axis.horizontal ? scrollTarget.region.width : scrollTarget.region.height
         let points = AutoScroll.step(for: extent)
         switch auto.next(position: progress.position, step: Int(points * pixelScale)) {
         case .wait: break
@@ -952,7 +971,6 @@ final class ScrollCapture: ObservableObject {
             guard let event = CGEvent(
                 scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
                 wheel1: wheel.vertical, wheel2: wheel.horizontal, wheel3: 0) else { return }
-            event.location = scrollTarget.center
             event.post(tap: .cghidEventTap)
         }
     }
@@ -1106,10 +1124,7 @@ final class ScrollCapture: ObservableObject {
         bar.animationBehavior = .none
         controlPanel = bar
         if let region = source.region {
-            let target = ScrollOverlayLayout.screenRect(for: region, on: screen.frame)
-            // 事件坐标以主显示器左上角为原点。
-            let top = NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY
-            scrollTarget = (CGPoint(x: target.midX, y: top - target.midY), target.size)
+            scrollTarget = (ScrollOverlayLayout.screenRect(for: region, on: screen.frame), bar.frame)
             canAutoScroll = true
             let place = { [frame = bar.frame] (horizontal: Bool) in
                 ScrollOverlayLayout.previewFrame(
@@ -1237,7 +1252,8 @@ final class ScrollCapture: ObservableObject {
             axis = progress.axis
         }
         if canUndo != progress.canUndo { canUndo = progress.canUndo }
-        if let old = previewed?.progress, old.position != progress.position, notice != nil { notice = nil }
+        if let old = previewed?.progress, old.position != progress.position, notice != nil,
+            noticed.duration(to: .now) > .seconds(1) { notice = nil }
         // 预览最多每秒刷新约 10 次，把时间留给取帧。画面停下后仍会补上最后一次。
         if previewed.map({ $0.progress != progress && (paused || $0.time.duration(to: .now) >= .milliseconds(100)) }) ?? true {
             let size = previewPanel?.frame.size ?? CGSize(width: ScrollOverlayLayout.previewCross, height: 400)
@@ -1321,7 +1337,7 @@ struct ScrollControls: View {
             }.primaryAction().disabled(!session.ready || session.edit != nil)
                 .help(tr("完成　↩"))
         }.padding(.horizontal, 10).padding(.vertical, 8)
-            .darkHUDSurface(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .darkHUDSurface(RoundedRectangle(cornerRadius: 20, style: .continuous), shadow: false)
             .foregroundStyle(Color.white.opacity(0.95))
             .environment(\.appearsActive, true)
             .environment(\.colorScheme, .dark)
@@ -1367,7 +1383,7 @@ struct ScrollPreview: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
         .clipShape(shape)
-        .darkHUDSurface(shape)
+        .darkHUDSurface(shape, shadow: false)
         .environment(\.colorScheme, .dark)
         .accessibilityHidden(true)
     }

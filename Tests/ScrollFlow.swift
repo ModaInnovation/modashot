@@ -57,6 +57,15 @@ struct ScrollFlowTests {
         for extent in [80.0, 300, 600, 1400] { #expect(AutoScroll.step(for: extent) <= max(16, extent * 0.2)) }
     }
 
+    @Test("The pointer starts inside the region and clear of the control bar")
+    func autoScrollAnchor() {
+        let region = CGRect(x: 0, y: 0, width: 1440, height: 800)
+        #expect(AutoScroll.anchor(in: region, avoiding: .zero) == CGPoint(x: 720, y: 400))
+        let bar = CGRect(x: 440, y: 360, width: 560, height: 72)
+        let moved = AutoScroll.anchor(in: region, avoiding: bar)
+        #expect(region.contains(moved) && !bar.contains(moved))
+    }
+
     @Test("Wheel deltas follow the capture direction")
     func wheel() {
         #expect(AutoScroll.wheel(.down, points: 90) == (-90, 0))
@@ -113,7 +122,7 @@ struct ScrollFlowTests {
         for key in [
             "单击窗口或拖动框选，松手开始　⇧ 先调整　Esc 取消", "单击开始长图　拖动框选", "自动滚动", "停止自动滚动",
             "自动滚动，可随时停止", "请先在系统设置中允许辅助功能", "已允许，可以开始自动滚动", "已滚到头 · ↩ 完成",
-            "这里无法自动滚动，请手动滚动",
+            "这里无法自动滚动，请手动滚动", "指针移出选区，已停止自动滚动",
         ] { #expect(table[key]?.isEmpty == false, "缺少英文：\(key)") }
     }
 }

@@ -454,6 +454,7 @@ struct Smoke {
             scrollResult = (source, shot)
         }
         scrollPicker.onLiveCapture = { liveCaptureTriggered += 1 }
+        scrollPicker.confirmDiscardAnnotations = { true }
         let scrollView = SelectionView(session: scrollPicker, display: display, screen: screen)
         scrollPicker.activate(scrollView)
         drag(scrollView, start, end)
@@ -468,7 +469,7 @@ struct Smoke {
             && scrollResult?.0?.frozen == nil && scrollResult?.0?.region == scrollView.selection.integral,
             "动作态按 L 触发滚动长图未清理标注、隐藏窗口或解除冻结帧。")
         // 从滚动截图进入时，松手即开始，按住 ⇧ 先保留选区，单击则选中指针下的窗口。
-        func scrolling() -> (SelectionSession, SelectionView) {
+        func scrolling(_ content: SCShareableContent) -> (SelectionSession, SelectionView) {
             scrollResult = nil
             let session = SelectionSession(
                 mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)
@@ -478,18 +479,20 @@ struct Smoke {
             session.activate(view)
             return (session, view)
         }
-        let (dragging, dragged) = scrolling()
+        let (dragging, dragged) = scrolling(content)
         drag(dragged, start, end)
         try check(dragging.phase == .idle && scrollResult?.1.scroll == .down
             && scrollResult?.0?.region == CGRect(x: 80, y: 90, width: 220, height: 130), "滚动截图松手后没有立即开始。")
-        let (paused, pausedView) = scrolling()
+        let (paused, pausedView) = scrolling(content)
         drag(pausedView, start, end, shift: true)
         try check(scrollResult == nil && paused.hasArea, "按住 ⇧ 松手应保留滚动选区。")
         key(pausedView, kVK_Return)
         try check(scrollResult?.0?.region?.width == 220, "调整后按回车没有开始滚动截图。")
-        let (snapping, snapView) = scrolling()
+        // 只读取其他应用的窗口位置，不截取画面。
+        let desktop = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let (snapping, snapView) = scrolling(desktop)
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        let spot = SelectionSession.orderedWindows(content)
+        let spot = SelectionSession.orderedWindows(desktop)
             .filter { $0.windowLayer == 0 && $0.owningApplication?.processID != ownPID }
             .map { CGPoint(x: $0.frame.midX - display.frame.minX, y: $0.frame.midY - display.frame.minY) }
             .first { snapView.bounds.contains($0) && snapView.bar?.frame.contains($0) != true }

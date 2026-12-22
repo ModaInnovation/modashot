@@ -591,6 +591,7 @@
 "自动滚动，可随时停止" = "Scroll automatically. Stop at any time.";
 "请先在系统设置中允许辅助功能" = "Allow Accessibility in System Settings first";
 "已允许，可以开始自动滚动" = "Allowed. Auto-scroll is ready.";
+"指针移出选区，已停止自动滚动" = "Pointer left the area. Auto-scroll stopped.";
 "已滚到头 · ↩ 完成" = "Reached the end · ↩ Done";
 "这里无法自动滚动，请手动滚动" = "Can’t auto-scroll here. Scroll manually.";
 "↩ 完成 · Esc 取消" = "↩ Done · Esc Cancel";
