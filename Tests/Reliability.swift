@@ -20,6 +20,11 @@ extension Smoke {
         try check(!settings.instantShot && settings.action == .copyAndPreview
             && defaults.integer(forKey: ScreenshotSettings.defaultsSchemaVersionKey) == ScreenshotSettings.currentDefaultsSchemaVersion,
             "新安装默认值或迁移版本号错误。")
+        try check(!SelectionSession.isSelectable(layer: 20, bundleID: "com.apple.dock")
+            && SelectionSession.isSelectable(layer: 0, bundleID: "com.apple.Safari")
+            && SelectionSession.isSelectable(layer: 20, bundleID: "com.example.panel")
+            && SelectionSession.isSelectable(layer: 101, bundleID: nil),
+            "窗口命中应只排除程序坞整屏窗口，保留普通窗口与弹窗。")
         try checkDefaultsMigration()
         try checkShortcutDefaultsAndMigration()
         try checkSlimMenuAndStartWindow()
