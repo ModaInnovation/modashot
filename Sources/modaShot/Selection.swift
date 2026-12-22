@@ -153,6 +153,8 @@ final class DisplayCaptureCache {
         guard reusable else {
             return try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         }
+        // 启动时没有取到身份的，下次截图就能用上。
+        if Self.ownApp == nil { Task { await Self.identify() } }
         let current = snapshot()
         if let cached, !current.isEmpty, covers(current, cached) {
             stale = current != windows
@@ -602,6 +604,8 @@ final class SelectionSession: ObservableObject {
         panel.installPreview(frame(for: view.display))
         panel.ignoresMouseEvents = false
         view.needsDisplay = true
+        // 画面取完前收不到鼠标移动，光标可能已经换了位置。
+        if view === active { view.updateHover(followCursor: true) }
         view.updateLoupe()
         inlineEditor?.canvas?.refreshCapture()
     }
@@ -1145,8 +1149,9 @@ final class SelectionView: NSView {
         needsDisplay = true
     }
     // 窗口列表更新后重新判断光标下的窗口。
-    func updateHover() {
+    func updateHover(followCursor: Bool = false) {
         guard drag == nil else { return }
+        if followCursor, let window { cursorPoint = convert(window.mouseLocationOutsideOfEventStream, from: nil) }
         if session?.scope == .window { highlight() } else { updateSnappedWindow() }
     }
     private func updateSnappedWindow() {
