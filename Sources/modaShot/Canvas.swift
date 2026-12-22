@@ -45,6 +45,8 @@ struct BoxDrag {
     }
 }
 
+let selectionDim = NSColor(calibratedRed: 0.08, green: 0.10, blue: 0.14, alpha: 0.42)
+
 func drawSelection(
     _ box: CGRect, within mask: CGRect? = nil, knob: CGFloat = 7, selected: Bool = false, showHandles: Bool = true
 ) {
@@ -52,7 +54,7 @@ func drawSelection(
         let p = NSBezierPath(rect: mask)
         p.appendRect(box)
         p.windingRule = .evenOdd
-        NSColor(calibratedRed: 0.08, green: 0.10, blue: 0.14, alpha: 0.42).setFill()
+        selectionDim.setFill()
         p.fill()
     }
     guard box.width > 0 && box.height > 0 else { return }

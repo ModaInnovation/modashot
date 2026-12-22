@@ -1250,7 +1250,7 @@ extension Studio {
             NSSound.beep()
             return
         }
-        guard ScreenCaptureAccess.preflight() || ScreenCaptureAccess.request() else {
+        guard DisplayCaptureCache.checkAccess() || ScreenCaptureAccess.request() else {
             permission(mic: false)
             return
         }
@@ -1311,6 +1311,7 @@ extension Studio {
                 }
                 loading = nil
                 selection = picker
+                picker.latestContent = { [displayCache] in try await displayCache.latest() }
                 do {
                     try await picker.present()
                 } catch {
@@ -1324,6 +1325,10 @@ extension Studio {
                     displayCache.clear()
                     loading = nil
                     restoreWindows()
+                    guard DisplayCaptureCache.checkAccess(again: true) else {
+                        permission(mic: false)
+                        return
+                    }
                     reportError(
                         error,
                         category: "capture",
