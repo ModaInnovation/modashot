@@ -1015,6 +1015,10 @@ extension Smoke {
         }
         let failingKeys = GlobalKeys(defaults: defaults, backend: FailingHotKeyBackend(), diagnostics: diagCenter)
         failingKeys.start()
+        let unavailable = NSMenuItem()
+        failingKeys.applyMenuShortcut(.screenshot, to: unavailable)
+        try check(unavailable.keyEquivalent.isEmpty && unavailable.subtitle == failingKeys.hint(.screenshot),
+            "已占用的快捷键应保留提示，不能启用菜单快捷键。")
         failingKeys.stop()
         let hotKeyEvents = diagCenter.recentEntries(category: "hotkey")
         try check(

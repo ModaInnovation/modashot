@@ -322,9 +322,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         func add(_ target: NSMenu, _ name: String, _ sf: String, _ key: Shortcut? = nil, _ action: @escaping () -> Void) -> MenuAction {
-            let binding = key.map(keys.hint) ?? ""
-            let suffix = binding.isEmpty ? "" : "　　 " + binding
-            let entry = MenuAction(name + suffix, sf, action: action)
+            let entry = MenuAction(name, sf, action: action)
+            if let key { keys.applyMenuShortcut(key, to: entry) }
             target.addItem(entry)
             return entry
         }
@@ -378,9 +377,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         let planMenu = NSMenu()
         for key in Shortcut.plans {
             guard let plan = settings.plan(key) else { continue }
-            let hint = keys.hint(key)
-            let title = plan.title(for: key) + (hint.isEmpty ? "" : "　　 " + hint)
-            planMenu.addItem(MenuAction(title, plan.symbol) { self.handle(key) })
+            _ = add(planMenu, plan.title(for: key), plan.symbol, key) { self.handle(key) }
         }
         planMenu.addItem(.separator())
         planMenu.addItem(MenuAction(tr("编辑捕捉方案…"), "gearshape") {
@@ -417,9 +414,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             }
             if let latest = lastScreenshot {
                 func command(_ key: Shortcut, _ symbol: String) {
-                    let binding = keys.hint(key)
-                    let label = binding.isEmpty ? key.title : key.title + "　　 " + binding
-                    list.addItem(MenuAction(label, symbol) { self.handle(key) })
+                    _ = add(list, key.title, symbol, key) { self.handle(key) }
                 }
                 command(.editLast, "pencil")
                 command(.copyLast, "square.on.square")

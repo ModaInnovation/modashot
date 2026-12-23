@@ -61,6 +61,27 @@ enum Shortcut: String, CaseIterable, Codable, HotKeyAction {
     }
 }
 
+private extension KeyCombo {
+    // AppKit 用按键字符绘制快捷键，功能键和导航键不能直接用显示名称。
+    static let menuSpecialKeys: [Int: NSEvent.SpecialKey] = [
+        kVK_Return: .carriageReturn, kVK_ANSI_KeypadEnter: .enter, kVK_Tab: .tab,
+        kVK_Delete: .backspace, kVK_ForwardDelete: .deleteForward,
+        kVK_LeftArrow: .leftArrow, kVK_RightArrow: .rightArrow, kVK_UpArrow: .upArrow, kVK_DownArrow: .downArrow,
+        kVK_Home: .home, kVK_End: .end, kVK_PageUp: .pageUp, kVK_PageDown: .pageDown,
+        kVK_F1: .f1, kVK_F2: .f2, kVK_F3: .f3, kVK_F4: .f4, kVK_F5: .f5,
+        kVK_F6: .f6, kVK_F7: .f7, kVK_F8: .f8, kVK_F9: .f9, kVK_F10: .f10,
+        kVK_F11: .f11, kVK_F12: .f12, kVK_F13: .f13, kVK_F14: .f14, kVK_F15: .f15,
+        kVK_F16: .f16, kVK_F17: .f17, kVK_F18: .f18, kVK_F19: .f19, kVK_F20: .f20,
+    ]
+
+    var menuKeyEquivalent: String? {
+        if Int(code) == kVK_Space { return " " }
+        if let special = Self.menuSpecialKeys[Int(code)] { return String(special.unicodeScalar) }
+        let character = name.lowercased()
+        return character.count == 1 ? character : nil
+    }
+}
+
 @MainActor
 final class GlobalKeys: ObservableObject {
     struct TemporaryHotKey {
@@ -224,6 +245,16 @@ final class GlobalKeys: ObservableObject {
 
     func hint(_ key: Shortcut) -> String {
         center.hint(for: key)
+    }
+
+    func applyMenuShortcut(_ key: Shortcut, to item: NSMenuItem) {
+        guard let combo = bindings[key] else { return }
+        guard !failed.contains(key), let equivalent = combo.menuKeyEquivalent else {
+            item.subtitle = hint(key)
+            return
+        }
+        item.keyEquivalent = equivalent
+        item.keyEquivalentModifierMask = combo.modifierFlags
     }
 
     @discardableResult
