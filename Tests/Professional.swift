@@ -116,6 +116,16 @@ extension Smoke {
         }
         print("ScreenCaptureKit 连续采样通过", axis.rawValue, image.width, image.height)
     }
+    // 统一到同一种像素布局后逐字节比较。
+    static func samePixels(_ first: CGImage, _ second: CGImage) -> Bool {
+        func bytes(_ image: CGImage) -> Data? {
+            let g = Artwork.bitmap(image.width, image.height)
+            g?.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            return g?.makeImage()?.dataProvider?.data as Data?
+        }
+        guard let a = bytes(first), let b = bytes(second) else { return false }
+        return a == b
+    }
     @MainActor static func checkScrollOverlay(live: Bool) async throws {
         // 1. 验证多屏与单屏坐标系转换、紧凑边框和防遮挡控制条布局。
         let screenFrame = CGRect(x: 0, y: 0, width: 1440, height: 900)
@@ -463,11 +473,11 @@ extension Smoke {
             try check(await !mosaic.canUndo, "最终合成后仍持有撤销帧。")
             let withBars = try await pinned.takeImage()
             let expected = try fixedBars(full, horizontal: axis.horizontal)
-            try check(withBars.dataProvider!.data! as Data == expected.dataProvider!.data! as Data,
+            try check(samePixels(withBars, expected),
                 "固定导航栏在拼接中重复出现。")
             try check(
                 result.width == full.width && result.height == full.height
-                    && result.dataProvider!.data! as Data == full.dataProvider!.data! as Data,
+                    && samePixels(result, full),
                 "\(axis.rawValue)像素不一致。")
             try Artwork.write(result, to: url("scroll-\(axis).png"))
             print(axis.rawValue, result.width, result.height, "逐像素一致")

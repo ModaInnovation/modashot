@@ -44,32 +44,32 @@ struct StripSamples {
     // 沿滚动方向有内容变化的行，稀疏页面只抽这些行比对。
     private var detailed: [Int] = []
     init(_ image: CGImage, horizontal: Bool) throws {
-        length = horizontal ? image.width : image.height
-        let w = horizontal ? length : Self.lanes
-        let h = horizontal ? Self.lanes : length
-        guard
-            let g = CGContext(
-                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
-                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
-            let buffer = g.data
-        else { throw ShotError(tr("无法分析截图。")) }
-        g.interpolationQuality = .medium
-        g.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        let pixels = buffer.assumingMemoryBound(to: UInt8.self)
-        bytes = Array(repeating: 0, count: w * h)
-        for line in 0..<length {
-            for lane in 0..<Self.lanes {
-                bytes[line * Self.lanes + lane] = pixels[horizontal ? lane * w + line : line * w + lane]
+        guard let pixels = ScrollPixels(image) else { throw ShotError(tr("无法分析截图。")) }
+        try self.init(pixels, horizontal: horizontal)
+    }
+    init(_ pixels: ScrollPixels, horizontal: Bool) throws {
+        length = horizontal ? pixels.width : pixels.height
+        bytes = pixels.brightness(horizontal: horizontal, lines: nil, lanes: Self.lanes)
+        let lanes = Self.lanes, length = length
+        contrast = Array(unsafeUninitializedCapacity: bytes.count) { out, count in
+            bytes.withUnsafeBufferPointer { bytes in
+                for line in 0..<length {
+                    let row = line * lanes
+                    for lane in 0..<lanes - 1 { out[row + lane] = Int16(bytes[row + lane]) &- Int16(bytes[row + lane + 1]) }
+                    out[row + lanes - 1] = 0
+                }
             }
+            count = bytes.count
         }
-        contrast = Array(repeating: 0, count: w * h)
-        for line in 0..<length {
-            for index in line * Self.lanes..<(line + 1) * Self.lanes - 1 {
-                contrast[index] = Int16(bytes[index]) - Int16(bytes[index + 1])
+        detailed = contrast.withUnsafeBufferPointer { edges in
+            (0..<length - 1).filter { line in
+                var most: Int16 = 0
+                for index in line * lanes..<line * lanes + Self.inner.upperBound {
+                    let change = edges[index] &- edges[index + lanes]
+                    most = max(most, change < 0 ? 0 &- change : change)
+                }
+                return most >= 6
             }
-        }
-        detailed = (0..<length - 1).filter { line in
-            Self.inner.contains { abs(edge(line, $0) - edge(line + 1, $0)) >= 6 }
         }
     }
 
@@ -100,13 +100,20 @@ struct StripSamples {
         // 半透明顶栏会随内容变色，仍按原比例留出边缘。
         let margin = max(2, length / 12)
         let lines = max(margin, bars.head)..<(length - max(margin, bars.tail))
-        func moving(_ share: Int) -> [Int] {
-            Self.inner.filter { lane in
-                var moved = 0
-                for line in lines where abs(value(line, lane) - next.value(line, lane)) >= 6 { moved += 1 }
-                return moved * share > lines.count
+        var moved = [Int32](repeating: 0, count: Self.lanes)
+        bytes.withUnsafeBufferPointer { a in
+            next.bytes.withUnsafeBufferPointer { b in
+                moved.withUnsafeMutableBufferPointer { moved in
+                    for line in lines {
+                        for lane in 0..<Self.lanes {
+                            let change = Int16(a[line * Self.lanes + lane]) &- Int16(b[line * Self.lanes + lane])
+                            moved[lane] &+= change >= 6 || change <= -6 ? 1 : 0
+                        }
+                    }
+                }
             }
         }
+        func moving(_ share: Int) -> [Int] { Self.inner.filter { Int(moved[$0]) * share > lines.count } }
         let lanes = moving(150)
         // 稀疏页面只有少数列有内容，有变化就全部拿来比对，不能当成没动。
         return (lanes.count >= Self.lanes / 24 ? lanes : moving(lines.count + 1), lines)
@@ -176,9 +183,32 @@ struct StripSamples {
         return Motion(head: bars.head, tail: bars.tail, fixedLanes: fixed)
     }
 
+    // 只留参与比对的列，每 16 列一组连续存放，末尾补零，不影响差值求和。
+    private struct Grid {
+        let stride: Int
+        let edges: [Int16]
+        init(_ sample: StripSamples, _ lanes: [Int]) {
+            let stride = (lanes.count + 15) / 16 * 16
+            self.stride = stride
+            edges = Array(unsafeUninitializedCapacity: sample.length * stride) { out, count in
+                out.initialize(repeating: 0)
+                sample.contrast.withUnsafeBufferPointer { edges in
+                    lanes.withUnsafeBufferPointer { lanes in
+                        for line in 0..<sample.length {
+                            let from = edges.baseAddress! + line * StripSamples.lanes
+                            let to = out.baseAddress! + line * stride
+                            for index in 0..<lanes.count { to[index] = from[lanes[index]] }
+                        }
+                    }
+                }
+                count = sample.length * stride
+            }
+        }
+    }
+
     // first 的第 line + shift 行应与 second 的第 line 行相同。两帧各抽一半有内容的行，任何一侧多出内容都会计入差异。
     private static func score(
-        _ first: StripSamples, _ second: StripSamples, _ shift: Int, lanes: [Int], lines: Range<Int>, probes: Int
+        _ first: StripSamples, _ second: StripSamples, _ shift: Int, grids: (Grid, Grid), lines: Range<Int>, probes: Int
     ) -> Double {
         func slice(_ rows: [Int], _ range: Range<Int>) -> ArraySlice<Int> {
             func index(_ bound: Int) -> Int {
@@ -201,26 +231,42 @@ struct StripSamples {
         var firstDetail = 0
         var secondDetail = 0
         var count = 0
-        func compare(_ line: Int) {
-            count += 1
-            for lane in lanes {
-                let a = first.edge(line + shift, lane)
-                let b = second.edge(line, lane)
-                firstDetail += abs(a - first.edge(line + shift + 1, lane))
-                secondDetail += abs(b - second.edge(line + 1, lane))
-                sum += min(64, abs(a - b))
+        let stride = grids.0.stride
+        @inline(__always) func size(_ value: Int16) -> Int16 { max(value, 0 &- value) }
+        grids.0.edges.withUnsafeBufferPointer { first in
+            grids.1.edges.withUnsafeBufferPointer { second in
+                func compare(_ line: Int) {
+                    count += 1
+                    let a = first.baseAddress! + (line + shift) * stride
+                    let b = second.baseAddress! + line * stride
+                    var group = 0
+                    while group < stride {
+                        // 每组 16 列，和不超过 8160，十六位足够。
+                        var difference: Int16 = 0, one: Int16 = 0, two: Int16 = 0
+                        for index in group..<group &+ 16 {
+                            let x = a[index], y = b[index]
+                            difference &+= min(64, size(x &- y))
+                            one &+= size(x &- a[index &+ stride])
+                            two &+= size(y &- b[index &+ stride])
+                        }
+                        sum &+= Int(difference)
+                        firstDetail &+= Int(one)
+                        secondDetail &+= Int(two)
+                        group &+= 16
+                    }
+                }
+                // 等距抽样会与文字行距对齐，用低差异序列打散。
+                func sample(_ rows: ArraySlice<Int>, _ offset: Int) {
+                    let half = probes / 2
+                    for p in 0..<min(half, rows.count) {
+                        let index = rows.count <= half ? p : ((((p + 1) * 40503) & 0xffff) * rows.count) >> 16
+                        compare(rows[rows.startIndex + index] - offset)
+                    }
+                }
+                sample(ahead, shift)
+                sample(behind, 0)
             }
         }
-        // 等距抽样会与文字行距对齐，用低差异序列打散。
-        func sample(_ rows: ArraySlice<Int>, _ offset: Int) {
-            let half = probes / 2
-            for p in 0..<min(half, rows.count) {
-                let index = rows.count <= half ? p : ((((p + 1) * 40503) & 0xffff) * rows.count) >> 16
-                compare(rows[rows.startIndex + index] - offset)
-            }
-        }
-        sample(ahead, shift)
-        sample(behind, 0)
         // 两帧都有内容才算匹配依据，空白处冒出的弹窗只有一侧有内容。
         let detail = 2 * min(firstDetail, secondDetail)
         return detail > count * 2 ? Double(sum) / Double(detail) : 10000
@@ -232,35 +278,38 @@ struct StripSamples {
         // 保留足够的重叠区域，避免重复内容在大位移下被误判为有效接缝。
         let maxShift = min(first.length * 7 / 10, lines.count - max(24, first.length / 8))
         guard maxShift >= 1 else { return nil }
-        func thin(_ count: Int) -> [Int] {
+        func thin(_ count: Int) -> (Grid, Grid) {
             let stride = max(1, lanes.count / count)
-            return lanes.enumerated().filter { $0.offset % stride == 0 }.map(\.element)
+            let some = lanes.enumerated().filter { $0.offset % stride == 0 }.map(\.element)
+            return (Grid(first, some), Grid(second, some))
         }
-        func refine(_ shift: Int, _ reach: Int, _ lanes: [Int], _ probes: Int) -> (shift: Int, score: Double) {
+        func refine(_ shift: Int, _ reach: Int, _ grids: (Grid, Grid), _ probes: Int) -> (shift: Int, score: Double) {
             var best = (shift: shift, score: Double.infinity)
             for shift in max(1, shift - reach)...min(maxShift, shift + reach) {
-                let cost = score(first, second, shift, lanes: lanes, lines: lines, probes: probes)
+                let cost = score(first, second, shift, grids: grids, lines: lines, probes: probes)
                 if cost < best.score { best = (shift, cost) }
             }
             return best
         }
         let coarse = thin(14)
         let costs = (0...maxShift).map { shift in
-            shift == 0 ? Double.infinity : score(first, second, shift, lanes: coarse, lines: lines, probes: 32)
+            shift == 0 ? Double.infinity : score(first, second, shift, grids: coarse, lines: lines, probes: 32)
         }
         // 表格每隔一行就有一个相似位置，粗搜选出的局部最低点都要逐级复核，不能只看前几名。
         let valleys = (1...maxShift).filter { shift in
             costs[shift] < 0.8 && costs[shift] <= costs[shift - 1] && (shift == maxShift || costs[shift] <= costs[shift + 1])
         }.sorted { costs[$0] < costs[$1] }.prefix(48)
+        guard !valleys.isEmpty else { return nil }
         let medium = thin(36)
         let finalists = valleys.map { refine($0, 2, medium, 80) }.sorted { $0.score < $1.score }
         var best = (shift: 0, score: Double.infinity)
         var runnerUp = Double.infinity
         var checked = 0
+        let full = thin(lanes.count)
         for finalist in finalists where best.shift == 0 || abs(finalist.shift - best.shift) > 3 {
             guard checked < 4 else { break }
             checked += 1
-            let local = refine(finalist.shift, 1, lanes, 300)
+            let local = refine(finalist.shift, 1, full, 300)
             if local.score < best.score { (best, runnerUp) = (local, best.score) } else { runnerUp = min(runnerUp, local.score) }
         }
         // 重复的空白、表格线等可能产生多个相同偏移，等待更有辨识度的下一帧。
@@ -269,32 +318,15 @@ struct StripSamples {
     }
 }
 
+// 边滚边把新内容写到长图画布的最终位置，完成时直接引用画布，不需要再合成一遍。
 actor ScrollMosaic {
     private struct Step {
-        let image: CGImage
+        let frame: ScrollPixels
         let start: Int
         var shift: Int
         // 沿拼接方向，前端与末端固定栏的长度。
         let lead: Int
         let trail: Int
-    }
-    private struct Piece {
-        let image: CGImage
-        let thumbnail: CGImage
-
-        init(_ image: CGImage, cross: Int) {
-            self.image = image
-            let scale = CGFloat(ScrollMosaic.glimpseCross) / CGFloat(cross)
-            guard scale < 1,
-                let bitmap = Artwork.bitmap(max(1, Int(ceil(CGFloat(image.width) * scale))),
-                    max(1, Int(ceil(CGFloat(image.height) * scale)))) else {
-                thumbnail = image
-                return
-            }
-            bitmap.interpolationQuality = .low
-            bitmap.draw(image, in: CGRect(x: 0, y: 0, width: bitmap.width, height: bitmap.height))
-            thumbnail = bitmap.makeImage() ?? image
-        }
     }
     struct Progress: Equatable {
         let length: Int
@@ -316,15 +348,21 @@ actor ScrollMosaic {
     }
     private(set) var axis: ScrollAxis
     // 最近一次对上的画面。position 与 offset 同一坐标，可以超前或落后于拼接末端。
-    private var cursor: (image: CGImage, sample: StripSamples, position: Int)?
+    // exact 为假时来自采集流，颜色略有偏差，只用来推算位移。
+    private var cursor: (frame: ScrollPixels, sample: StripSamples, position: Int, exact: Bool)?
     private var movedForward: Bool?
     private var movingCross: [Bool] = []
     private var lastProfile: [UInt8]?
     private var fixedLanes = Array(repeating: false, count: StripSamples.lanes)
     private var bars = (head: 0, tail: 0)
     private var previous: StripSamples?
-    private var last: CGImage?
-    private var pieces: [Piece] = []
+    private var last: ScrollPixels?
+    private var canvas: ScrollPixels?
+    // 缩小的长图，与画布同步更新，实时预览只取其中一段。
+    private var small: (pixels: ScrollPixels, context: CGContext, scale: CGFloat)?
+    // 画布沿滚动方向的上限。
+    private var limit = 0
+    private var joins = 0
     private var steps: [Step] = []
     private var offset = 0
     private var start = 0
@@ -337,78 +375,125 @@ actor ScrollMosaic {
         Progress(length: length + pending, committed: offset, position: cursor?.position ?? offset, canUndo: canUndo || pending > 0, axis: axis)
     }
 
-    // 拼接沿滚动方向累积，上、左方向只反转坐标和片段次序，原始像素始终正向。
+    // 拼接沿滚动方向累积，上、左方向只反转坐标，原始像素始终正向。
     private func rect(_ origin: Int, _ count: Int, extent: Int, cross: Int) -> CGRect {
         let position = axis.backward ? extent - origin - count : origin
         return horizontal ? CGRect(x: position, y: 0, width: count, height: cross)
             : CGRect(x: 0, y: position, width: cross, height: count)
     }
-    private func cross(_ image: CGImage) -> Int { horizontal ? image.height : image.width }
-    private func validate(_ total: Int, image: CGImage) throws {
-        guard total <= 60000, total * cross(image) <= 64_000_000 else {
-            throw ShotError(tr("已达到长图尺寸上限，请完成截图。"))
-        }
+    private func cross(_ frame: ScrollPixels) -> Int { horizontal ? frame.height : frame.width }
+    private func extent(_ frame: ScrollPixels) -> Int { horizontal ? frame.width : frame.height }
+    private func validate(_ total: Int) throws {
+        guard total <= limit else { throw ShotError(tr("已达到长图尺寸上限，请完成截图。")) }
     }
-    private func slice(_ step: Step, extent: Int) throws -> (CGImage, Int) {
+    private func canvasPixels(cross: Int, length: Int) throws -> ScrollPixels {
+        guard let pixels = ScrollPixels(width: horizontal ? length : cross, height: horizontal ? cross : length, onDisk: true)
+        else { throw ShotError(tr("无法分配长图内存。")) }
+        return pixels
+    }
+    // frame 的起点位于长图的 position，写入其中 rows 这一段。
+    private func place(_ frame: ScrollPixels, _ rows: Range<Int>, at position: Int) {
+        guard let canvas, !rows.isEmpty else { return }
+        let width = cross(frame)
+        canvas.copy(rect(rows.lowerBound, rows.count, extent: extent(frame), cross: width), from: frame,
+            at: rect(position + rows.lowerBound, rows.count, extent: limit, cross: width).origin)
+        sketch(frame, rows, at: position)
+    }
+    private func sketch(_ frame: ScrollPixels, _ rows: Range<Int>, at position: Int) {
+        guard let small, !rows.isEmpty, position + rows.upperBound <= limit else { return }
+        let width = cross(frame)
+        let box = rect(position + rows.lowerBound, rows.count, extent: limit, cross: width)
+        // 边界取整像素，片段交界处才不会透出底色。
+        let x = (box.minX * small.scale).rounded(), y = (box.minY * small.scale).rounded()
+        let target = CGRect(
+            x: x, y: y,
+            width: horizontal ? (box.maxX * small.scale).rounded() - x : CGFloat(small.pixels.width),
+            height: horizontal ? CGFloat(small.pixels.height) : (box.maxY * small.scale).rounded() - y)
+        guard let part = frame.image(rect(rows.lowerBound, rows.count, extent: extent(frame), cross: width)) else { return }
+        small.context.drawUpright(part, in: target)
+    }
+
+    // 方向确定或改变时重建画布，写入第一帧。
+    private func open(_ frame: ScrollPixels) throws {
+        let width = cross(frame)
+        limit = min(60000, 64_000_000 / width)
+        try validate(extent(frame))
+        canvas = try canvasPixels(cross: width, length: limit)
+        let scale = min(1, CGFloat(Self.glimpseCross) / CGFloat(width))
+        let pixels = try canvasPixels(cross: max(1, Int(CGFloat(width) * scale)), length: max(1, Int(ceil(CGFloat(limit) * scale))))
+        guard let g = pixels.context else { throw ShotError(tr("无法分配长图内存。")) }
+        g.interpolationQuality = .low
+        g.translateBy(x: 0, y: CGFloat(pixels.height))
+        g.scaleBy(x: 1, y: -1)
+        small = (pixels, g, scale)
+        place(frame, 0..<extent(frame), at: 0)
+    }
+    private func seam(_ step: Step, extent: Int) throws -> Int {
         // 接缝取重叠区中间，同时避开两帧里固定的顶栏和底栏，否则它们会印进正文。
         let low = max(step.lead + step.shift, step.start + 1)
         let high = extent - step.trail
         let middle = (extent + step.shift) / 2
         let cut = low <= high ? min(max(middle, low), high) : middle
-        let box = rect(step.start, cut - step.start, extent: extent, cross: cross(step.image))
-        guard cut > step.start, let part = step.image.cropping(to: box),
-            let bitmap = Artwork.bitmap(part.width, part.height) else { throw ShotError(tr("无法拼接图片。")) }
-        bitmap.draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
-        guard let copy = bitmap.makeImage() else { throw ShotError(tr("无法保存图片片段。")) }
-        return (copy, cut - step.shift)
+        guard cut > step.start else { throw ShotError(tr("无法拼接图片。")) }
+        return cut
     }
     private func shift(from first: StripSamples, to second: StripSamples) -> Int? {
         first.shift(to: second).map { axis.backward ? -$0 : $0 }
     }
-    private func begin(_ image: CGImage, _ sample: StripSamples) throws {
-        try validate(sample.length, image: image)
-        last = image
+    private func begin(_ frame: ScrollPixels, _ sample: StripSamples) throws {
+        try open(frame)
+        last = frame
         previous = sample
-        cursor = (image, sample, 0)
-        movingCross = Array(repeating: false, count: cross(image))
+        cursor = (frame, sample, 0, true)
+        movingCross = Array(repeating: false, count: cross(frame))
     }
-    private func commit(_ image: CGImage, _ sample: StripSamples, shift: Int) throws {
-        guard let last else { return }
-        try validate(length + shift, image: image)
-        guard let previous else { return }
+    private func commit(_ frame: ScrollPixels, _ sample: StripSamples, shift: Int) throws {
+        guard let last, let previous else { return }
+        try validate(length + shift)
         let motion = previous.motion(to: sample, shift: axis.backward ? -shift : shift)
-        let step = Step(image: last, start: start, shift: shift,
+        let step = Step(frame: last, start: start, shift: shift,
             lead: axis.backward ? motion.tail : motion.head, trail: axis.backward ? motion.head : motion.tail)
-        let (copy, nextStart) = try slice(step, extent: sample.length)
-        try markMovement(from: last, to: image)
-        pieces.append(Piece(copy, cross: cross(copy)))
+        let cut = try seam(step, extent: sample.length)
+        try markMovement(from: last, to: frame)
         steps.append(step)
-        let bytes = max(1, last.bytesPerRow * last.height)
+        let bytes = max(1, last.rowBytes * last.height)
         let capacity = max(1, min(8, 32_000_000 / bytes))
         if steps.count > capacity { steps.removeFirst(steps.count - capacity) }
-        start = nextStart
+        // 预览里还没落块的部分可能已盖住末端，连同上一帧的尾部一起重画。
+        sketch(last, start..<cut, at: offset)
+        joins += 1
         offset += shift
-        self.last = image
+        start = cut - shift
+        place(frame, start..<sample.length, at: offset)
+        self.last = frame
         self.previous = sample
-        cursor = (image, sample, offset)
+        cursor = (frame, sample, offset, true)
         bars = (motion.head, motion.tail)
         for lane in fixedLanes.indices where motion.fixedLanes[lane] { fixedLanes[lane] = true }
     }
+    // 截图较慢，突然快速滚动时可能已失去重叠。这时沿途中的采集流画面逐段推算位移，再接上截图。
+    func track(_ image: CGImage, through bridge: [CVPixelBuffer] = []) throws -> Tracking {
+        guard let frame = ScrollPixels(image) else { throw ShotError(tr("无法分析截图。")) }
+        let result = try track(frame)
+        guard result != .aligned, !bridge.isEmpty else { return result }
+        for buffer in bridge { if let step = ScrollPixels(buffer) { _ = try track(step, exact: false) } }
+        return try track(frame)
+    }
     // 连续跟踪画面位置。往回看不会报错，超出末端四分之一屏才落一块，避免产生大量细碎接缝。
-    func track(_ image: CGImage) throws -> Tracking {
-        var sample = try StripSamples(image, horizontal: horizontal)
+    func track(_ frame: ScrollPixels, exact: Bool = true) throws -> Tracking {
+        var sample = try StripSamples(frame, horizontal: horizontal)
         guard let last, let previous, let current = cursor else {
-            try begin(image, sample)
+            try begin(frame, sample)
             return .aligned
         }
-        guard image.width == last.width, image.height == last.height else { return .lost(nil) }
+        guard frame.width == last.width, frame.height == last.height else { return .lost(nil) }
         var position: Int
         if let moved = shift(from: current.sample, to: sample) {
             position = current.position + moved
             if moved != 0 { movedForward = moved > 0 }
         } else if current.position != offset, let moved = shift(from: previous, to: sample) {
             position = offset + moved
-        } else if offset == 0, let turned = try turn(from: last, to: image) {
+        } else if offset == 0, let turned = try turn(from: last, to: frame) {
             (sample, position) = turned
             movedForward = true
         } else {
@@ -419,23 +504,26 @@ actor ScrollMosaic {
             axis = axis.opposite
             position = -position
             movedForward = movedForward.map { !$0 }
-            cursor = (last, previous, 0)
+            try open(last)
+            cursor = (last, previous, 0, true)
         }
         let extent = sample.length
-        if let ahead = cursor, ahead.position > offset, position - offset > extent / 2 { try settle() }
-        cursor = (image, sample, position)
-        if position - offset >= extent / 4 { try settle() }
+        // 采集流的画面不进长图，除非前后两张截图之间已没有足够的重叠。
+        if let ahead = cursor, ahead.position > offset, position - offset > (ahead.exact ? extent / 2 : extent * 9 / 10) { try settle() }
+        cursor = (frame, sample, position, exact)
+        if exact, position - offset >= extent / 4 { try settle() }
         return .aligned
     }
 
     // 初始方向与实际滚动不在同一轴时，用更严格的阈值改判，避免把大幅跳动误认成横向滚动。
-    private func turn(from first: CGImage, to second: CGImage) throws -> (StripSamples, Int)? {
+    private func turn(from first: ScrollPixels, to second: ScrollPixels) throws -> (StripSamples, Int)? {
         let before = try StripSamples(first, horizontal: !horizontal)
         let after = try StripSamples(second, horizontal: !horizontal)
         guard let moved = before.shift(to: after, tolerance: 0.12), moved != 0 else { return nil }
         axis = horizontal ? (moved > 0 ? .down : .up) : (moved > 0 ? .right : .left)
+        try open(first)
         previous = before
-        cursor = (first, before, 0)
+        cursor = (first, before, 0, true)
         lastProfile = nil
         movingCross = Array(repeating: false, count: cross(first))
         fixedLanes = Array(repeating: false, count: StripSamples.lanes)
@@ -448,52 +536,38 @@ actor ScrollMosaic {
         var amount = cursor.position - offset
         // 直接比对末端帧可以消除逐帧累计误差。结果相差较大时说明内容重复，以连续跟踪为准。
         if let direct = shift(from: previous, to: cursor.sample), abs(direct - amount) <= 3, direct > 0 { amount = direct }
-        try commit(cursor.image, cursor.sample, shift: amount)
+        try commit(cursor.frame, cursor.sample, shift: amount)
     }
 
     // 沿滚动轴压缩成 128 行，垂直方向保留逐像素精度，用于找出固定侧栏的边界。
     private static let profileLines = 128
-    private func profile(_ image: CGImage) throws -> [UInt8] {
-        let size = cross(image)
-        let w = horizontal ? Self.profileLines : size
-        let h = horizontal ? size : Self.profileLines
-        guard let g = CGContext(
-            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
-            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue), let data = g.data
-        else { throw ShotError(tr("无法分析截图。")) }
-        g.interpolationQuality = .medium
-        g.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        let pixels = data.assumingMemoryBound(to: UInt8.self)
-        var result = [UInt8](repeating: 0, count: size * Self.profileLines)
-        for column in 0..<size {
-            for line in 0..<Self.profileLines {
-                result[column * Self.profileLines + line] = pixels[horizontal ? column * w + line : line * w + column]
-            }
-        }
-        return result
+    private func profile(_ frame: ScrollPixels) -> [UInt8] {
+        frame.brightness(horizontal: horizontal, lines: Self.profileLines, lanes: nil)
     }
-    private func markMovement(from first: CGImage, to second: CGImage) throws {
-        let a = try lastProfile ?? profile(first)
-        let b = try profile(second)
+    private func markMovement(from first: ScrollPixels, to second: ScrollPixels) throws {
+        let a = lastProfile ?? profile(first)
+        let b = profile(second)
         lastProfile = b
-        let lines = Self.profileLines
-        for column in movingCross.indices where !movingCross[column] {
-            movingCross[column] = (0..<lines).contains { abs(Int(a[column * lines + $0]) - Int(b[column * lines + $0])) >= 6 }
+        let count = movingCross.count
+        for line in 0..<Self.profileLines {
+            for column in 0..<count where abs(Int(a[line * count + column]) - Int(b[line * count + column])) >= 6 {
+                movingCross[column] = true
+            }
         }
     }
     // 固定侧栏在长图里只会重复同一段内容，输出时裁掉，保留滚动内容自己的页边距。
     private func contentRange() throws -> Range<Int> {
         let full = 0..<movingCross.count
-        guard pieces.count >= 2, let last, let low = movingCross.firstIndex(of: true),
+        guard joins >= 2, let last, let low = movingCross.firstIndex(of: true),
             let high = movingCross.lastIndex(of: true), high - low >= full.count / 4 else { return full }
-        let data = try profile(last)
+        let data = profile(last)
         let lines = Self.profileLines
         let extent = previous?.length ?? lines
         let top = max(lines / 8, bars.head * lines / extent + 2)
         let bottom = lines - max(lines / 8, bars.tail * lines / extent + 2)
         guard bottom - top >= 8 else { return full }
         func level(_ column: Int) -> Int? {
-            let middle = data[(column * lines + top)..<(column * lines + bottom)]
+            let middle = (top..<bottom).map { data[$0 * full.count + column] }
             guard let small = middle.min(), let large = middle.max(), large - small < 4 else { return nil }
             return Int(small)
         }
@@ -508,7 +582,7 @@ actor ScrollMosaic {
             // 外侧只有纯色页边距时不裁。有内容的列必须全部确认是固定栏，拿不准就保留。
             let filled = outside.filter { level($0) == nil }
             guard outside.count > full.count / 25, !filled.isEmpty,
-                filled.allSatisfy({ fixedLanes[$0 * StripSamples.lanes / full.count] }) else {
+                filled.allSatisfy({ fixedLanes[(($0 + 1) * StripSamples.lanes - 1) / full.count] }) else {
                 return step < 0 ? full.lowerBound : full.upperBound - 1
             }
             return column
@@ -518,14 +592,15 @@ actor ScrollMosaic {
     func undo() throws -> Int {
         try? settle()
         guard let step = steps.last else { return length }
-        let sample = try StripSamples(step.image, horizontal: horizontal)
-        last = step.image
-        previous = sample
+        let sample = try StripSamples(step.frame, horizontal: horizontal)
+        steps.removeLast()
+        joins -= 1
         offset -= step.shift
         start = step.start
-        steps.removeLast()
-        pieces.removeLast()
-        cursor = (step.image, sample, offset)
+        place(step.frame, start..<sample.length, at: offset)
+        last = step.frame
+        previous = sample
+        cursor = (step.frame, sample, offset, true)
         lastProfile = nil
         movedForward = true
         return length
@@ -535,114 +610,77 @@ actor ScrollMosaic {
         guard var step = steps.last, let previous, let last else { return length }
         step.shift += delta
         guard step.shift > 0, step.shift < previous.length else { return length }
-        try validate(length + delta, image: step.image)
-        let (copy, nextStart) = try slice(step, extent: previous.length)
+        try validate(length + delta)
+        let cut = try seam(step, extent: previous.length)
         steps[steps.count - 1] = step
-        pieces[pieces.count - 1] = Piece(copy, cross: cross(copy))
+        let base = offset + delta - step.shift
+        place(step.frame, step.start..<cut, at: base)
         offset += delta
-        start = nextStart
-        cursor = (last, previous, offset)
+        start = cut - step.shift
+        place(last, start..<previous.length, at: offset)
+        cursor = (last, previous, offset, true)
         return length
     }
-    func finish() throws -> CGImage {
-        try compose(consuming: false)
-    }
 
-    // 只画显示得下的一段，耗时不随长图变长。ratio 是显示区域沿滚动方向与垂直方向的长度比。
+    // 只取显示得下的一段，耗时不随长图变长。ratio 是显示区域沿滚动方向与垂直方向的长度比。
     func glimpse(ratio: CGFloat) throws -> Glimpse {
-        guard let last, let previous, let cursor else { throw ShotError(tr("没有可用的截图。")) }
+        guard let last, let previous, let cursor, let small else { throw ShotError(tr("没有可用的截图。")) }
         let width = cross(last)
         let extent = previous.length
-        let total = max(length, cursor.position + extent)
+        // 还没落块的内容从重叠区中间接上，盖住前一帧的固定底栏。
+        if cursor.position > offset {
+            sketch(cursor.frame, (extent - (cursor.position - offset)) / 2..<extent, at: cursor.position)
+        }
+        let total = min(limit, max(length, cursor.position + extent))
         let shown = min(total, max(1, Int(CGFloat(width) * ratio)))
         let end = min(total, max(shown, cursor.position + extent))
         let low = end - shown
-        let scale = min(1, CGFloat(Self.glimpseCross) / CGFloat(width))
-        let full = horizontal ? CGSize(width: shown, height: width) : CGSize(width: width, height: shown)
-        guard let g = Artwork.bitmap(max(1, Int(full.width * scale)), max(1, Int(full.height * scale)))
-        else { throw ShotError(tr("无法分配长图内存。")) }
-        g.interpolationQuality = .low
-        g.translateBy(x: 0, y: CGFloat(g.height))
-        g.scaleBy(x: 1, y: -1)
-        let sx = CGFloat(g.width) / full.width
-        let sy = CGFloat(g.height) / full.height
-        func draw(_ image: CGImage, at origin: Int, count: Int) {
-            guard origin < end, origin + count > low else { return }
-            // 边界取整像素，片段交界处才不会透出底色。
-            let box = rect(origin - low, count, extent: shown, cross: width)
-            let x = (box.minX * sx).rounded()
-            let y = (box.minY * sy).rounded()
-            g.drawUpright(image, in: CGRect(
-                x: x, y: y, width: (box.maxX * sx).rounded() - x, height: (box.maxY * sy).rounded() - y))
-        }
-        var position = length - (extent - start)
-        if let tail = last.cropping(to: rect(start, extent - start, extent: extent, cross: width)) {
-            draw(tail, at: position, count: extent - start)
-        }
-        // 还没落块的内容从重叠区中间接上，盖住前一帧的固定底栏。
-        if cursor.position > offset {
-            let cut = (extent - (cursor.position - offset)) / 2
-            if let fresh = cursor.image.cropping(to: rect(cut, extent - cut, extent: extent, cross: width)) {
-                draw(fresh, at: cursor.position + cut, count: extent - cut)
-            }
-        }
-        for piece in pieces.reversed() {
-            let size = horizontal ? piece.image.width : piece.image.height
-            position -= size
-            guard position + size > low else { break }
-            draw(piece.thumbnail, at: position, count: size)
-        }
-        guard let image = g.makeImage() else { throw ShotError(tr("长图生成失败。")) }
+        let part = rect(low, shown, extent: limit, cross: width)
+        let whole = CGRect(x: 0, y: 0, width: small.pixels.width, height: small.pixels.height)
+        let box = (horizontal
+            ? CGRect(x: (part.minX * small.scale).rounded(), y: 0,
+                width: max(1, (part.width * small.scale).rounded(.down)), height: whole.height)
+            : CGRect(x: 0, y: (part.minY * small.scale).rounded(), width: whole.width,
+                height: max(1, (part.height * small.scale).rounded(.down)))).intersection(whole)
+        // 画布还会继续更新，显示用的一段单独复制。
+        guard let copy = ScrollPixels(width: Int(box.width), height: Int(box.height), onDisk: false)
+        else { throw ShotError(tr("长图生成失败。")) }
+        copy.copy(box, from: small.pixels, at: .zero)
+        guard let image = copy.image() else { throw ShotError(tr("长图生成失败。")) }
         let view = rect(cursor.position - low, extent, extent: shown, cross: width)
+        let full = horizontal ? CGSize(width: shown, height: width) : CGSize(width: width, height: shown)
         return Glimpse(image: image, viewport: CGRect(
             x: view.minX / full.width, y: view.minY / full.height,
             width: view.width / full.width, height: view.height / full.height))
     }
 
-    // 用户确认后只合成一次。释放撤销帧，并在写入每块像素后立即释放该块。
+    // 结果直接引用画布，之后不能再写入，因此同时释放全部状态。
     func takeImage() throws -> CGImage {
         // 尺寸达到上限时保留已拼好的部分。
         try? settle()
         defer {
-            pieces.removeAll()
+            canvas = nil
+            small = nil
             cursor = nil
             previous = nil
             last = nil
             start = 0
             offset = 0
+            joins = 0
         }
         steps.removeAll()
-        return try compose(consuming: true)
-    }
-
-    private func compose(consuming: Bool) throws -> CGImage {
-        guard let last, let previous else { throw ShotError(tr("没有可用的截图。")) }
-        if pieces.isEmpty { return last }
+        guard let last, let canvas else { throw ShotError(tr("没有可用的截图。")) }
         let content = try contentRange()
-        let width = cross(last)
-        let bounds = rect(0, length, extent: length, cross: width)
-        let tailBox = rect(start, previous.length - start, extent: previous.length, cross: width)
-        guard let g = Artwork.bitmap(Int(bounds.width), Int(bounds.height)), let tail = last.cropping(to: tailBox)
-        else { throw ShotError(tr("无法分配长图内存。")) }
-        g.translateBy(x: 0, y: bounds.height)
-        g.scaleBy(x: 1, y: -1)
-        var position = length - (previous.length - start)
-        g.drawUpright(tail, in: rect(position, length - position, extent: length, cross: width))
-        // 按下标倒序访问，避免迭代器持有整份数组，导致移除时复制。
-        for index in pieces.indices.reversed() {
-            try Task.checkCancellation()
-            autoreleasepool {
-                let piece = consuming ? pieces.removeLast() : pieces[index]
-                let size = horizontal ? piece.image.width : piece.image.height
-                position -= size
-                g.drawUpright(piece.image, in: rect(position, size, extent: length, cross: width))
-            }
+        var box = rect(0, length, extent: limit, cross: cross(last))
+        if horizontal {
+            box.origin.y = CGFloat(content.lowerBound)
+            box.size.height = CGFloat(content.count)
+        } else {
+            box.origin.x = CGFloat(content.lowerBound)
+            box.size.width = CGFloat(content.count)
         }
-        guard let image = g.makeImage() else { throw ShotError(tr("长图生成失败。")) }
-        guard content.count < width else { return image }
-        let crop = horizontal ? CGRect(x: 0, y: CGFloat(content.lowerBound), width: bounds.width, height: CGFloat(content.count))
-            : CGRect(x: CGFloat(content.lowerBound), y: 0, width: CGFloat(content.count), height: bounds.height)
-        return image.cropping(to: crop) ?? image
+        guard let image = canvas.image(box) else { throw ShotError(tr("长图生成失败。")) }
+        return image
     }
 }
 
@@ -844,10 +882,110 @@ struct AutoScroll {
     }
 }
 
+// 采集流告知画面何时变化，静止时不产生任何开销。流的画面有色差，长图像素仍由单张截图取得，最近几帧只在截图对不上时用来推算位移。
+final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    static let framesPerSecond: CMTimeScale = 30
+    static let kept = 4
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "modaShot.scroll", qos: .userInitiated)
+    private let arrived: @Sendable () -> Void
+    private var stream: SCStream?
+    private var changed = false
+    private var recent: [(time: DispatchTime, buffer: CVPixelBuffer)] = []
+    private var failure: Error?
+    // 最早可以再次取图的时间。
+    private var due = DispatchTime(uptimeNanoseconds: 0)
+
+    init(arrived: @escaping @Sendable () -> Void) { self.arrived = arrived }
+
+    var hasChange: Bool { lock.withLock { failure != nil || changed && .now() >= due } }
+
+    func start(_ source: CaptureSource) async throws {
+        guard lock.withLock({ stream == nil }) else { return }
+        let config = source.configuration()
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.queueDepth = Self.kept + 2
+        config.minimumFrameInterval = CMTime(value: 1, timescale: Self.framesPerSecond)
+        let next = SCStream(filter: source.filter, configuration: config, delegate: self)
+        try next.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        lock.withLock { (stream, changed, failure, recent) = (next, false, nil, []) }
+        do { try await next.startCapture() } catch {
+            stop()
+            throw error
+        }
+    }
+
+    func stop() {
+        let old = lock.withLock {
+            defer { (stream, changed, failure, recent) = (nil, false, nil, []) }
+            return stream
+        }
+        old?.stopCapture { _ in }
+    }
+
+    // 有新变化且到了时间才返回真。之后的变化重新计。
+    func take() throws -> Bool {
+        let (ready, error) = lock.withLock {
+            let ready = changed && .now() >= due
+            if ready { changed = false }
+            return (ready, failure)
+        }
+        if let error {
+            stop()
+            throw error
+        }
+        return ready
+    }
+
+    var bridge: [CVPixelBuffer] { lock.withLock { recent.map(\.buffer) } }
+
+    // 截图已经接上，之前的画面不再需要。
+    func forget(before time: DispatchTime) { lock.withLock { recent.removeAll { $0.time < time } } }
+
+    func rest(until time: DispatchTime) {
+        let missed = lock.withLock {
+            due = time
+            return changed
+        }
+        // 处理期间到达的变化已经通知过，那时还没开始等，到时间要再叫一次。
+        if missed { queue.asyncAfter(deadline: time, execute: arrived) }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, let buffer = sampleBuffer.imageBuffer,
+            let info = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]])?.first,
+            let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete else { return }
+        let time: DispatchTime? = lock.withLock {
+            guard stream === self.stream else { return nil }
+            recent.append((.now(), buffer))
+            if recent.count > Self.kept { recent.removeFirst() }
+            guard !changed else { return nil }
+            changed = true
+            return due
+        }
+        guard let time else { return }
+        if time <= .now() { arrived() } else { queue.asyncAfter(deadline: time, execute: arrived) }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        let current = lock.withLock {
+            guard stream === self.stream else { return false }
+            failure = error
+            return true
+        }
+        if current { arrived() }
+    }
+}
+
 @MainActor
 final class ScrollCapture: ObservableObject {
-    // ponytail: 单次取帧约 50 毫秒，600 点高的选区实测可跟上每秒 3000 点。仍跟不上时改用 SCStream。
-    static let samplingInterval = Duration.milliseconds(8)
+    // 自动滚动靠它定时判断是否滚到头，预览也靠它补上最后一次刷新。画面静止且没有这些事时一直休眠。
+    static let refreshInterval = Duration.milliseconds(100)
+    // 匀速滚动时每次推进约四分之一屏，最慢与预览的刷新频率一致。加速时不等待，免得跳过太多而失去重叠。
+    static func pause(extent: Int, speed: Double, before: Double) -> Double {
+        speed > before * 1.5 ? 0 : min(0.1, Double(extent) / 4 / max(speed, 1))
+    }
     // 快速滑动的单帧模糊或重复内容很快会恢复，连续多帧对不上才提示。
     static let lostFrameLimit = 3
     enum Edit { case undo, adjust(Int) }
@@ -893,24 +1031,28 @@ final class ScrollCapture: ObservableObject {
     private var lostFrames = 0
     private var delay: Task<Void, Never>?
     private var waiting: CheckedContinuation<Void, Never>?
+    private var feed: ScrollFeed?
+    private var previewStale = false
     init(_ axis: ScrollAxis) { self.axis = axis }
 
     private func wake() {
         delay?.cancel()
+        delay = nil
         waiting?.resume()
         waiting = nil
     }
 
+    // 等到新画面、用户操作或定时刷新。检查与挂起都在主线程上连续完成，不会漏掉中间到达的唤醒。
     private func waitForNextFrame() async {
-        guard !done, edit == nil, !Task.isCancelled else { return }
+        guard !done, edit == nil, !Task.isCancelled, paused || feed?.hasChange != true else { return }
         await withTaskCancellationHandler {
-            if paused {
-                await withCheckedContinuation { waiting = $0 }
-            } else {
-                let timer = Task<Void, Never> { try? await Task.sleep(for: Self.samplingInterval) }
-                delay = timer
-                await timer.value
-                delay = nil
+            await withCheckedContinuation { continuation in
+                waiting = continuation
+                guard !paused, autoScrolling || previewStale else { return }
+                delay = Task { [weak self] in
+                    try? await Task.sleep(for: Self.refreshInterval)
+                    if !Task.isCancelled { self?.wake() }
+                }
             }
         } onCancel: {
             Task { @MainActor [weak self] in self?.wake() }
@@ -1122,6 +1264,8 @@ final class ScrollCapture: ObservableObject {
         let bar = floatingPanel(ScrollControls(session: self), size: size, origin: origin, darkHUD: true)
         bar.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         bar.animationBehavior = .none
+        // 窗口阴影即使已从画面中排除，仍会让系统在静止时不停送来相同的帧。
+        bar.hasShadow = false
         controlPanel = bar
         if let region = source.region {
             scrollTarget = (ScrollOverlayLayout.screenRect(for: region, on: screen.frame), bar.frame)
@@ -1137,6 +1281,7 @@ final class ScrollCapture: ObservableObject {
             panel.level = bar.level
             panel.animationBehavior = .none
             panel.ignoresMouseEvents = true
+            panel.hasShadow = false
             previewPanel = panel
         }
         let hotKeyIDs = keys.map { registerHotKeys(on: $0) } ?? []
@@ -1167,10 +1312,15 @@ final class ScrollCapture: ObservableObject {
         } else {
             captureSource = source
         }
-        // 分析当前帧时就开始取下一帧，缩短两帧间隔，容许更快的滚动。
-        var upcoming: Task<CGImage, Error>?
-        defer { upcoming?.cancel() }
-        func capture() -> Task<CGImage, Error> { Task { try await captureSource.screenshot() } }
+        let feed = ScrollFeed { [weak self] in
+            Task { @MainActor in self?.wake() }
+        }
+        self.feed = feed
+        var tracked = (time: DispatchTime.now(), position: 0, speed: 0.0)
+        defer {
+            self.feed = nil
+            feed.stop()
+        }
         while true {
             while !done {
                 try Task.checkCancellation()
@@ -1183,18 +1333,30 @@ final class ScrollCapture: ObservableObject {
                         }
                         try await update(mosaic)
                     } else if !paused {
-                        let request = upcoming ?? capture()
-                        upcoming = nil
-                        let frame = try await request.value
-                        if !paused && !done {
-                            upcoming = capture()
-                            switch try await mosaic.track(frame) {
-                            case .aligned:
-                                found()
-                                try await update(mosaic)
-                            case .lost(let direction):
-                                lost(direction)
+                        try await feed.start(captureSource)
+                        if try feed.take() {
+                            let time = DispatchTime.now()
+                            let frame = try await captureSource.screenshot()
+                            // 取图期间按了暂停、撤销或完成，画面可能已被弹窗盖住，不能再拼进去。
+                            if !paused && !done {
+                                switch try await mosaic.track(frame, through: lostFrames == 0 ? feed.bridge : []) {
+                                case .aligned:
+                                    feed.forget(before: time)
+                                    found()
+                                    let progress = try await update(mosaic)
+                                    let elapsed = max(0.001, Double(time.uptimeNanoseconds - tracked.time.uptimeNanoseconds) / 1e9)
+                                    let speed = Double(abs(progress.position - tracked.position)) / elapsed
+                                    let extent = progress.axis.horizontal ? frame.width : frame.height
+                                    // 自动滚动靠画面反馈推进，同样不等待。
+                                    feed.rest(until: time + (autoScrolling ? 0 : Self.pause(extent: extent, speed: speed, before: tracked.speed)))
+                                    tracked = (time, progress.position, speed)
+                                case .lost(let direction):
+                                    lost(direction)
+                                    feed.rest(until: time)
+                                }
                             }
+                        } else if ready {
+                            try await update(mosaic)
                         }
                     }
                 } catch {
@@ -1202,11 +1364,8 @@ final class ScrollCapture: ObservableObject {
                     paused = true
                     status = tr("已暂停，可继续或完成")
                 }
-                // 暂停期间画面可能已移动，预取的旧帧不能留到继续之后。
-                if paused {
-                    upcoming?.cancel()
-                    upcoming = nil
-                }
+                // 暂停期间不取帧，系统也不必继续采集。
+                if paused { feed.stop() }
                 await waitForNextFrame()
             }
             try Task.checkCancellation()
@@ -1216,7 +1375,7 @@ final class ScrollCapture: ObservableObject {
             var attached = false
             for _ in 0..<Self.lostFrameLimit where !attached {
                 guard let frame = try? await captureSource.screenshot() else { attached = true; break }
-                switch try? await mosaic.track(frame) {
+                switch try? await mosaic.track(frame, through: lostFrames == 0 ? feed.bridge : []) {
                 case .lost(let direction): lost(direction)
                 default: attached = true
                 }
@@ -1243,7 +1402,8 @@ final class ScrollCapture: ObservableObject {
         if notice != nil { notice = nil }
         if !matchFailed { matchFailed = true }
     }
-    private func update(_ mosaic: ScrollMosaic) async throws {
+    @discardableResult
+    private func update(_ mosaic: ScrollMosaic) async throws -> ScrollMosaic.Progress {
         let progress = await mosaic.progress
         if axis != progress.axis {
             if axis.horizontal != progress.axis.horizontal, let frame = placePreview?(progress.axis.horizontal) {
@@ -1255,16 +1415,21 @@ final class ScrollCapture: ObservableObject {
         if let old = previewed?.progress, old.position != progress.position, notice != nil,
             noticed.duration(to: .now) > .seconds(1) { notice = nil }
         // 预览最多每秒刷新约 10 次，把时间留给取帧。画面停下后仍会补上最后一次。
-        if previewed.map({ $0.progress != progress && (paused || $0.time.duration(to: .now) >= .milliseconds(100)) }) ?? true {
+        let stale = previewed.map { $0.progress != progress } ?? true
+        previewStale = stale
+        if previewed.map({ stale && (paused || $0.time.duration(to: .now) >= .milliseconds(90)) }) ?? true {
             let size = previewPanel?.frame.size ?? CGSize(width: ScrollOverlayLayout.previewCross, height: 400)
             preview = try await mosaic.glimpse(
                 ratio: progress.axis.horizontal ? size.width / size.height : size.height / size.width)
             previewed = (progress, .now)
+            previewStale = false
             ready = true
+            // 长度与预览同步刷新，避免每帧都重画控制条。
+            let label = "\(progress.length) px"
+            if status != label { status = label }
         }
         advanceAutoScroll(progress)
-        let label = "\(progress.length) px"
-        if status != label { status = label }
+        return progress
     }
 }
 
