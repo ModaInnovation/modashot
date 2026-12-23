@@ -1513,7 +1513,8 @@ extension Studio {
                     BarPillButton(symbol: "arrow.uturn.backward", label: action.title, title: action.title, perform: action.perform)
                 }
             }.frame(width: width, height: 38)
-                .darkHUDSurface(Capsule())
+                // 阴影交给窗口画，自带的会被窗口边界裁成方角。
+                .darkHUDSurface(Capsule(), shadow: false)
                 .foregroundStyle(Color.white.opacity(0.95))
                 .environment(\.colorScheme, .dark),
             size: CGSize(width: width, height: 38),
