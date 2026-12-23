@@ -838,6 +838,7 @@ private final class ScrollRegionBorderView: NSView {
 // 自动滚动由画面反馈推进：上一步基本到位才发下一步，页面卡顿时不会越积越多，滚不动就停。
 struct AutoScroll {
     enum Step: Equatable { case scroll, wait, stop(moved: Bool) }
+    static let dwell = Duration.milliseconds(350)
     static let retry = Duration.milliseconds(150)
     // 给懒加载留出时间，超过仍没有新内容才算到头。
     static let patience = Duration.seconds(2)
@@ -874,6 +875,16 @@ struct AutoScroll {
     static func anchor(in region: CGRect, avoiding bar: CGRect) -> CGPoint {
         let spots = [0.5, 0.3, 0.7].map { CGPoint(x: region.midX, y: region.minY + region.height * $0) }
         return spots.first { !bar.contains($0) } ?? spots[0]
+    }
+
+    // 浮动按钮放在选区底部或顶部，避开控制条和预览。指针已经在的地方不放，免得挡住手动滚动或立刻触发。
+    static func button(_ size: CGSize, in region: CGRect, avoiding taken: [CGRect], pointer: CGPoint) -> CGPoint? {
+        guard region.width >= size.width + 40, region.height >= size.height * 4 else { return nil }
+        let x = (region.midX - size.width / 2).rounded()
+        return [region.minY + 24, region.maxY - 24 - size.height].map { CGPoint(x: x, y: $0.rounded()) }.first { origin in
+            let frame = CGRect(origin: origin, size: size)
+            return !frame.insetBy(dx: -12, dy: -12).contains(pointer) && !taken.contains { $0.intersects(frame) }
+        }
     }
 
     static func wheel(_ axis: ScrollAxis, points: CGFloat) -> (vertical: Int32, horizontal: Int32) {
@@ -997,6 +1008,7 @@ final class ScrollCapture: ObservableObject {
         didSet {
             (borderPanel?.contentView as? ScrollRegionBorderView)?.paused = paused
             if paused { autoScrolling = false }
+            syncAutoButton()
             wake()
         }
     }
@@ -1004,12 +1016,13 @@ final class ScrollCapture: ObservableObject {
         didSet {
             (borderPanel?.contentView as? ScrollRegionBorderView)?.matchFailed = matchFailed
             if matchFailed { autoScrolling = false }
+            syncAutoButton()
         }
     }
     @Published var showSeamTools = false
     @Published private(set) var preview: ScrollMosaic.Glimpse?
     @Published private(set) var recoveryAxis: ScrollAxis?
-    @Published private(set) var autoScrolling = false
+    @Published private(set) var autoScrolling = false { didSet { if autoScrolling != oldValue { syncAutoButton() } } }
     @Published private(set) var notice: String? { didSet { noticed = .now } }
     private var noticed = ContinuousClock.now
     @Published private(set) var canAutoScroll = false
@@ -1021,6 +1034,15 @@ final class ScrollCapture: ObservableObject {
     private(set) var borderPanel: NSPanel?
     private(set) var controlPanel: NSPanel?
     private(set) var previewPanel: NSPanel?
+    private(set) var autoButton: NSPanel?
+    private var hoverWait: Task<Void, Never>?
+    private lazy var hoverTarget: HoverTarget = {
+        let target = HoverTarget()
+        target.changed = { [weak self] in self?.hoverAutoButton($0) }
+        return target
+    }()
+    // 放弃后仍留着已拼好的部分，恢复时接着滚动。
+    private var mosaic: ScrollMosaic?
     private var placePreview: ((Bool) -> CGRect)?
     private var previewed: (progress: ScrollMosaic.Progress, time: ContinuousClock.Instant)?
     private var auto = AutoScroll()
@@ -1091,6 +1113,30 @@ final class ScrollCapture: ObservableObject {
         CGWarpMouseCursorPosition(CGPoint(x: center.x, y: top - center.y))
         CGAssociateMouseAndMouseCursorPosition(1)
         autoScrolling = true
+    }
+
+    // 选区里的浮动按钮。滚动时必须让开，否则滚轮会落在按钮上而不是页面上。
+    private func syncAutoButton() {
+        guard let autoButton, let scrollTarget else { return }
+        hoverWait?.cancel()
+        let avoid = [scrollTarget.bar, previewPanel?.frame ?? .zero]
+        let spot = autoScrolling || matchFailed ? nil : AutoScroll.button(
+            autoButton.frame.size, in: scrollTarget.region, avoiding: avoid, pointer: NSEvent.mouseLocation)
+        if let spot { autoButton.setFrameOrigin(spot) }
+        // 始终留在屏幕上，只调透明度，否则会从截图的排除名单里漏掉。
+        autoButton.alphaValue = spot == nil ? 0 : 1
+        autoButton.ignoresMouseEvents = spot == nil
+    }
+
+    // 停留片刻才开始，指针路过不会误触。还没授权时要点一下，不能因为路过就弹系统窗口。
+    func hoverAutoButton(_ inside: Bool) {
+        hoverWait?.cancel()
+        guard inside, !paused, PostEventAccess.preflight() else { return }
+        hoverWait = Task { [weak self] in
+            do { try await Task.sleep(for: AutoScroll.dwell) } catch { return }
+            guard let self, !autoScrolling, !paused, !matchFailed else { return }
+            toggleAutoScroll()
+        }
     }
 
     private func advanceAutoScroll(_ progress: ScrollMosaic.Progress) {
@@ -1253,7 +1299,11 @@ final class ScrollCapture: ObservableObject {
         source: CaptureSource, screen: NSScreen, hideDesktopIcons: Bool = false, excludeOwnApp: Bool = true,
         keys: GlobalKeys? = nil
     ) async throws -> CGImage {
-        let mosaic = ScrollMosaic(axis)
+        let mosaic = mosaic ?? ScrollMosaic(axis)
+        self.mosaic = mosaic
+        // 恢复时接着上次的长图，状态从头开始。
+        (done, cancelled, paused, edit, notice) = (false, false, false, nil, nil)
+        found()
         pixelScale = CGFloat(source.filter.pointPixelScale)
         let size = CGSize(width: 560, height: 72)
         if let region = source.region {
@@ -1283,12 +1333,26 @@ final class ScrollCapture: ObservableObject {
             panel.ignoresMouseEvents = true
             panel.hasShadow = false
             previewPanel = panel
+            let button = floatingPanel(ScrollAutoButton(session: self), size: ScrollAutoButton.size, origin: .zero, darkHUD: true)
+            button.contentView?.addTrackingArea(NSTrackingArea(
+                rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: hoverTarget))
+            button.level = bar.level
+            button.animationBehavior = .none
+            button.isMovableByWindowBackground = false
+            button.hasShadow = false
+            autoButton = button
+            syncAutoButton()
         }
         let hotKeyIDs = keys.map { registerHotKeys(on: $0) } ?? []
         defer {
             showSeamTools = false
             autoScrolling = false
             permissionWait?.cancel()
+            hoverWait?.cancel()
+            autoButton?.orderOut(nil)
+            autoButton?.contentView = nil
+            autoButton?.close()
+            autoButton = nil
             previewPanel?.orderOut(nil)
             previewPanel?.contentView = nil
             previewPanel?.close()
@@ -1303,7 +1367,7 @@ final class ScrollCapture: ObservableObject {
             bar.close()
             controlPanel = nil
         }
-        let overlayIDs = Self.validOverlayIDs([borderPanel?.windowNumber, bar.windowNumber, previewPanel?.windowNumber])
+        let overlayIDs = Self.validOverlayIDs([borderPanel?.windowNumber, bar.windowNumber, previewPanel?.windowNumber, autoButton?.windowNumber])
         let captureSource: CaptureSource
         if source.filter.style == .display, let displayID = screen.displayID {
             captureSource = await Self.excludingOwnOverlays(
@@ -1408,6 +1472,7 @@ final class ScrollCapture: ObservableObject {
         if axis != progress.axis {
             if axis.horizontal != progress.axis.horizontal, let frame = placePreview?(progress.axis.horizontal) {
                 previewPanel?.setFrame(frame, display: true)
+                syncAutoButton()
             }
             axis = progress.axis
         }
@@ -1435,6 +1500,10 @@ final class ScrollCapture: ObservableObject {
 
 struct ScrollControls: View {
     @ObservedObject var session: ScrollCapture
+    private var hint: String {
+        if session.recovery { return tr("对上后自动继续") }
+        return session.autoScrolling ? tr("指针移出选区即停止") : tr("↩ 完成 · Esc 取消")
+    }
     var body: some View {
         HStack(spacing: 7) {
             ToolButton(symbol: "xmark", title: tr("取消　Esc")) {
@@ -1452,7 +1521,7 @@ struct ScrollControls: View {
                     .monospacedDigit()
                     .foregroundStyle(session.matchFailed ? Color.orange : .secondary)
                     .lineLimit(1)
-                Text(session.notice ?? (session.recovery ? tr("对上后自动继续") : tr("↩ 完成 · Esc 取消"))).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                Text(session.notice ?? hint).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
             Separator()
             ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销上次拼接　⌘Z")) { session.request(.undo) }
@@ -1506,6 +1575,29 @@ struct ScrollControls: View {
             .foregroundStyle(Color.white.opacity(0.95))
             .environment(\.appearsActive, true)
             .environment(\.colorScheme, .dark)
+    }
+}
+
+final class HoverTarget: NSResponder {
+    var changed: ((Bool) -> Void)?
+    override func mouseEntered(with event: NSEvent) { changed?(true) }
+    override func mouseExited(with event: NSEvent) { changed?(false) }
+}
+
+struct ScrollAutoButton: View {
+    static let size = CGSize(width: 150, height: 44)
+    @ObservedObject var session: ScrollCapture
+    var body: some View {
+        BarPillButton(
+            symbol: "arrow.\(session.axis).circle", label: tr("自动滚动"), title: tr("停留或点按开始自动滚动")
+        ) { session.toggleAutoScroll() }
+            .disabled(!session.ready || session.edit != nil)
+            .padding(4)
+            .darkHUDSurface(Capsule(), shadow: false)
+            .foregroundStyle(Color.white.opacity(0.95))
+            .environment(\.appearsActive, true)
+            .environment(\.colorScheme, .dark)
+            .frame(width: Self.size.width, height: Self.size.height)
     }
 }
 

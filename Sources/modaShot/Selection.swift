@@ -458,6 +458,8 @@ final class SelectionSession: ObservableObject {
     let completion: (CaptureSource?, Mode, NSScreen?, Int, ShotOptions) -> Void
     var onLiveCapture: (() -> Void)?
     private var closed = false
+    // 用户放弃时若已有标注，只收起遮罩，画面、选区和撤销记录都留着，可以恢复。
+    private(set) var suspended = false
 
     static func shouldPrepareDisplayFrames(scope: Scope, freezes: Bool) -> Bool {
         freezes
@@ -637,7 +639,7 @@ final class SelectionSession: ObservableObject {
                 redraw()
             } catch {
                 guard !Task.isCancelled else { return }
-                cancel()
+                close(source: nil)
                 Studio.shared.error(error)
             }
         }
@@ -800,7 +802,26 @@ final class SelectionSession: ObservableObject {
         for task in windowFrames.values { task.cancel() }
         windowFrames.removeAll()
     }
-    func cancel() { close(source: nil) }
+    func cancel() {
+        guard !closed, !suspended else { return }
+        // 正在输入的文字先落成标注，恢复时才不会少。
+        inlineEditor?.canvas?.finishEditing()
+        let marked = panels.contains { $0.selectionView?.draftEditor?.edits.marks.isEmpty == false }
+        guard marked || hasAnnotations || !collected.isEmpty, refresh == nil, !shot.isPrivate else {
+            close(source: nil)
+            return
+        }
+        suspended = true
+        inspecting = false
+        for panel in panels { panel.orderOut(nil) }
+        completion(nil, mode, active?.screen, delay, shot)
+    }
+    func resume() {
+        guard suspended, !closed else { return }
+        suspended = false
+        for panel in panels { panel.orderFrontRegardless() }
+        active?.window?.makeKey()
+    }
     func abandon() {
         closed = true
         transition(to: .idle)
@@ -1405,6 +1426,10 @@ final class SelectionView: NSView {
                     model.choose(tool)
                     return
                 }
+                if key == "e" {
+                    session.setAnnotating(false)
+                    return
+                }
             }
         } else {
             if session.canQuickWindowAction, hovered != nil, drag == nil, flags.isEmpty, !event.isARepeat {
@@ -1457,8 +1482,6 @@ final class SelectionView: NSView {
                 canvas?.frame = selection
                 showBar()
                 needsDisplay = true
-            } else if session.annotating {
-                session.setAnnotating(false)
             } else {
                 session.cancel()
             }
@@ -1835,8 +1858,8 @@ struct CaptureBar: View {
         }
         if session.annotating {
             return compactBar
-                ? tr("V/A/R/O/T 切换工具　Esc 收起标注")
-                : tr("V/A/R/O/T/M 切换工具　[ / ] 粗细　⌘Z 撤销　Esc 收起标注　↩ 完成")
+                ? tr("V/A/R/O/T 切换工具　E 收起工具　Esc 取消")
+                : tr("V/A/R/O/T/M 切换工具　[ / ] 粗细　⌘Z 撤销　E 收起工具　↩ 完成　Esc 取消")
         }
         return compactBar
             ? tr("A/R/T/M 标注　L 长图　O 文字　P 贴图　↩ 完成")
@@ -1847,7 +1870,7 @@ struct CaptureBar: View {
         BarPillButton(
             symbol: "ellipsis.rectangle",
             label: nil,
-            title: session.annotating ? tr("收起标注工具　Esc") : tr("展开标注工具　E"),
+            title: session.annotating ? tr("收起标注工具　E") : tr("展开标注工具　E"),
             active: session.annotating,
             badge: !session.annotating && session.hasAnnotations
         ) {

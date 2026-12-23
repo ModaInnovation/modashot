@@ -167,7 +167,7 @@ struct Smoke {
         let toolKeys = DrawingTool.allCases.map(\.rawValue) + AnnotationFont.allCases.map(\.rawValue)
         let styleKeys = ArrowShape.allCases.map { $0.rawValue + "箭头" }
         let deliveryKeys = ["隐私截图", "核对遮挡", "搜索截图", "录制缓存", "复制文件路径", "上一张截图", "调整截图范围", "移除中间区域", "批量处理截图…", "复制二维码内容", "文件大小上限"]
-        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色", "长图", "滚动长图", "选择滚动方向", "贴图", "展开标注工具　E", "收起标注工具　Esc", "滚动截图（向下）　L", "更多捕捉", "滚动方向", "帮助", "E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消", "V/A/R/O/T/M 切换工具　⌘Z 撤销　Esc 收起标注　↩ 完成", "拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消", "单击窗口或拖动框选，松手开始　⇧ 先调整　Esc 取消", "↩ 完成 · Esc 取消", "完成　↩", "撤销上次拼接　⌘Z", "识别文字", "更多工具", "显示或隐藏样式与背景　I", "已复制 %@", "放弃录制", "放弃本次录制？", "保留选区动作栏", "当前流程：框选松手 → %@ → %@", "快捷键速查", "全局快捷键", "选区动作与窗口悬停", "选区内联标注", "滚动拼接", "贴图窗口", "⌘C 复制　O 文字　P 贴图　↩ 截图", "单击/↩ 截图　⌘C 复制　O 文字　P 贴图　空格 区域　Esc 取消", "反馈问题…", "导出诊断包…", "反馈与问题报告", "附件", "导出诊断包时附加当前标注截图", "默认不附带截图图像或 OCR 原文，开启后仅在手动导出诊断包时附带当前标注图。"]
+        let selectionKeys = ["网格拼接", "连续框选", "自动编号", "编辑草稿", "裁剪录制", "转换 GIF 或 MP4…", "框选复制文字", "框选并置顶", "放大镜与取色　Z", "C 复制 HEX　⇧C 复制 RGB　Esc 退出取色", "长图", "滚动长图", "选择滚动方向", "贴图", "展开标注工具　E", "收起标注工具　E", "滚动截图（向下）　L", "更多捕捉", "滚动方向", "帮助", "E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消", "V/A/R/O/T/M 切换工具　[ / ] 粗细　⌘Z 撤销　E 收起工具　↩ 完成　Esc 取消", "拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消", "单击窗口或拖动框选，松手开始　⇧ 先调整　Esc 取消", "↩ 完成 · Esc 取消", "完成　↩", "撤销上次拼接　⌘Z", "识别文字", "更多工具", "显示或隐藏样式与背景　I", "已复制 %@", "放弃录制", "放弃本次录制？", "保留选区动作栏", "当前流程：框选松手 → %@ → %@", "快捷键速查", "全局快捷键", "选区动作与窗口悬停", "选区内联标注", "滚动拼接", "贴图窗口", "⌘C 复制　O 文字　P 贴图　↩ 截图", "单击/↩ 截图　⌘C 复制　O 文字　P 贴图　空格 区域　Esc 取消", "反馈问题…", "导出诊断包…", "反馈与问题报告", "附件", "导出诊断包时附加当前标注截图", "默认不附带截图图像或 OCR 原文，开启后仅在手动导出诊断包时附带当前标注图。"]
         for key in menuKeys + toolKeys + styleKeys + deliveryKeys + selectionKeys + SettingsPage.allCases.map(\.rawValue) {
             try check(locale.string(key) != key, "缺少英文文案：" + key)
         }
@@ -271,9 +271,9 @@ struct Smoke {
         drag(canvas, CGPoint(x: 60, y: 45), CGPoint(x: 180, y: 95))
         try check(model.edits.marks.count == 1 && review.hasAnnotations && results.isEmpty, "画箭头时意外结束选区。")
         // 验证收起标注栏后按 ⌘Z 撤销最后一条标注时，hasAnnotations 与 Session 发布事件同步刷新（驱动 badge 消失）。
-        key(view, kVK_Escape)
+        key(view, kVK_ANSI_E, character: "e")
         try check(!review.annotating && model.tool == .select && review.reviewing && results.isEmpty,
-            "标注态首次按 Esc 应先收起标注退回动作态而非退出选区。")
+            "标注态按 E 应收起标注退回动作态而非退出选区。")
         var badgeChanges = 0
         let badgeSub = review.objectWillChange.sink { badgeChanges += 1 }
         key(view, kVK_ANSI_Z, flags: .command, character: "z")
@@ -346,7 +346,7 @@ struct Smoke {
         model.undo(true)
         try check(model.edits.marks.count == 1, "切换全屏后无法重做。")
         review.setAnnotating(true)
-        key(view, kVK_Escape)
+        key(view, kVK_ANSI_E, character: "e")
         try check(!review.annotating && review.reviewing && results.isEmpty && model.tool == .select, "退出标注态时意外取消了截图。")
         drag(view, .zero, CGPoint(x: 1, y: 1))
         try check(view.selection == firstArea, "误点选区外部清空了选区。")
@@ -460,9 +460,9 @@ struct Smoke {
         drag(scrollView, start, end)
         scrollPicker.setAnnotating(true)
         scrollPicker.inlineEditor?.put(Mark(tool: .rect, a: start, b: end, ink: Ink(.rect)))
-        // 验证分层 Esc：标注态首次按 Esc 收起标注，动作态按 L 立即触发滚动长图。
-        key(scrollView, kVK_Escape)
-        try check(!scrollPicker.annotating && scrollResult == nil, "标注态按 Esc 应先退回动作态。")
+        // 标注态按 E 收起标注，动作态按 L 立即触发滚动长图。
+        key(scrollView, kVK_ANSI_E, character: "e")
+        try check(!scrollPicker.annotating && scrollResult == nil, "标注态按 E 应先退回动作态。")
         key(scrollView, kVK_ANSI_L, character: "l")
         try check(liveCaptureTriggered > 0 && !scrollPicker.annotating && scrollPicker.inlineEditor == nil
             && scrollResult?.1.scroll == .down && scrollResult?.1.annotations == nil
@@ -510,16 +510,29 @@ struct Smoke {
             snapping.abandon()
             print("当前屏幕没有其他应用窗口，跳过单击选窗")
         }
-        // 验证二次 Esc：标注态 Esc -> 动作态，再按 Esc -> 退出选区。
+        // 标注态没有画过内容，按一次 Esc 直接放弃，不留恢复。
         let (escSession, escView) = picker()
         drag(escView, start, end)
         let beforeEsc = results.count
         key(escView, kVK_ANSI_E, character: "e")
         try check(escSession.annotating, "按 E 未进入标注态。")
         key(escView, kVK_Escape)
-        try check(!escSession.annotating && results.count == beforeEsc, "标注态首次 Esc 应仅收起标注。")
-        key(escView, kVK_Escape)
-        try check(results.count == beforeEsc + 1 && results.last?.0 == nil, "动作态再次按 Esc 未退出选区。")
+        try check(results.count == beforeEsc + 1 && results.last?.0 == nil && !escSession.suspended, "标注态按一次 Esc 未放弃截图。")
+        // 已有标注时，放弃后可以原样恢复，恢复后仍能完成或再次放弃。
+        let (keptSession, keptView) = picker()
+        drag(keptView, start, end)
+        keptSession.setAnnotating(true, tool: .mosaic)
+        keptSession.inlineEditor?.put(Mark(tool: .mosaic, a: start, b: end, ink: Ink(.mosaic)))
+        key(keptView, kVK_Escape)
+        try check(results.count == beforeEsc + 2 && results.last?.0 == nil && keptSession.suspended, "画过马赛克后按一次 Esc 未放弃截图。")
+        key(keptView, kVK_Escape)
+        try check(results.count == beforeEsc + 2, "已放弃的截图又回调了一次。")
+        keptSession.resume()
+        try check(!keptSession.suspended && keptSession.annotating && keptView.selection.width > 4
+            && keptSession.inlineEditor?.edits.marks.count == 1, "恢复后选区或标注丢失。")
+        keptSession.confirm()
+        try check(results.count == beforeEsc + 3 && results.last?.0 != nil && annotations?.marks.count == 1,
+            "恢复后完成截图没有带上标注。")
         // 验证 selectCaptureMode 在录制态与滚动长图互切时不触发多余的冻结帧任务。
         do {
             let modeSession = SelectionSession(

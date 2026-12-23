@@ -2,33 +2,24 @@ import AppKit
 import Combine
 import SwiftUI
 
-// 缓存只属于最近一次冻结的区域截图。历史记录和临时文件都只接收裁下的像素。
+// 只在内存里短暂保留。到时间、内存紧张、睡眠或切换用户时清空。
 @MainActor
-final class CaptureRecall: ObservableObject {
-    @Published private(set) var id: UUID?
-    private(set) var frame: FrozenFrame?
-    private(set) var origin = CGPoint.zero
+class BriefHold {
     private var expiry: Task<Void, Never>?
     private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
-    private var observers = Set<AnyCancellable>()
+    fileprivate var observers = Set<AnyCancellable>()
 
-    init(settings: ScreenshotSettings) {
+    init() {
         pressure.setEventHandler { [weak self] in self?.clear() }
         pressure.resume()
-        settings.$allowReframe.combineLatest(settings.$freezeScreen).sink { [weak self] allowed, frozen in
-            if !allowed || !frozen { self?.clear() }
-        }.store(in: &observers)
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             NSWorkspace.shared.notificationCenter.publisher(for: name).receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.clear() }.store(in: &observers)
         }
     }
 
-    func keep(_ frame: FrozenFrame, region: CGRect, for id: UUID, lifetime: Duration = .seconds(30)) {
-        clear()
-        self.frame = frame
-        origin = frame.pixelRect(region).origin
-        self.id = id
+    fileprivate func expire(after lifetime: Duration) {
+        expiry?.cancel()
         expiry = Task { [weak self] in
             do { try await Task.sleep(for: lifetime) } catch { return }
             self?.clear()
@@ -38,6 +29,58 @@ final class CaptureRecall: ObservableObject {
     func clear() {
         expiry?.cancel()
         expiry = nil
+    }
+}
+
+// 误按 Esc 放弃的截图。选区或长图原样留着，恢复后接着操作。
+final class DiscardedCapture: BriefHold {
+    private var held: (restore: () -> Void, drop: () -> Void)?
+    var available: Bool { held != nil }
+
+    func keep(lifetime: Duration = .seconds(30), restore: @escaping () -> Void, drop: @escaping () -> Void = {}) {
+        clear()
+        held = (restore, drop)
+        expire(after: lifetime)
+    }
+
+    func take() -> (() -> Void)? {
+        let restore = held?.restore
+        held = nil
+        clear()
+        return restore
+    }
+
+    override func clear() {
+        super.clear()
+        let old = held
+        held = nil
+        old?.drop()
+    }
+}
+
+// 缓存只属于最近一次冻结的区域截图。历史记录和临时文件都只接收裁下的像素。
+final class CaptureRecall: BriefHold, ObservableObject {
+    @Published private(set) var id: UUID?
+    private(set) var frame: FrozenFrame?
+    private(set) var origin = CGPoint.zero
+
+    init(settings: ScreenshotSettings) {
+        super.init()
+        settings.$allowReframe.combineLatest(settings.$freezeScreen).sink { [weak self] allowed, frozen in
+            if !allowed || !frozen { self?.clear() }
+        }.store(in: &observers)
+    }
+
+    func keep(_ frame: FrozenFrame, region: CGRect, for id: UUID, lifetime: Duration = .seconds(30)) {
+        clear()
+        self.frame = frame
+        origin = frame.pixelRect(region).origin
+        self.id = id
+        expire(after: lifetime)
+    }
+
+    override func clear() {
+        super.clear()
         frame = nil
         id = nil
     }
