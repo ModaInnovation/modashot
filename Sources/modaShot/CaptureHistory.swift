@@ -1,4 +1,5 @@
 import AppKit
+import ModaDesign
 import SwiftUI
 
 // 文字索引随搜索窗口释放。按统一的大小写和 Unicode 规范形式检索。
@@ -65,15 +66,14 @@ struct CaptureHistory: View {
             HStack(spacing: 12) {
                 TextField(tr("搜索截图文字、应用或文件名"), text: $query).textFieldStyle(.roundedBorder)
                     .focused($focused).onAppear { focused = true }
-                Picker(tr("来源"), selection: $source) {
-                    Text(tr("所有应用")).tag("")
-                    ForEach(apps, id: \.self) { Text($0).tag($0) }
-                }.labelsHidden().fixedSize()
-                Picker(tr("日期"), selection: $days) {
-                    Text(tr("全部日期")).tag(0)
-                    Text(tr("最近 24 小时")).tag(1)
-                    ForEach([7, 30], id: \.self) { Text(tr("近 %ld 天", $0)).tag($0) }
-                }.labelsHidden().fixedSize()
+                ModaMenuPicker(tr("来源"), selection: $source, options: [""] + apps) { $0.isEmpty ? tr("所有应用") : $0 }
+                ModaMenuPicker(tr("日期"), selection: $days, options: [0, 1, 7, 30]) { days in
+                    switch days {
+                    case 0: tr("全部日期")
+                    case 1: tr("最近 24 小时")
+                    default: tr("近 %ld 天", days)
+                    }
+                }
             }
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 12)], spacing: 12) {

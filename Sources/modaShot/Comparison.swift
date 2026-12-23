@@ -1,4 +1,5 @@
 import AppKit
+import ModaDesign
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -62,10 +63,7 @@ struct ImageComparison: View {
                     .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
             }
             HStack(spacing: 14) {
-                Picker(tr("对比方式"), selection: $overlay) {
-                    Text(tr("滑动对比")).tag(false)
-                    Text(tr("叠加对比")).tag(true)
-                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                ModaSegmentedPicker(tr("对比方式"), selection: $overlay, options: [false, true]) { $0 ? tr("叠加对比") : tr("滑动对比") }
                 Slider(value: $fraction, in: 0...1).frame(maxWidth: 280)
                     .accessibilityLabel(overlay ? tr("不透明度") : tr("分界线"))
                 Text("\(Int((fraction * 100).rounded()))%").monospacedDigit().frame(width: 44)

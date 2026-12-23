@@ -1751,7 +1751,7 @@ struct CaptureBar: View {
                 }
             } else if session.shot.isPrivate {
                 Label(tr("隐私截图"), systemImage: "lock.shield")
-                scopes.labelsHidden().pickerStyle(.segmented).fixedSize()
+                scopes
             } else if session.reviewing {
                 Separator()
                 directAnnotationStrip
@@ -1790,7 +1790,7 @@ struct CaptureBar: View {
             } else {
                 modeSwitcher
                 Separator()
-                scopes.labelsHidden().pickerStyle(.segmented).controlSize(.large).fixedSize()
+                scopes
                 Separator()
                 if session.mode == .video {
                     ToolButton(symbol: settings.recordMic ? "mic.fill" : "mic.slash", title: tr("麦克风"), active: settings.recordMic) {
@@ -2075,11 +2075,9 @@ struct CaptureBar: View {
     }
 
     private var scopes: some View {
-        Picker(tr("捕捉范围"), selection: Binding(get: { session.scope }, set: session.select)) {
-            ForEach(Scope.allCases, id: \.self) { scope in
-                Label(tr(scope.rawValue), systemImage: scope.symbol).tag(scope)
-            }
-        }
+        ModaSegmentedPicker(tr("捕捉范围"), selection: Binding(get: { session.scope }, set: session.select),
+                            options: Scope.allCases, capsule: true) { tr($0.rawValue) }
+            .controlSize(.large)
     }
 
     private var confirmTitle: String {

@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import ModaDesign
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -52,10 +53,7 @@ struct ClipActions: View {
     @ObservedObject var model: ClipModel
     var body: some View {
         HStack(spacing: 4) {
-            Picker(tr("导出格式"), selection: $model.format) {
-                Text("GIF").tag(Mode.gif)
-                Text("MP4").tag(Mode.video)
-            }.labelsHidden().pickerStyle(.segmented).fixedSize()
+            ModaSegmentedPicker(tr("导出格式"), selection: $model.format, options: [Mode.gif, .video]) { $0 == .gif ? "GIF" : "MP4" }
                 .onChange(of: model.format) { model.note = "" }
             ToolButton(symbol: "doc.on.doc", title: tr("复制为文件"), size: 15) { model.export(copy: true) }
                 .onDrag { model.transfer.dragProvider() }

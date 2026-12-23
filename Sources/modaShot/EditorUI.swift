@@ -408,10 +408,8 @@ struct Inspector: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Picker(tr("设置"), selection: $model.background) {
-                    Text(tr("标注样式")).tag(false)
-                    Text(tr("背景")).tag(true)
-                }.pickerStyle(.segmented).labelsHidden().controlSize(.large).fixedSize()
+                ModaSegmentedPicker(tr("设置"), selection: $model.background, options: [false, true]) { $0 ? tr("背景") : tr("标注样式") }
+                    .controlSize(.large)
                 Spacer(minLength: 0)
                 Button {
                     model.inspectorVisible = false
@@ -462,10 +460,12 @@ struct Inspector: View {
         } else {
             if tool == .arrow { arrowPicker }
             if tool == .magnify {
-                Picker(tr("放大倍数"), selection: Binding(get: { model.ink.magnification ?? 2 },
-                    set: { change(\.magnification, $0) })) {
-                    ForEach(2...4, id: \.self) { Text("\($0)×").tag($0) }
-                }.pickerStyle(.segmented)
+                HStack {
+                    Text(tr("放大倍数"))
+                    Spacer()
+                    ModaSegmentedPicker(tr("放大倍数"), selection: Binding(get: { model.ink.magnification ?? 2 },
+                        set: { change(\.magnification, $0) }), options: [2, 3, 4]) { "\($0)×" }
+                }
             }
             HStack {
                 Text(tr("颜色"))
@@ -527,9 +527,7 @@ struct Inspector: View {
                 HStack {
                     Text(tr("字体"))
                     Spacer()
-                    Picker(tr("字体"), selection: Binding(get: { model.ink.font }, set: { change(\.font, $0) })) {
-                        ForEach(AnnotationFont.allCases, id: \.self) { font in Text(tr(font.rawValue)).tag(font) }
-                    }.labelsHidden().fixedSize()
+                    ModaMenuPicker(tr("字体"), selection: Binding(get: { model.ink.font }, set: { change(\.font, $0) }), options: AnnotationFont.allCases) { tr($0.rawValue) }
                 }
                 toggle(tr("加粗"), \.bold)
                 toggle(tr("底色标签"), \.label)
@@ -581,7 +579,7 @@ struct Inspector: View {
             Text(label)
             Spacer()
             Toggle(label, isOn: Binding(get: { model.ink[keyPath: key] }, set: { change(key, $0) })).labelsHidden()
-                .toggleStyle(.switch).controlSize(.small)
+                .toggleStyle(.modaSwitch).controlSize(.small)
         }
     }
     func numberField(
