@@ -63,7 +63,8 @@ extension View {
         }
     }
 
-    func darkHUDSurface<S: InsettableShape>(_ shape: S) -> some View {
+    // 内容铺满浮层窗口时由系统画阴影，自绘阴影会被窗口边界裁出方角。
+    func darkHUDSurface<S: InsettableShape>(_ shape: S, shadow: Bool = true) -> some View {
         background {
             ZStack {
                 ModaVisualEffectView(material: .hudWindow, blendingMode: .behindWindow, state: .active, cornerRadius: 0)
@@ -73,7 +74,7 @@ extension View {
         }
         .overlay(shape.strokeBorder(Theme.hudInnerStroke, lineWidth: 1).allowsHitTesting(false))
         .overlay(shape.stroke(Theme.hudOuterStroke, lineWidth: 1).allowsHitTesting(false))
-        .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
+        .shadow(color: .black.opacity(shadow ? 0.32 : 0), radius: 14, y: 6)
     }
 
     func solidFloatingSurface<S: InsettableShape>(_ shape: S) -> some View {

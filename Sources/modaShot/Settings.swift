@@ -54,6 +54,8 @@ struct ScreenshotAction: Codable, Hashable {
     var copies = false
     var saves = false
     var showsPreview: Bool { destination == .preview }
+    // 长图完成后停在浮窗里供检查，原有的自动复制和保存照常执行。
+    var landingInPreview: Self { destination == .stay ? Self(destination: .preview, copies: copies, saves: saves) : self }
     var valid: Bool { destination != .stay || copies || saves }
 
     static let preview = Self(destination: .preview)
