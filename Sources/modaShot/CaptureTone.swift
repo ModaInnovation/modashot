@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import ModaDesign
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -91,9 +92,14 @@ struct CaptureToneControls: View {
                         }
                     }
                 } label: {
-                    Text(importing ? tr("正在导入…") : settings.selectedSound?.title ?? "Pop")
-                        .lineLimit(1).truncationMode(.middle)
-                }.frame(width: 122, alignment: .leading).disabled(importing).help(settings.selectedSound?.title ?? tr("提示音"))
+                    HStack(spacing: 6) {
+                        Text(importing ? tr("正在导入…") : settings.selectedSound?.title ?? "Pop")
+                            .lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .semibold)).foregroundStyle(ModaTheme.accentText)
+                    }
+                }.menuStyle(.button).menuIndicator(.hidden).buttonStyle(ActionStyle(size: .small))
+                    .frame(width: 122, alignment: .leading).disabled(importing).help(settings.selectedSound?.title ?? tr("提示音"))
                 Button(tr("导入自定义音效"), systemImage: "plus.circle", action: chooseFile)
                     .labelStyle(.iconOnly).buttonStyle(.plain).help(tr("导入自定义音效…")).disabled(importing)
                 Image(systemName: "speaker.wave.2").foregroundStyle(.secondary).accessibilityHidden(true)
@@ -102,7 +108,8 @@ struct CaptureToneControls: View {
                 }.labelsHidden()
                 Text(settings.soundVolume.formatted(.percent.precision(.fractionLength(0))))
                     .monospacedDigit().foregroundStyle(.secondary).frame(width: 44, alignment: .trailing)
-                Button(tr("试听"), action: settings.playCaptureSound).disabled(settings.soundVolume == 0 || importing)
+                Button(tr("试听"), action: settings.playCaptureSound).buttonStyle(ActionStyle(size: .small))
+                    .disabled(settings.soundVolume == 0 || importing)
             }
             if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
         }.onChange(of: settings.soundName) { message = nil }

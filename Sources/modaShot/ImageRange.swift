@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import ModaDesign
 import SwiftUI
 
 // 只在内存里短暂保留。到时间、内存紧张、睡眠或切换用户时清空。
@@ -161,10 +162,8 @@ struct ImageRangeSheet: View {
                 Text(reframe ? tr("调整截图范围") : tr("移除中间区域")).font(.headline)
                 Spacer()
                 if !reframe {
-                    Picker(tr("移除"), selection: $columns) {
-                        Text(tr("行")).tag(false)
-                        Text(tr("列")).tag(true)
-                    }.pickerStyle(.segmented).fixedSize().onChange(of: columns) { box = .zero }
+                    ModaSegmentedPicker(tr("移除"), selection: $columns, options: [false, true]) { $0 ? tr("列") : tr("行") }
+                        .onChange(of: columns) { box = .zero }
                 }
             }
             if let image {

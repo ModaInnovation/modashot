@@ -246,13 +246,7 @@ private struct OnboardingView: View {
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("截图后"), "arrow.right.to.line") {
-                    Picker(tr("截图后"), selection: $settings.action) {
-                        ForEach(settings.choices, id: \.self) { action in
-                            Text(action.title).tag(action)
-                        }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
+                    ModaMenuPicker(tr("截图后"), selection: $settings.action, options: settings.choices) { $0.title }
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("完成后直接试截一张"), "rectangle.dashed") {

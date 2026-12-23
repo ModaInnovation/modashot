@@ -1,4 +1,5 @@
 import AppKit
+import ModaDesign
 import SwiftUI
 
 struct FrozenRegion {
@@ -284,12 +285,9 @@ private struct BatchView: View {
             }
             if images.count > 1 {
                 HStack(spacing: 12) {
-                    Picker(tr("布局"), selection: $options.layout) {
-                        ForEach(JoinLayout.allCases, id: \.self) { Text(tr($0.rawValue)).tag($0) }
-                    }.labelsHidden().fixedSize()
-                    Picker(tr("间距"), selection: $options.spacing) {
-                        ForEach([0, 4, 8, 16, 24, 32, 48, 64], id: \.self) { Text("\($0) px").tag($0) }
-                    }.fixedSize()
+                    ModaMenuPicker(tr("布局"), selection: $options.layout, options: JoinLayout.allCases) { tr($0.rawValue) }
+                    Text(tr("间距"))
+                    ModaMenuPicker(tr("间距"), selection: $options.spacing, options: [0, 4, 8, 16, 24, 32, 48, 64]) { "\($0) px" }
                     Toggle(tr("自动编号"), isOn: $options.numbered)
                     Spacer()
                     Button(tr("拼接并编辑")) { join() }

@@ -24,25 +24,12 @@ struct OutputSettings: View {
                 ModaSettingRow(tr("显示位置"), "rectangle.bottomthird.inset.filled") {
                     HStack(spacing: 10) {
                         positionPreview
-                        Picker(tr("显示位置"), selection: $settings.onLeft) {
-                            Text(tr("左下角")).tag(true)
-                            Text(tr("右下角")).tag(false)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .fixedSize()
+                        ModaSegmentedPicker(tr("显示位置"), selection: $settings.onLeft, options: [true, false]) { $0 ? tr("左下角") : tr("右下角") }
                     }
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("浮窗大小"), "aspectratio") {
-                    Picker(tr("浮窗大小"), selection: $settings.output.previewSize) {
-                        Text(tr("小")).tag(0)
-                        Text(tr("中")).tag(1)
-                        Text(tr("大")).tag(2)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .fixedSize()
+                    ModaSegmentedPicker(tr("浮窗大小"), selection: $settings.output.previewSize, options: [0, 1, 2]) { [tr("小"), tr("中"), tr("大")][$0] }
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("连续截图时堆叠浮窗"), "square.stack") {
@@ -50,13 +37,7 @@ struct OutputSettings: View {
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("自动关闭"), "timer") {
-                    Picker(tr("自动关闭"), selection: $settings.duration) {
-                        ForEach(ScreenshotSettings.durations, id: \.self) { seconds in
-                            Text(seconds == 0 ? tr("从不") : tr("%ld 秒后", seconds)).tag(seconds)
-                        }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
+                    ModaMenuPicker(tr("自动关闭"), selection: $settings.duration, options: ScreenshotSettings.durations) { $0 == 0 ? tr("从不") : tr("%ld 秒后", $0) }
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("始终显示操作按钮"), "ellipsis.circle") {
@@ -69,11 +50,7 @@ struct OutputSettings: View {
             }
             ModaSettingsSection(tr("文件"), subtitle: tr("设置格式、保存位置和文件名。")) {
                 ModaSettingRow(tr("默认图片格式"), "photo") {
-                    Picker(tr("默认图片格式"), selection: $settings.format) {
-                        ForEach(ScreenshotFormat.allCases, id: \.self) { format in Text(format.rawValue).tag(format) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
+                    ModaMenuPicker(tr("默认图片格式"), selection: $settings.format, options: ScreenshotFormat.allCases) { $0.rawValue }
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("默认保存位置"), "folder") {
@@ -130,53 +107,31 @@ struct OutputSettings: View {
             ModaSettingsSection(tr("历史与存储"), subtitle: tr("管理已编辑草稿、截图历史与录制缓存。")) {
                 storageGroupHeader(tr("编辑草稿"), detail: tr("在本机保留已编辑截图的原图和标注。"))
                 ModaSettingRow(tr("跨次保留"), "doc.badge.clock") {
-                    Picker(tr("跨次保留"), selection: $settings.drafts.days) {
-                        Text(tr("关闭")).tag(0)
-                        ForEach([1, 7, 30], id: \.self) { days in
-                            Text(days == 1 ? tr("1 天") : tr("%ld 天", days)).tag(days)
-                        }
+                    ModaMenuPicker(tr("跨次保留"), selection: $settings.drafts.days, options: [0, 1, 7, 30]) { days in
+                        days == 0 ? tr("关闭") : days == 1 ? tr("1 天") : tr("%ld 天", days)
                     }
-                    .labelsHidden()
-                    .fixedSize()
                 }
                 if settings.drafts.days > 0 {
                     ModaSettingsDivider()
                     ModaSettingRow(tr("空间上限"), "internaldrive") {
-                        Picker(tr("空间上限"), selection: $settings.drafts.megabytes) {
-                            ForEach([128, 256, 512, 1024], id: \.self) { Text("\($0) MB").tag($0) }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
+                        ModaMenuPicker(tr("空间上限"), selection: $settings.drafts.megabytes, options: [128, 256, 512, 1024]) { "\($0) MB" }
                     }
                 }
                 ModaSettingsDivider()
                 storageGroupHeader(tr("截图原图历史"), detail: tr("控制最近捕捉中原图的保留时间和数量。"))
                 ModaSettingRow(tr("保留时间"), "clock") {
-                    Picker(tr("保留时间"), selection: $settings.output.days) {
-                        Text(tr("仅本次运行")).tag(0)
-                        ForEach([1, 7, 14, 30, 90], id: \.self) { days in
-                            Text(days == 1 ? tr("1 天") : tr("%ld 天", days)).tag(days)
-                        }
+                    ModaMenuPicker(tr("保留时间"), selection: $settings.output.days, options: [0, 1, 7, 14, 30, 90]) { days in
+                        days == 0 ? tr("仅本次运行") : days == 1 ? tr("1 天") : tr("%ld 天", days)
                     }
-                    .labelsHidden()
-                    .fixedSize()
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("最多保留"), "square.stack") {
-                    Picker(tr("最多保留"), selection: $settings.output.count) {
-                        ForEach([10, 25, 50, 100, 200], id: \.self) { Text(tr("%ld 张", $0)).tag($0) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
+                    ModaMenuPicker(tr("最多保留"), selection: $settings.output.count, options: [10, 25, 50, 100, 200]) { tr("%ld 张", $0) }
                 }
                 if settings.output.days > 0 {
                     ModaSettingsDivider()
                     ModaSettingRow(tr("空间上限"), "internaldrive") {
-                        Picker(tr("空间上限"), selection: $settings.output.megabytes) {
-                            ForEach([128, 256, 512, 1024, 2048], id: \.self) { Text("\($0) MB").tag($0) }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
+                        ModaMenuPicker(tr("空间上限"), selection: $settings.output.megabytes, options: [128, 256, 512, 1024, 2048]) { "\($0) MB" }
                     }
                 }
                 ModaSettingsDivider()
@@ -235,13 +190,7 @@ struct OutputSettings: View {
 
     private func resolutionRow(_ title: String, _ binding: Binding<Bool>) -> some View {
         ModaSettingRow(title, "arrow.up.left.and.arrow.down.right") {
-            Picker(title, selection: binding) {
-                Text(tr("原始像素")).tag(false)
-                Text("1×").tag(true)
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .fixedSize()
+            ModaSegmentedPicker(title, selection: binding, options: [false, true]) { $0 ? "1×" : tr("原始像素") }
         }
     }
 }

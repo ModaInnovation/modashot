@@ -51,29 +51,20 @@ struct CapturePlanSettings: View {
                 .onChange(of: plan.name) { plan.name = String(plan.name.prefix(32)) }
         }
         row(tr("捕捉范围")) {
-            Picker(tr("捕捉范围"), selection: $plan.scope) {
-                ForEach(Scope.allCases, id: \.self) { Text(tr($0.rawValue)).tag($0) }
-            }.pickerStyle(.segmented)
+            ModaSegmentedPicker(tr("捕捉范围"), selection: $plan.scope, options: Scope.allCases) { tr($0.rawValue) }
             .onChange(of: plan.scope) { if plan.scope != .area { plan.scroll = nil } }
         }
         if plan.scope == .area {
             row(tr("滚动截图")) {
-                Picker(tr("滚动截图"), selection: $plan.scroll) {
-                    Text(tr("关闭")).tag(ScrollAxis?.none)
-                    ForEach(ScrollAxis.allCases, id: \.self) { Text(tr($0.rawValue)).tag(Optional($0)) }
-                }
+                ModaMenuPicker(tr("滚动截图"), selection: $plan.scroll, options: [nil] + ScrollAxis.allCases.map(Optional.some)) { $0.map { tr($0.rawValue) } ?? tr("关闭") }
             }
         }
         row(tr("截图后")) {
-            Picker(tr("截图后"), selection: Binding(
-                get: { settings.workflow(key) }, set: { settings.workflows[key.rawValue] = $0 })
-            ) {
-                let chosen = settings.workflow(key)
-                let choices = settings.choices
-                ForEach(choices.contains(chosen) ? choices : choices + [chosen], id: \.self) { action in
-                    Text(action.title).tag(action)
-                }
-            }
+            let chosen = settings.workflow(key)
+            let choices = settings.choices
+            ModaMenuPicker(tr("截图后"), selection: Binding(
+                get: { settings.workflow(key) }, set: { settings.workflows[key.rawValue] = $0 }
+            ), options: choices.contains(chosen) ? choices : choices + [chosen]) { $0.title }
         }
         if settings.workflow(key).saves {
             row(tr("保存位置")) {
@@ -112,11 +103,7 @@ struct CapturePlanSettings: View {
 
     private func option(_ title: String, _ value: Binding<Bool?>) -> some View {
         row(title) {
-            Picker(title, selection: value) {
-                Text(tr("跟随设置")).tag(Bool?.none)
-                Text(tr("开启")).tag(Optional(true))
-                Text(tr("关闭")).tag(Optional(false))
-            }
+            ModaMenuPicker(title, selection: value, options: [nil, true, false]) { $0.map { $0 ? tr("开启") : tr("关闭") } ?? tr("跟随设置") }
         }
     }
 }

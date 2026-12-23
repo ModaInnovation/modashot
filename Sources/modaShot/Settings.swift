@@ -506,21 +506,11 @@ struct ScreenshotSettingsView: View {
             .accessibilityElement(children: .combine)
             ModaSettingsSection(tr("截图流程"), subtitle: tr("决定松手后的行为和截图完成后的交付方式。")) {
                 ModaSettingRow(tr("选区松手后"), "hand.tap") {
-                    Picker(tr("选区松手后"), selection: $settings.instantShot) {
-                        Text(tr("立即截图")).tag(true)
-                        Text(tr("保留选区")).tag(false)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .fixedSize()
+                    ModaSegmentedPicker(tr("选区松手后"), selection: $settings.instantShot, options: [true, false]) { $0 ? tr("立即截图") : tr("保留选区") }
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("完成截图后"), "arrow.right.to.line") {
-                    Picker(tr("完成截图后"), selection: $settings.action) {
-                        ForEach(settings.choices, id: \.self) { action in Text(action.title).tag(action) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
+                    ModaMenuPicker(tr("完成截图后"), selection: $settings.action, options: settings.choices) { $0.title }
                 }
                 ModaSettingsDivider()
                 Button {
@@ -544,20 +534,20 @@ struct ScreenshotSettingsView: View {
                 if expanded {
                     ModaSettingsDivider()
                     ModaSettingRow(tr("打开方式"), "rectangle.on.rectangle") {
-                        Picker(tr("打开方式"), selection: Binding(
+                        ModaMenuPicker(tr("打开方式"), selection: Binding(
                             get: { settings.action.destination },
                             set: { destination in
                                 var action = settings.action
                                 action.destination = destination
                                 if !action.valid { action.copies = true }
                                 settings.action = action
-                            })) {
-                            Text(tr("浮窗")).tag(ScreenshotAction.Destination.preview)
-                            Text(tr("标注")).tag(ScreenshotAction.Destination.editor)
-                            Text(tr("留在当前应用")).tag(ScreenshotAction.Destination.stay)
+                            }), options: [.preview, .editor, .stay]) { (destination: ScreenshotAction.Destination) in
+                            switch destination {
+                            case .preview: tr("浮窗")
+                            case .editor: tr("标注")
+                            case .stay: tr("留在当前应用")
+                            }
                         }
-                        .labelsHidden()
-                        .fixedSize()
                     }
                     ModaSettingsDivider()
                     ModaSettingRow(tr("复制原图到剪贴板"), "square.on.square") {
@@ -624,11 +614,7 @@ struct ScreenshotSettingsView: View {
             }
             ModaSettingsSection(tr("标注"), subtitle: tr("配置打开编辑器时默认使用的工具和样式。")) {
                 ModaSettingRow(tr("默认标注工具"), "pencil.tip") {
-                    Picker(tr("默认标注工具"), selection: $settings.firstTool) {
-                        ForEach(DrawingTool.allCases, id: \.self) { tool in Text(tr(tool.rawValue)).tag(tool) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
+                    ModaMenuPicker(tr("默认标注工具"), selection: $settings.firstTool, options: DrawingTool.allCases) { tr($0.rawValue) }
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("记住每种工具的样式"), "paintbrush") {
@@ -657,13 +643,7 @@ struct RecordingPreferences: View {
         VStack(alignment: .leading, spacing: 16) {
             ModaSettingsSection(tr("录制结束后")) {
                 ModaSettingRow(tr("完成后打开"), "arrow.right.to.line") {
-                    Picker(tr("完成后打开"), selection: $settings.recordingPreview) {
-                        Text(tr("预览浮窗")).tag(true)
-                        Text(tr("打开编辑器")).tag(false)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .fixedSize()
+                    ModaSegmentedPicker(tr("完成后打开"), selection: $settings.recordingPreview, options: [true, false]) { $0 ? tr("预览浮窗") : tr("打开编辑器") }
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("录完自动保存到默认文件夹"), "square.and.arrow.down") {
@@ -715,15 +695,9 @@ struct RecordingQuality: View {
         }
     }
     private var fpsPicker: some View {
-        Picker(tr("帧率"), selection: $fps) {
-            ForEach(gif ? [8, 12, 15, 20, 24] : [24, 30, 60], id: \.self) { Text(verbatim: "\($0) fps").tag($0) }
-        }
+        ModaMenuPicker(tr("帧率"), selection: $fps, options: gif ? [8, 12, 15, 20, 24] : [24, 30, 60]) { "\($0) fps" }
     }
     private var sizePicker: some View {
-        Picker(tr("最长边"), selection: $size) {
-            ForEach(gif ? [480, 640, 800, 960, 1280] : [1280, 1920, 2560, 3840], id: \.self) {
-                Text(verbatim: "\($0) px").tag($0)
-            }
-        }
+        ModaMenuPicker(tr("最长边"), selection: $size, options: gif ? [480, 640, 800, 960, 1280] : [1280, 1920, 2560, 3840]) { "\($0) px" }
     }
 }
