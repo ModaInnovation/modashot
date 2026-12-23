@@ -521,7 +521,7 @@ enum ShortcutGuide {
                 item("moreTools", tr("画笔 / 荧光笔 / 直线 / 序号 / 马赛克"), ["P", "H", "L", "N", "M"]),
                 item("detailTools", tr("测量 / 局部放大"), ["U", "G"]),
                 item("inlineUndo", tr("撤销 / 重做"), ["⌘Z", "⇧⌘Z"]),
-                item("layeredEsc", tr("先收起标注，再按取消选区"), ["Esc"]),
+                item("toggleTools", tr("展开或收起标注工具"), ["E"]),
                 item("inlineDone", tr("完成并应用标注"), ["↩"]),
             ]),
             ShortcutGuideGroup(id: "scroll", title: tr("滚动拼接"), symbol: ScrollAxis.down.symbol, items: [

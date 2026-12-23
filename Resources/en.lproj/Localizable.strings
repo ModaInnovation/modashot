@@ -602,12 +602,9 @@
 "帮助" = "Help";
 "Capture Scrolling Area" = "Capture Scrolling Area";
 "展开标注工具　E" = "Show Annotation Tools  E";
-"收起标注工具　Esc" = "Hide Annotation Tools  Esc";
 "滚动截图（向下）　L" = "Scrolling Capture (Down)  L";
 "E 标注　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消" = "E Annotate  L Scroll  O OCR  P Pin  ↩ Done  Esc Cancel";
 "E 标注　L 长图　O 文字　P 贴图　↩ 完成" = "E Annotate  L Scroll  O OCR  P Pin  ↩ Done";
-"V/A/R/O/T/M 切换工具　⌘Z 撤销　Esc 收起标注　↩ 完成" = "V/A/R/O/T/M Tools  ⌘Z Undo  Esc Exit Annotate  ↩ Done";
-"V/A/R/O/T 切换工具　Esc 收起标注" = "V/A/R/O/T Tools  Esc Exit Annotate";
 "拖动截图　⇧ 保留选区　空格/Tab 切换窗口　Esc 取消" = "Drag to capture   ⇧ Keep selection   Space/Tab Window   Esc Cancel";
 "拖动选区　回车截图　空格/Tab 切换窗口　Esc 取消" = "Drag to select   Return Confirm   Space/Tab Window   Esc Cancel";
 "拖动选择录制范围　空格/Tab 切换窗口　Esc 取消" = "Drag to select a recording area   Space/Tab Window   Esc Cancel";
@@ -642,7 +639,6 @@
 "画笔 / 荧光笔 / 直线 / 序号 / 马赛克" = "Pen / Highlighter / Line / Number / Pixelate";
 "测量 / 局部放大" = "Measure / Magnify";
 "撤销 / 重做" = "Undo / Redo";
-"先收起标注，再按取消选区" = "Exit Annotation First, Then Cancel";
 "完成并应用标注" = "Finish and Apply Annotations";
 "滚动拼接" = "Scrolling Capture";
 "完成拼接" = "Finish Stitching";
@@ -670,7 +666,6 @@
 "在编辑器中打开" = "Open in Editor";
 "单击选窗　拖拽框选" = "Click to snap window   Drag to select";
 "展开标注工具　E" = "Expand Annotation Tools  E";
-"收起标注工具　Esc" = "Collapse Annotation Tools  Esc";
 "快速启动器" = "Quick Launcher";
 "欢迎使用 modaShot" = "Welcome to modaShot";
 "新手引导…" = "Onboarding…";
@@ -705,7 +700,6 @@
 "关闭全部贴图" = "Close All Pins";
 "A/R/T/M 标注　L 长图　O 文字　P 贴图　↩ 完成" = "A/R/T/M Annotate   L Scroll   O OCR   P Pin   ↩ Done";
 "A/R/T/M 标注　E 展开全部工具　L 长图　O 文字　P 贴图　↩ 完成　Esc 取消" = "A/R/T/M Annotate   E All Tools   L Scroll   O OCR   P Pin   ↩ Done   Esc Cancel";
-"V/A/R/O/T/M 切换工具　[ / ] 粗细　⌘Z 撤销　Esc 收起标注　↩ 完成" = "V/A/R/O/T/M Tools   [ / ] Size   ⌘Z Undo   Esc Close Tools   ↩ Done";
 
 "输入标注，↩ 确认，⇧↩ 换行" = "Type a note · ↩ Confirm · ⇧↩ New line";
 "新建" = "New";
@@ -734,3 +728,12 @@
 "你设置的全部快捷键会被替换。" = "All of your custom shortcuts will be replaced.";
 "重置「%@」？" = "Reset “%@”?";
 "方案名称、范围、截图后动作和保存位置会恢复默认，快捷键不受影响。" = "The name, scope, after-capture action and save location return to their defaults. The shortcut is kept.";
+"收起标注工具　E" = "Collapse Annotation Tools  E";
+"V/A/R/O/T 切换工具　E 收起工具　Esc 取消" = "V/A/R/O/T Tools   E Close Tools   Esc Cancel";
+"V/A/R/O/T/M 切换工具　[ / ] 粗细　⌘Z 撤销　E 收起工具　↩ 完成　Esc 取消" = "V/A/R/O/T/M Tools   [ / ] Size   ⌘Z Undo   E Close Tools   ↩ Done   Esc Cancel";
+"展开或收起标注工具" = "Show or Hide Annotation Tools";
+"已放弃截图" = "Capture discarded";
+"恢复" = "Restore";
+"恢复放弃的截图" = "Restore Discarded Capture";
+"指针移出选区即停止" = "Move the pointer out to stop";
+"停留或点按开始自动滚动" = "Hover or click to auto-scroll";

@@ -118,6 +118,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     let keys: GlobalKeys
     private var status: NSStatusItem?
     private var selection: SelectionSession?
+    let discarded = DiscardedCapture()
     private let displayCache = DisplayCaptureCache()
     private var loading: Task<Void, Never>?
     private var countdown: NSPanel?
@@ -343,6 +344,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         if privacyWindow != nil {
             item(tr("核对遮挡"), "lock.shield") { self.showPrivacyWindow() }
             return
+        }
+        if discarded.available {
+            item(tr("恢复放弃的截图"), "arrow.uturn.backward") { self.restoreDiscarded() }
+            menu.addItem(.separator())
         }
         item(tr("区域截图"), "rectangle.dashed", .screenshot) { self.begin(.shot) }
         item(tr("窗口截图"), "macwindow", .window) { self.begin(.shot, scope: .window) }
@@ -1240,6 +1245,8 @@ extension Studio {
         displayCache.clear()
         displayCache.warm(settings: settings)
         if selection != nil { cancelCapture() }
+        discarded.clear()
+        dismissScanNotice()
     }
     func begin(_ mode: Mode, scope: Scope = .area, shortcut: Shortcut? = nil, scroll: ScrollAxis? = nil) {
         let plan = settings.plan(shortcut)
@@ -1255,7 +1262,10 @@ extension Studio {
             return
         }
         dismissScanNotice()
-        if shortcut == .privateShot { recall.clear() }
+        if shortcut == .privateShot {
+            recall.clear()
+            discarded.clear()
+        }
         keys.cancel()
         previousApp = NSWorkspace.shared.frontmostApplication
         if mode.isMovie || scroll != nil { hideOwnWindowsForLiveCapture() }
@@ -1274,6 +1284,7 @@ extension Studio {
                     multiArea: shortcut == .multiArea, plan: plan
                 ) {
                     source, mode, screen, delay, shot in
+                    let picker = self.selection
                     self.selection = nil
                     if !shot.regions.isEmpty {
                         self.restoreWindows()
@@ -1282,6 +1293,13 @@ extension Studio {
                     }
                     guard let source, let screen else {
                         self.restoreWindows()
+                        if let picker, picker.suspended {
+                            self.offerRestore(on: screen) {
+                                if picker.mode.isMovie || picker.shot.scroll != nil { self.hideOwnWindowsForLiveCapture() }
+                                self.selection = picker
+                                picker.resume()
+                            } drop: { picker.abandon() }
+                        }
                         return
                     }
                     self.capture(mode, source: source, screen: screen, delay: delay, shot: shot)
@@ -1338,6 +1356,22 @@ extension Studio {
                 }
             }
         }
+    }
+    private func offerRestore(on screen: NSScreen?, restore: @escaping () -> Void, drop: @escaping () -> Void = {}) {
+        discarded.keep(restore: restore, drop: drop)
+        guard let screen = screen ?? NSScreen.main else { return }
+        showScanNotice(tr("已放弃截图"), on: screen, action: (tr("恢复"), { [weak self] in self?.restoreDiscarded() }))
+    }
+    func restoreDiscarded() {
+        guard loading == nil, selection == nil, recorder == nil, privacyWindow == nil, NSApp.modalWindow == nil,
+            let restore = discarded.take() else {
+            NSSound.beep()
+            return
+        }
+        dismissScanNotice()
+        keys.cancel()
+        previousApp = NSWorkspace.shared.frontmostApplication
+        restore()
     }
     private func syncAccessoryPolicyIfIdle() {
         guard loading == nil, selection == nil, recorder == nil,
@@ -1464,17 +1498,23 @@ extension Studio {
         scanNoticeText = nil
     }
 
-    func showScanNotice(_ text: String, on screen: NSScreen) {
+    func showScanNotice(_ text: String, on screen: NSScreen, action: (title: String, perform: () -> Void)? = nil) {
         dismissScanNotice()
         let frame = screen.visibleFrame
         let measured = NSAttributedString(
-            string: text,
+            string: text + (action?.title ?? ""),
             attributes: [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize(for: .regular), weight: .medium)]
         ).size().width
-        let width = max(208, ceil(measured) + 44)
+        let width = max(208, ceil(measured) + (action == nil ? 44 : 84))
         let panel = floatingPanel(
-            Text(text).font(.callout.weight(.medium)).lineLimit(1).frame(width: width, height: 38)
-                .darkHUDSurface(Capsule())
+            HStack(spacing: 6) {
+                Text(text).font(.callout.weight(.medium)).lineLimit(1)
+                if let action {
+                    BarPillButton(symbol: "arrow.uturn.backward", label: action.title, title: action.title, perform: action.perform)
+                }
+            }.frame(width: width, height: 38)
+                // 阴影交给窗口画，自带的会被窗口边界裁成方角。
+                .darkHUDSurface(Capsule(), shadow: false)
                 .foregroundStyle(Color.white.opacity(0.95))
                 .environment(\.colorScheme, .dark),
             size: CGSize(width: width, height: 38),
@@ -1482,19 +1522,22 @@ extension Studio {
             darkHUD: true
         )
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
-        panel.ignoresMouseEvents = true
+        panel.ignoresMouseEvents = action == nil
         panel.animationBehavior = .none
         scanNotice = panel
         scanNoticeText = text
         Task { [weak self, weak panel] in
-            try? await Task.sleep(for: .milliseconds(1250))
+            try? await Task.sleep(for: action == nil ? .milliseconds(1250) : .seconds(6))
             guard let self, let panel, scanNotice === panel else { return }
             dismissScanNotice()
         }
     }
 
-    private func capture(_ mode: Mode, source: CaptureSource, screen: NSScreen, delay: Int, shot: ShotOptions) {
+    private func capture(
+        _ mode: Mode, source: CaptureSource, screen: NSScreen, delay: Int, shot: ShotOptions, resuming: ScrollCapture? = nil
+    ) {
         loading = Task {
+            var scrolling = resuming
             do {
                 let options = RecordingOptions(mode)
                 if options.mic {
@@ -1524,8 +1567,9 @@ extension Studio {
                     var shot = shot
                     if let axis = shot.scroll, source.region != nil {
                         shot.action = shot.action.landingInPreview
-                        let scrolling = ScrollCapture(axis)
-                        image = try await scrolling.run(
+                        let session = scrolling ?? ScrollCapture(axis)
+                        scrolling = session
+                        image = try await session.run(
                             source: source, screen: screen, hideDesktopIcons: shot.hideDesktopIcons, keys: keys)
                     } else {
                         image = try await source.screenshot(
@@ -1565,6 +1609,10 @@ extension Studio {
                             ? (shot.scroll != nil ? "scroll_capture_failed" : "screenshot_failed")
                             : "recording_start_failed"
                         reportError(error, category: category, event: event, fields: ["mode": mode.diagnosticKey])
+                    } else if let scrolling, scrolling.cancelled, scrolling.canUndo {
+                        offerRestore(on: screen) { [self] in
+                            capture(mode, source: source, screen: screen, delay: 0, shot: shot, resuming: scrolling)
+                        }
                     }
                 }
             }

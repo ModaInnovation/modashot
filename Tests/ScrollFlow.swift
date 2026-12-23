@@ -74,6 +74,32 @@ struct ScrollFlowTests {
         #expect(AutoScroll.wheel(.left, points: 90) == (0, 90))
     }
 
+    @Test("The floating auto-scroll button avoids the pointer, the bar and small areas")
+    func autoButtonPlacement() {
+        let region = CGRect(x: 100, y: 100, width: 800, height: 600)
+        let size = CGSize(width: 150, height: 44)
+        #expect(AutoScroll.button(size, in: region, avoiding: [.zero], pointer: .zero) == CGPoint(x: 425, y: 124))
+        let top = CGPoint(x: 425, y: 632)
+        #expect(AutoScroll.button(size, in: region, avoiding: [], pointer: CGPoint(x: 500, y: 140)) == top)
+        #expect(AutoScroll.button(size, in: region, avoiding: [CGRect(x: 300, y: 110, width: 400, height: 60)], pointer: .zero) == top)
+        #expect(AutoScroll.button(size, in: CGRect(x: 0, y: 0, width: 160, height: 600), avoiding: [], pointer: .zero) == nil)
+    }
+
+    @Test("Discarded captures can be restored once, and are dropped when replaced or expired")
+    @MainActor func discardedCapture() async throws {
+        let hold = DiscardedCapture()
+        var restored = 0
+        var dropped = 0
+        hold.keep(restore: { restored += 1 }, drop: { dropped += 1 })
+        hold.take()?()
+        #expect(restored == 1 && dropped == 0 && !hold.available && hold.take() == nil)
+        hold.keep(restore: {}, drop: { dropped += 1 })
+        hold.keep(lifetime: .milliseconds(20), restore: {}, drop: { dropped += 1 })
+        #expect(dropped == 1 && hold.available)
+        for _ in 0..<100 where hold.available { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(dropped == 2 && !hold.available)
+    }
+
     @Test("Scrolling captures land in the preview, keeping copy, save and direct annotation")
     func landing() {
         #expect(ScreenshotAction.clipboard.landingInPreview == .copyAndPreview)
@@ -122,7 +148,8 @@ struct ScrollFlowTests {
         for key in [
             "单击窗口或拖动框选，松手开始　⇧ 先调整　Esc 取消", "单击开始长图　拖动框选", "自动滚动", "停止自动滚动",
             "自动滚动，可随时停止", "请先在系统设置中允许辅助功能", "已允许，可以开始自动滚动", "已滚到头 · ↩ 完成",
-            "这里无法自动滚动，请手动滚动", "指针移出选区，已停止自动滚动",
+            "这里无法自动滚动，请手动滚动", "指针移出选区，已停止自动滚动", "指针移出选区即停止", "停留或点按开始自动滚动",
+            "已放弃截图", "恢复", "恢复放弃的截图",
         ] { #expect(table[key]?.isEmpty == false, "缺少英文：\(key)") }
     }
 }
