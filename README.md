@@ -15,11 +15,13 @@
   <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
 </p>
 
+Looking for a free, open-source **CleanShot X alternative**? See [how modaShot compares with CleanShot X](https://modainnovation.com/compare/cleanshot-alternative). It’s part of Moda, a free and open-source [Setapp alternative](https://github.com/ModaInnovation).
+
 [![A frozen selection in modaShot with resize handles, an arrow and the inline annotation toolbar. Watch Hold That.](https://modainnovation.com/modashot/selection.webp)](https://modainnovation.com/modashot#film)
 
 To capture a menu that disappears when you click away, open it and press <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>A</kbd> to freeze the screen. Drag around the menu and hold <kbd>Shift</kbd> as you release the mouse. Resize the selection, draw an arrow and press <kbd>⌘</kbd> <kbd>C</kbd> to copy the annotated screenshot.
 
-[Install](#installation) · [Keyboard shortcuts](#keyboard-shortcuts) · [Build from source](#build-from-source) · [Roadmap (中文)](ROADMAP.md)
+[Install](#installation) · [Keyboard shortcuts](#keyboard-shortcuts) · [Build from source](#build-from-source) · [Roadmap](ROADMAP.md)
 
 ## What you can do
 
@@ -34,7 +36,7 @@ To capture a menu that disappears when you click away, open it and press <kbd>�
 ## Installation
 
 1. [Download the latest DMG](https://modainnovation.com/modashot/download), open it and drag **modaShot** to **Applications**. You can also get the DMG from [GitHub Releases](https://github.com/ModaInnovation/modashot/releases/latest).
-2. Open modaShot from **Applications**. The current release is self-signed and has not been notarized by Apple. If macOS blocks the first launch, open **System Settings → Privacy & Security** and choose **Open Anyway** for modaShot.
+2. Open modaShot from **Applications**. If macOS blocks the first launch, open **System Settings → Privacy & Security** and choose **Open Anyway** for modaShot.
 3. On first capture, enable **modaShot** under **System Settings → Privacy & Security → Screen & System Audio Recording**. Reopen the app when prompted. Allow **Microphone** to record narration.
 
 modaShot runs in the menu bar. Choose **Open modaShot** to return to the quick actions window. All features are available without an account or subscription.
@@ -116,3 +118,5 @@ The `macos-release` environment is restricted to release tags. It uses `MODASHOT
 ## License
 
 [Apache License 2.0](LICENSE)
+
+Other product names are trademarks of their owners. Moda Innovation isn’t affiliated with them.
