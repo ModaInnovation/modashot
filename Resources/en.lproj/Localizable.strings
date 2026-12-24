@@ -737,3 +737,16 @@
 "恢复放弃的截图" = "Restore Discarded Capture";
 "指针移出选区即停止" = "Move the pointer out to stop";
 "停留或点按开始自动滚动" = "Hover or click to auto-scroll";
+"已处理 %ld 个可清理" = "%ld ready to clear";
+"未导出录制" = "Unexported recordings";
+"可在「最近捕捉」中重新打开导出。" = "Reopen from Recent Captures to export.";
+"无" = "None";
+"%ld 个 · %@" = "%ld · %@";
+"查看" = "View";
+"清空未导出…" = "Discard Unexported…";
+"清空未导出的录制缓存？" = "Discard unexported recordings?";
+"将删除 1 个未导出的本地录制片段（%@），此操作无法撤销。正在录制、导出或已打开的录制窗口不会被删除。" = "Deletes 1 unexported local clip (%@). This cannot be undone. Active recordings, exports, and open clip windows will not be removed.";
+"将删除 %ld 个未导出的本地录制片段（%@），此操作无法撤销。正在录制、导出或已打开的录制窗口不会被删除。" = "Deletes %ld unexported local clips (%@). This cannot be undone. Active recordings, exports, and open clip windows will not be removed.";
+"正在恢复录制缓存，请稍后再安装更新。" = "Restoring recording storage. Try updating again in a moment.";
+"清空" = "Discard";
+"缓存文件夹" = "Storage folder";
