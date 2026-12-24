@@ -87,7 +87,8 @@ struct ModaShotDiagnosticContributor: DiagnosticContributor {
         editor: EditorModel? = nil,
         attachScreenshot: Bool = false,
         screenCaptureGranted: Bool = ScreenCaptureAccess.preflight(),
-        microphoneStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        microphoneStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio),
+        recordings: RecordingStore? = nil
     ) {
         permissionsPairs = [
             ("screenCapture", screenCaptureGranted ? "granted" : "not_granted"),
@@ -100,6 +101,13 @@ struct ModaShotDiagnosticContributor: DiagnosticContributor {
         let recordingPreview = settings.recordingPreview
         let failedHotKeys = keys.failed.map(\.rawValue).sorted().joined(separator: ",")
         let hasPrivateKeywords = !settings.privateKeywords.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        let cacheBytes = recordings?.bytes ?? 0
+        let unexportedCount = recordings?.unexportedCount ?? 0
+        let unexportedBytes = recordings?.unexportedBytes ?? 0
+        let cleanableCount = recordings?.cleanableCount ?? 0
+        let cleanableBytes = recordings?.cleanableBytes ?? 0
+        let damagedCount = recordings?.damaged ?? 0
 
         preferencesPairs = [
             ("instantShot", String(settings.instantShot)),
@@ -121,6 +129,7 @@ struct ModaShotDiagnosticContributor: DiagnosticContributor {
             ("gifConfig", "\(gif.fps)fps / \(gif.maxEdge)px"),
             ("recordingCursor", "visible=\(video.cursor), clicks=\(video.clicks)"),
             ("failedHotKeys", failedHotKeys.isEmpty ? "none" : failedHotKeys),
+            ("recordingCache", "\(cacheBytes)B (unexported=\(unexportedCount) / \(unexportedBytes)B, cleanable=\(cleanableCount) / \(cleanableBytes)B, damaged=\(damagedCount))"),
         ]
 
         if let editor {

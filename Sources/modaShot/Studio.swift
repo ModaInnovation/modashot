@@ -146,8 +146,17 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         "modaShot-" + UUID().uuidString, isDirectory: true)
     private var didOpen = false
     private var previousApp: NSRunningApplication?
-    private var unsaved = Set<URL>()
+    @Published private var unsaved = Set<URL>()
     var hasUnsavedRecordings: Bool { !unsaved.isEmpty }
+    var unexportedRecordings: [Recent] {
+        history.filter { entry in
+            guard case .recording(let clip) = entry.media else { return false }
+            return clip.files.contains(where: unsaved.contains)
+        }
+    }
+    func setRecorderForTest(_ value: Recorder?) {
+        recorder = value
+    }
     private var savingScreenshots = 0
     private var openRequests = Set<UUID>()
     private var icon: NSImage?
@@ -227,6 +236,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                 unsaved.formUnion(clip.files)
                 remember(Recent(media: .recording(clip)))
             }
+            cleanRecordings()
         }
         configureUpdateCenter()
         UpdateCenter.shared.start()
@@ -591,12 +601,14 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         settingsOverride: ScreenshotSettings? = nil,
         attachScreenshot: Bool = false
     ) -> ModaShotDiagnosticContributor {
-        ModaShotDiagnosticContributor(
+        recordings.refreshSize()
+        return ModaShotDiagnosticContributor(
             settings: settingsOverride ?? settings,
             keys: keys,
             loginItem: loginItem,
             editor: editor,
-            attachScreenshot: attachScreenshot
+            attachScreenshot: attachScreenshot,
+            recordings: recordings
         )
     }
     func showFeedback() {
@@ -800,6 +812,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }
         guard let win = notification.object as? MainWindow else { return }
         win.editor?.canvas?.finishEditing()
+        // 关闭未导出的录制窗口不会删除或标记缓存：片段保留在「最近捕捉」并可跨重启恢复，
+        // 不阻塞应用更新，直到用户导出、复制/拖出（markConsumed）或在设置中显式清空。
         win.clip?.close()
         windows.removeAll { $0 === win }
         hiddenWindows.removeAll { $0 === win }
@@ -1155,6 +1169,12 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     func markConsumed(_ clip: Clip) {
         unsaved.subtract(clip.files)
+        guard clip.importedFrom == nil else { return }
+        do {
+            try recordings.markConsumed(clip)
+        } catch {
+            diagnostics.recordError(error, category: "recording", event: "mark_consumed_failed")
+        }
     }
     private func autoSaveRecording(_ clip: Clip, screen: NSScreen?) {
         let folder = settings.folder
@@ -1184,13 +1204,53 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     func cleanRecordings() {
         let openFiles = windows.compactMap { $0.clip?.clip.files.first }
+        let activeFolders = recorder.map { [$0.directory] } ?? []
         let files = openFiles + Array(unsaved) + Array(transferring.values) + (clipPreview?.model.clip.files ?? [])
-        let protected = Set(files.map { $0.deletingLastPathComponent() })
+        let protected = Set(files.map { $0.deletingLastPathComponent() }).union(activeFolders)
         let removed = recordings.cleanExported(excluding: protected)
         history.removeAll { entry in
             guard case .recording(let clip) = entry.media, let file = clip.files.first else { return false }
             return removed.contains(file.deletingLastPathComponent())
         }
+    }
+    @discardableResult
+    func discardUnexportedRecordings() -> Set<URL> {
+        var protected = Set<URL>()
+        if let active = recorder?.directory { protected.insert(active) }
+        for file in transferring.values {
+            protected.insert(file.deletingLastPathComponent())
+        }
+        if let preview = clipPreview, preview.model.progress != nil,
+           let folder = preview.model.clip.files.first?.deletingLastPathComponent()
+        {
+            protected.insert(folder)
+        }
+        for win in windows where win.clip?.progress != nil {
+            if let folder = win.clip?.clip.files.first?.deletingLastPathComponent() {
+                protected.insert(folder)
+            }
+        }
+        let removable = recordings.unexportedFolders(excluding: protected)
+        if let preview = clipPreview, preview.model.progress == nil,
+           let folder = preview.model.clip.files.first?.deletingLastPathComponent(),
+           removable.contains(folder)
+        {
+            preview.close()
+        }
+        for win in windows where win.clip?.progress == nil {
+            if let folder = win.clip?.clip.files.first?.deletingLastPathComponent(),
+               removable.contains(folder)
+            {
+                win.close()
+            }
+        }
+        let removed = recordings.discardUnexported(excluding: protected)
+        unsaved = unsaved.filter { !removed.contains($0.deletingLastPathComponent()) }
+        history.removeAll { entry in
+            guard case .recording(let clip) = entry.media, let file = clip.files.first else { return false }
+            return removed.contains(file.deletingLastPathComponent())
+        }
+        return removed
     }
     private var writingFiles: Bool {
         conversion != nil || batchSaves > 0 || savingScreenshots > 0 || clipPreview?.model.progress != nil || !transferring.isEmpty
@@ -1202,7 +1262,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         if drafts.busy || writingFiles {
             return tr("请等待保存或导出完成，再安装更新。")
         }
-        if recordings.recovering || !unsaved.isEmpty { return tr("请先导出录制，再安装更新。") }
+        if recordings.recovering { return tr("请先导出录制，再安装更新。") }
         if windows.contains(where: { $0.editor?.hasPendingEdits == true }) {
             return tr("请保存标注或关闭编辑窗口，再安装更新。")
         }

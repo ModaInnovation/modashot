@@ -30,9 +30,17 @@ final class RecordingStore: ObservableObject {
     let root: URL
     private var leases: [URL: Lease] = [:]
     @Published private(set) var bytes: Int64 = 0
+    @Published private(set) var unexportedCount = 0
+    @Published private(set) var unexportedBytes: Int64 = 0
+    @Published private(set) var cleanableCount = 0
+    @Published private(set) var cleanableBytes: Int64 = 0
     @Published private(set) var recovering = false
     @Published private(set) var damaged = 0
     @Published var message = ""
+
+    func setRecoveringForTest(_ value: Bool) {
+        recovering = value
+    }
 
     init(root: URL = RecordingStore.directory) {
         self.root = root
@@ -79,9 +87,21 @@ final class RecordingStore: ObservableObject {
     private func exported(_ folder: URL) -> Bool {
         manager.fileExists(atPath: folder.appendingPathComponent("exported").path)
     }
+    private func consumed(_ folder: URL) -> Bool {
+        manager.fileExists(atPath: folder.appendingPathComponent("consumed").path)
+    }
+    private func isSettled(_ folder: URL) -> Bool {
+        exported(folder) || consumed(folder)
+    }
     func markExported(_ clip: Clip) throws {
         guard let folder = clip.files.first?.deletingLastPathComponent(), leases[folder] != nil else { return }
         try Data().write(to: folder.appendingPathComponent("exported"), options: .atomic)
+        refreshSize()
+    }
+    func markConsumed(_ clip: Clip) throws {
+        guard let folder = clip.files.first?.deletingLastPathComponent(), leases[folder] != nil else { return }
+        try Data().write(to: folder.appendingPathComponent("consumed"), options: .atomic)
+        refreshSize()
     }
     func recover() async -> [Clip] {
         guard !recovering else { return [] }
@@ -95,7 +115,7 @@ final class RecordingStore: ObservableObject {
             for folder in try folders() {
                 guard leases[folder] == nil, let lease = Lease(folder) else { continue }
                 leases[folder] = lease
-                if exported(folder) { continue }
+                if isSettled(folder) { continue }
                 do {
                     let info = try JSONDecoder().decode(Metadata.self, from: Data(contentsOf: folder.appendingPathComponent("clip.json")))
                     guard (1...120).contains(info.fps) else { throw ShotError(tr("录制片段无法读取。")) }
@@ -120,13 +140,31 @@ final class RecordingStore: ObservableObject {
     func refreshSize() {
         do {
             var total: Int64 = 0
+            var unexportedFolders = 0
+            var unexportedSize: Int64 = 0
+            var settledFolders = 0
+            var settledSize: Int64 = 0
             for folder in try folders() {
-                for part in try parts(folder) {
+                var folderBytes: Int64 = 0
+                let clips = try parts(folder)
+                for part in clips {
                     let attributes = try manager.attributesOfItem(atPath: part.path)
-                    total += (attributes[.size] as? NSNumber)?.int64Value ?? 0
+                    folderBytes += (attributes[.size] as? NSNumber)?.int64Value ?? 0
+                }
+                total += folderBytes
+                if isSettled(folder) {
+                    settledFolders += 1
+                    settledSize += folderBytes
+                } else if !clips.isEmpty {
+                    unexportedFolders += 1
+                    unexportedSize += folderBytes
                 }
             }
             bytes = total
+            unexportedCount = unexportedFolders
+            unexportedBytes = unexportedSize
+            cleanableCount = settledFolders
+            cleanableBytes = settledSize
         } catch { message = error.localizedDescription }
     }
     func removeEmpty(_ folder: URL) throws {
@@ -139,9 +177,10 @@ final class RecordingStore: ObservableObject {
         leases[folder] = nil
     }
     func cleanExported(excluding protected: Set<URL>) -> Set<URL> {
+        let protectedNormalized = Set(protected.map { $0.resolvingSymlinksInPath() })
         var removed = Set<URL>()
         message = ""
-        for folder in Array(leases.keys) where !protected.contains(folder) && exported(folder) {
+        for folder in Array(leases.keys) where !protectedNormalized.contains(folder.resolvingSymlinksInPath()) && isSettled(folder) {
             do {
                 try remove(folder)
                 removed.insert(folder)
@@ -150,28 +189,96 @@ final class RecordingStore: ObservableObject {
         refreshSize()
         return removed
     }
+    func unexportedFolders(excluding protected: Set<URL>) -> Set<URL> {
+        let protectedNormalized = Set(protected.map { $0.resolvingSymlinksInPath() })
+        return Set(leases.keys.filter { !protectedNormalized.contains($0.resolvingSymlinksInPath()) && !isSettled($0) })
+    }
+    func discardUnexported(excluding protected: Set<URL>) -> Set<URL> {
+        let protectedNormalized = Set(protected.map { $0.resolvingSymlinksInPath() })
+        var removed = Set<URL>()
+        message = ""
+        for folder in Array(leases.keys) where !protectedNormalized.contains(folder.resolvingSymlinksInPath()) && !isSettled(folder) {
+            do {
+                try remove(folder)
+                removed.insert(folder)
+            } catch { message = error.localizedDescription }
+        }
+        refreshSize()
+        if unexportedCount == 0 { damaged = 0 }
+        return removed
+    }
+    func openInFinder() {
+        try? manager.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        NSWorkspace.shared.open(root)
+    }
 }
 
 struct RecordingStorageSettings: View {
     @ObservedObject var store = Studio.shared.recordings
+    @ObservedObject var studio = Studio.shared
     var embedded = false
+    @ViewState private var confirmingDiscard = false
+
+    private func formattedBytes(_ value: Int64) -> String {
+        value.formatted(.byteCount(style: .file, spellsOutZero: false).locale(ModaLocale.shared.locale))
+    }
 
     @ViewBuilder private var rows: some View {
-        ModaSettingRow(tr("临时片段"), "film") {
+        ModaSettingRow(
+            tr("临时片段"),
+            "film",
+            detail: store.cleanableCount > 0 ? tr("已处理 %ld 个可清理", store.cleanableCount) : nil
+        ) {
             HStack(spacing: 10) {
-                Text(store.bytes.formatted(.byteCount(style: .file, spellsOutZero: false).locale(ModaLocale.shared.locale)))
+                Text(formattedBytes(store.bytes))
                     .font(.system(size: 12))
                     .monospacedDigit()
                     .foregroundStyle(ModaTheme.quiet)
-                Button(tr("清理已导出片段")) { Studio.shared.cleanRecordings() }
+                Button(tr("清理已导出片段")) { studio.cleanRecordings() }
                     .buttonStyle(ActionStyle())
-                    .disabled(store.recovering || store.bytes == 0)
+                    .disabled(store.recovering || store.cleanableCount == 0)
             }
+        }
+        ModaSettingsDivider()
+        ModaSettingRow(
+            tr("未导出录制"),
+            "tray.full",
+            detail: store.unexportedCount > 0 ? tr("可在「最近捕捉」中重新打开导出。") : nil
+        ) {
+            HStack(spacing: 8) {
+                Text(store.unexportedCount == 0 ? tr("无") : tr("%ld 个 · %@", store.unexportedCount, formattedBytes(store.unexportedBytes)))
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .foregroundStyle(ModaTheme.quiet)
+                if !studio.unexportedRecordings.isEmpty {
+                    Menu(tr("查看")) {
+                        ForEach(studio.unexportedRecordings, id: \.id) { entry in
+                            Button(entry.name) { studio.reopen(entry) }
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+                Button(tr("清空未导出…")) { confirmingDiscard = true }
+                    .buttonStyle(ActionStyle(destructive: true))
+                    .disabled(store.recovering || store.unexportedCount == 0)
+            }
+        }
+        .alert(tr("清空未导出的录制缓存？"), isPresented: $confirmingDiscard) {
+            Button(tr("取消"), role: .cancel) {}
+            Button(tr("清空"), role: .destructive) { _ = studio.discardUnexportedRecordings() }
+        } message: {
+            Text(tr("将删除 %ld 个未导出的本地录制片段（%@），此操作无法撤销。正在录制或导出中的片段不会被删除。", store.unexportedCount, formattedBytes(store.unexportedBytes)))
+        }
+        ModaSettingsDivider()
+        ModaSettingRow(tr("缓存文件夹"), "folder") {
+            Button(tr("在访达中查看缓存")) { store.openInFinder() }
+                .buttonStyle(ActionStyle())
         }
         if store.damaged > 0 {
             ModaSettingsDivider()
             ModaSettingRow(tr("%ld 个片段无法读取", store.damaged), "exclamationmark.triangle") {
-                Button(tr("在访达中查看缓存")) { NSWorkspace.shared.open(store.root) }
+                Button(tr("在访达中查看缓存")) { store.openInFinder() }
                     .buttonStyle(ActionStyle())
             }
         }
