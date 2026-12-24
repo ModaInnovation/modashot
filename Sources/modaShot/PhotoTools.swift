@@ -409,7 +409,7 @@ struct PinView: View {
                 if !pin.notice.isEmpty {
                     Label(pin.notice, systemImage: "checkmark.circle.fill").lineLimit(1).font(.callout.weight(.medium))
                         .padding(.horizontal, 14).padding(.vertical, 7)
-                        .darkHUDSurface(Capsule())
+                        .darkHUDSurface(Capsule(style: .circular))
                         .foregroundStyle(Color.white.opacity(0.95))
                         .environment(\.colorScheme, .dark)
                         .padding(8)

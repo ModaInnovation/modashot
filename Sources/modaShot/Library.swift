@@ -543,7 +543,7 @@ struct PreviewView: View {
     private var showingTools: Bool { card.alwaysShowTools || card.hovering || voiceOver }
 
     static func showsCopyLabel(for cardWidth: CGFloat) -> Bool {
-        cardWidth >= 190
+        cardWidth >= 210
     }
 
     var body: some View {
@@ -551,15 +551,7 @@ struct PreviewView: View {
         let isDark = colorScheme == .dark
         picture
             .frame(width: card.size.width, height: card.size.height)
-            .background(Color(nsColor: Theme.workspace)).clipShape(shape)
-            .overlay {
-                shape.strokeBorder(
-                    isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.10),
-                    lineWidth: 0.5
-                )
-                .allowsHitTesting(false)
-            }
-            .contentShape(shape)
+            .background(Color(nsColor: Theme.workspace))
             .overlay(alignment: .top) {
                 if card.longAxis != nil {
                     Text(verbatim: "\(card.image.width) × \(card.image.height)")
@@ -570,7 +562,6 @@ struct PreviewView: View {
                         .padding(.top, 8).padding(.horizontal, 36).allowsHitTesting(false)
                 }
             }
-            .contextMenu { moreActions }
             .overlay(alignment: .topTrailing) {
                 if showingTools {
                     PreviewMoreButton { moreActions }
@@ -606,6 +597,16 @@ struct PreviewView: View {
                     .allowsHitTesting(false)
                 }
             }
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(
+                    isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.10),
+                    lineWidth: 0.5
+                )
+                .allowsHitTesting(false)
+            }
+            .contentShape(shape)
+            .contextMenu { moreActions }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: card.hovering)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: card.notice)
             .environment(\.appearsActive, true)
@@ -758,7 +759,7 @@ private struct PreviewGlassModifier<S: InsettableShape>: ViewModifier {
                 )
                 .allowsHitTesting(false)
             )
-            .shadow(color: .black.opacity(shadow ? (isDark ? 0.32 : 0.14) : 0), radius: 10, y: 4)
+            .shadow(color: .black.opacity(shadow ? (isDark ? 0.30 : 0.12) : 0), radius: 6, y: 2)
     }
 }
 

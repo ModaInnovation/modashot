@@ -25,7 +25,6 @@ enum Theme {
     static let secondary = ModaTheme.quiet
     static let text = ink
     static let hudBackground = Color(.sRGB, red: 28.0 / 255.0, green: 30.0 / 255.0, blue: 36.0 / 255.0, opacity: 0.88)
-    static let hudOuterStroke = Color.black.opacity(0.35)
     static let hudInnerStroke = Color.white.opacity(0.14)
 }
 
@@ -47,8 +46,10 @@ private struct MosaicIcon: View {
 
 enum ActionGlyph: CaseIterable, Equatable {
     case copy, save, ocr, pin, edit, check
+    case close, pen, arrow, rect, text, mosaic, scrollCapture, more, chevronUp, chevronDown
 
     func path(in rect: CGRect) -> Path {
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite, rect.size.width.isFinite, rect.size.height.isFinite, rect.size.width > 0, rect.size.height > 0 else { return Path() }
         let sx = rect.width / 24
         let sy = rect.height / 24
         func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
@@ -148,8 +149,117 @@ enum ActionGlyph: CaseIterable, Equatable {
             path.move(to: pt(5.5, 12.5))
             path.addLine(to: pt(10.0, 17.0))
             path.addLine(to: pt(18.5, 7.5))
+
+        case .close:
+            path.move(to: pt(6, 6))
+            path.addLine(to: pt(18, 18))
+            path.move(to: pt(18, 6))
+            path.addLine(to: pt(6, 18))
+
+        case .pen:
+            path.move(to: pt(16.2, 4.4))
+            path.addQuadCurve(to: pt(19.6, 7.8), control: pt(19.6, 4.4))
+            path.addLine(to: pt(8.8, 18.6))
+            path.addLine(to: pt(4.4, 19.6))
+            path.addLine(to: pt(5.4, 15.2))
+            path.closeSubpath()
+            path.move(to: pt(14.0, 6.6))
+            path.addLine(to: pt(17.4, 10.0))
+
+        case .arrow:
+            path.move(to: pt(6, 18))
+            path.addLine(to: pt(18, 6))
+            path.move(to: pt(9, 6))
+            path.addLine(to: pt(18, 6))
+            path.addLine(to: pt(18, 15))
+
+        case .rect:
+            path.addRoundedRect(
+                in: CGRect(x: rect.minX + 4 * sx, y: rect.minY + 4 * sy, width: 16 * sx, height: 16 * sy),
+                cornerSize: CGSize(width: 2.5 * sx, height: 2.5 * sy)
+            )
+
+        case .text:
+            path.move(to: pt(5, 7))
+            path.addLine(to: pt(5, 5))
+            path.addLine(to: pt(19, 5))
+            path.addLine(to: pt(19, 7))
+            path.move(to: pt(12, 5))
+            path.addLine(to: pt(12, 19))
+            path.move(to: pt(9, 19))
+            path.addLine(to: pt(15, 19))
+
+        case .mosaic:
+            let corner = CGSize(width: 1.5 * sx, height: 1.5 * sy)
+            for origin in [(4.0, 4.0), (13.5, 4.0), (4.0, 13.5), (13.5, 13.5)] {
+                path.addRoundedRect(
+                    in: CGRect(
+                        x: rect.minX + origin.0 * sx,
+                        y: rect.minY + origin.1 * sy,
+                        width: 6.5 * sx,
+                        height: 6.5 * sy
+                    ),
+                    cornerSize: corner
+                )
+            }
+
+        case .scrollCapture:
+            // Omni-directional 4-way scroll capture frame bounding 4...20
+            path.addRoundedRect(
+                in: CGRect(x: rect.minX + 9 * sx, y: rect.minY + 9 * sy, width: 6 * sx, height: 6 * sy),
+                cornerSize: CGSize(width: 1.5 * sx, height: 1.5 * sy)
+            )
+            path.move(to: pt(10, 6))
+            path.addLine(to: pt(12, 4))
+            path.addLine(to: pt(14, 6))
+            path.move(to: pt(10, 18))
+            path.addLine(to: pt(12, 20))
+            path.addLine(to: pt(14, 18))
+            path.move(to: pt(6, 10))
+            path.addLine(to: pt(4, 12))
+            path.addLine(to: pt(6, 14))
+            path.move(to: pt(18, 10))
+            path.addLine(to: pt(20, 12))
+            path.addLine(to: pt(18, 14))
+
+        case .more:
+            for cx in [6.0, 12.0, 18.0] {
+                path.addEllipse(
+                    in: CGRect(
+                        x: rect.minX + (cx - 0.5) * sx,
+                        y: rect.minY + 11.5 * sy,
+                        width: 1.0 * sx,
+                        height: 1.0 * sy
+                    )
+                )
+            }
+
+        case .chevronUp:
+            path.move(to: pt(6, 15))
+            path.addLine(to: pt(12, 9))
+            path.addLine(to: pt(18, 15))
+
+        case .chevronDown:
+            path.move(to: pt(6, 9))
+            path.addLine(to: pt(12, 15))
+            path.addLine(to: pt(18, 9))
         }
         return path
+    }
+
+    func image(size: CGFloat = 16, strokeWidthRatio: CGFloat = 1.9 / 24.0, color: NSColor? = nil) -> NSImage {
+        let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.addPath(self.path(in: rect).cgPath)
+            ctx.setStrokeColor((color ?? NSColor.black).cgColor)
+            ctx.setLineWidth(size * strokeWidthRatio)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            ctx.strokePath()
+            return true
+        }
+        image.isTemplate = (color == nil)
+        return image
     }
 }
 
@@ -214,27 +324,29 @@ extension View {
         darkHUDSurface(shape)
     }
 
-    func primaryAction(_ color: Color = Theme.accentFill) -> some View {
-        buttonStyle(FloatingActionStyle(color: color))
+    func primaryAction(_ color: Color = Theme.accentFill, height: CGFloat = 34) -> some View {
+        buttonStyle(FloatingActionStyle(color: color, height: height))
     }
 }
 
 // 截图预览与录制条不抢前台焦点，主操作仍需清晰可辨。
 private struct FloatingActionStyle: ButtonStyle {
     let color: Color
+    var height: CGFloat = 34
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewState private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         let shape = Capsule(style: .circular)
+        let compact = height <= 28
         // 固定为文字的自然宽度，避免按钮换行，或撑到上限后挤掉同一行的其他文字。
         configuration.label
-            .font(.system(size: 12, weight: .medium))
+            .font(.system(size: compact ? 12 : 13, weight: .medium))
             .lineLimit(1)
             .fixedSize()
-            .padding(.horizontal, 11)
-            .frame(height: 26)
+            .padding(.horizontal, compact ? 11 : 14)
+            .frame(height: height)
             .foregroundStyle(.white)
             .background {
                 ZStack {
@@ -375,7 +487,7 @@ struct EditorView: View {
                 HStack(spacing: 12) {
                     Text("\(Int(area.width)) × \(Int(area.height)) px").font(.callout.monospacedDigit())
                     Button(tr("取消")) { model.choose(.select) }.buttonStyle(.plain)
-                    Button(tr("完成裁剪")) { model.applyCrop() }.primaryAction().disabled(area.width < 2 || area.height < 2)
+                    Button(tr("完成裁剪")) { model.applyCrop() }.primaryAction(height: 26).disabled(area.width < 2 || area.height < 2)
                 }
                 .padding(.leading, 14).padding([.vertical, .trailing], 4)
                 .floatingSurface(Capsule()).fixedSize()

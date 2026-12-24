@@ -1632,6 +1632,7 @@ struct BarPillButton: View {
     let title: String
     var active = false
     var badge = false
+    let trailingPadding: CGFloat?
     let perform: () -> Void
     @ViewState private var hover = false
 
@@ -1641,6 +1642,7 @@ struct BarPillButton: View {
         title: String,
         active: Bool = false,
         badge: Bool = false,
+        trailingPadding: CGFloat? = nil,
         perform: @escaping () -> Void
     ) {
         self.symbol = symbol
@@ -1649,6 +1651,7 @@ struct BarPillButton: View {
         self.title = title
         self.active = active
         self.badge = badge
+        self.trailingPadding = trailingPadding
         self.perform = perform
     }
 
@@ -1658,6 +1661,7 @@ struct BarPillButton: View {
         title: String,
         active: Bool = false,
         badge: Bool = false,
+        trailingPadding: CGFloat? = nil,
         perform: @escaping () -> Void
     ) {
         self.symbol = ""
@@ -1666,6 +1670,7 @@ struct BarPillButton: View {
         self.title = title
         self.active = active
         self.badge = badge
+        self.trailingPadding = trailingPadding
         self.perform = perform
     }
 
@@ -1681,7 +1686,8 @@ struct BarPillButton: View {
                     Text(label).font(.system(size: 12, weight: active ? .semibold : .medium)).lineLimit(1).fixedSize()
                 }
             }
-            .padding(.horizontal, label == nil ? 0 : 8)
+            .padding(.leading, label == nil ? 0 : 8)
+            .padding(.trailing, trailingPadding ?? (label == nil ? 0 : 8))
             .frame(minWidth: 26, minHeight: 26)
             .foregroundStyle(active ? Theme.accent : Color.white.opacity(hover ? 1.0 : 0.84))
             .background(
@@ -1807,7 +1813,7 @@ struct CaptureBar: View {
 
     @ViewBuilder private var actionRow: some View {
         HStack(spacing: session.reviewing ? 3 : 5) {
-            CaptureBarIconButton(symbol: "xmark", title: tr("取消　Esc"), size: 11.5, weight: .medium) { session.cancel() }
+            CaptureBarIconButton(glyph: .close, title: tr("取消　Esc")) { session.cancel() }
             if session.multiArea {
                 CaptureBarDivider()
                 if session.reviewing {
@@ -1826,6 +1832,7 @@ struct CaptureBar: View {
             } else if session.reviewing {
                 CaptureBarDivider()
                 directAnnotationStrip
+                CaptureBarDivider()
                 postScrollControl
                 BarPillButton(
                     glyph: .ocr,
@@ -1882,7 +1889,7 @@ struct CaptureBar: View {
                     Text(confirmTitle).lineLimit(1)
                 }
                 .frame(minWidth: 42, maxWidth: max(56, min(136, availableWidth - 460)))
-            }.primaryAction(session.mode.isMovie ? .red : Theme.accentFill)
+            }.primaryAction(session.mode.isMovie ? .red : Theme.accentFill, height: 26)
                 .help(confirmHelp)
                 .disabled(session.scope == .area && !session.hasArea && session.collected.isEmpty)
         }
@@ -1899,8 +1906,19 @@ struct CaptureBar: View {
         return tr(tool.rawValue) + "　" + tool.key.uppercased()
     }
 
-    static func annotateToggleSymbol(annotating: Bool) -> String {
-        annotating ? "chevron.down" : "chevron.up"
+    static func directToolGlyph(for tool: DrawingTool) -> ActionGlyph? {
+        switch tool {
+        case .pen: .pen
+        case .arrow: .arrow
+        case .rect: .rect
+        case .text: .text
+        case .mosaic: .mosaic
+        default: nil
+        }
+    }
+
+    static func annotateToggleGlyph(annotating: Bool) -> ActionGlyph {
+        annotating ? .chevronDown : .chevronUp
     }
 
     @ViewBuilder private var directAnnotationStrip: some View {
@@ -1936,13 +1954,22 @@ struct CaptureBar: View {
 
     private var annotateToggle: some View {
         CaptureBarExpandButton(
-            symbol: Self.annotateToggleSymbol(annotating: session.annotating),
+            glyph: Self.annotateToggleGlyph(annotating: session.annotating),
             title: session.annotating ? tr("收起标注工具　E") : tr("展开标注工具　E"),
             active: session.annotating,
             badge: !session.annotating && session.hasAnnotations
         ) {
             session.setAnnotating(!session.annotating)
         }
+    }
+
+    private static var darkAccentNSColor: NSColor {
+        guard let dark = NSAppearance(named: .darkAqua) else { return Theme.tint }
+        var resolved = Theme.tint
+        dark.performAsCurrentDrawingAppearance {
+            resolved = NSColor(cgColor: Theme.tint.cgColor) ?? Theme.tint
+        }
+        return resolved
     }
 
     private var modeSwitcher: some View {
@@ -1956,6 +1983,7 @@ struct CaptureBar: View {
             HStack(spacing: 0) {
                 modeSegment(
                     title: tr("长图"), symbol: session.shot.scroll?.symbol ?? ScrollAxis.down.symbol,
+                    glyph: .scrollCapture,
                     active: session.mode == .shot && session.shot.scroll != nil
                 ) {
                     session.selectCaptureMode(.shot, scroll: session.shot.scroll ?? .down)
@@ -1979,10 +2007,9 @@ struct CaptureBar: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Theme.accent)
-                            .frame(width: 22, height: 26)
+                        Image(nsImage: ActionGlyph.chevronDown.image(size: 10, strokeWidthRatio: 2.2 / 24.0, color: Self.darkAccentNSColor))
+                            .renderingMode(.original)
+                            .frame(width: 18, height: 22)
                             .contentShape(Rectangle())
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -2000,11 +2027,15 @@ struct CaptureBar: View {
         .background(Color.white.opacity(0.08), in: Capsule(style: .circular))
     }
 
-    private func modeSegment(title: String, symbol: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func modeSegment(title: String, symbol: String, glyph: ActionGlyph? = nil, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
                 if !compactBar {
-                    Image(systemName: symbol).font(.system(size: 11.5, weight: .medium))
+                    if let glyph {
+                        ActionGlyphView(glyph: glyph, size: 13.5, strokeWidthRatio: 2.0 / 24.0)
+                    } else {
+                        Image(systemName: symbol).font(.system(size: 11.5, weight: .medium))
+                    }
                 }
                 Text(title).font(.system(size: 12.5, weight: active ? .semibold : .medium)).lineLimit(1).fixedSize()
             }
@@ -2023,9 +2054,10 @@ struct CaptureBar: View {
     private var postScrollControl: some View {
         HStack(spacing: 0) {
             BarPillButton(
-                symbol: ScrollAxis.down.symbol,
+                glyph: .scrollCapture,
                 label: compactBar ? nil : tr("滚动长图"),
-                title: tr("滚动截图（向下）　L")
+                title: tr("滚动截图（向下）　L"),
+                trailingPadding: compactBar ? 0 : 3
             ) {
                 session.startScroll(.down)
             }
@@ -2033,10 +2065,9 @@ struct CaptureBar: View {
             Menu {
                 scrollDirectionItems
             } label: {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.76))
-                    .frame(width: 22, height: 26)
+                Image(nsImage: ActionGlyph.chevronDown.image(size: 10, strokeWidthRatio: 2.2 / 24.0, color: NSColor.white.withAlphaComponent(0.62)))
+                    .renderingMode(.original)
+                    .frame(width: compactBar ? 14 : 16, height: 26, alignment: .leading)
                     .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -2074,10 +2105,12 @@ struct CaptureBar: View {
                 captureOptions
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: session.reviewing ? "ellipsis.circle" : "slider.horizontal.3")
-                    .font(.system(size: 13, weight: .regular))
-                if !session.reviewing {
+            if session.reviewing {
+                CaptureBarMoreLabel(delay: session.delay)
+            } else {
+                HStack(spacing: 4) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 13, weight: .regular))
                     if session.mode.isMovie {
                         Text("\(session.mode == .gif ? settings.gifFPS : settings.videoFPS) fps")
                             .font(.system(size: 12, weight: .medium))
@@ -2085,13 +2118,17 @@ struct CaptureBar: View {
                         Text(session.shot.action.title)
                             .font(.system(size: 12, weight: .medium))
                     }
+                    if session.delay > 0 { Text(tr("%ld 秒", session.delay)).font(.system(size: 12, weight: .medium)) }
                 }
-                if session.delay > 0 { Text(tr("%ld 秒", session.delay)).font(.system(size: 12, weight: .medium)) }
+                .frame(minHeight: 26)
+                .contentShape(Rectangle())
             }
-            .frame(minWidth: session.reviewing ? 26 : nil, minHeight: 26)
-            .contentShape(Rectangle())
-        }.menuStyle(.borderlessButton).fixedSize().tint(Color.white.opacity(0.84))
-            .accessibilityLabel(optionsTitle).help(optionsTitle)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(session.reviewing ? .hidden : .visible)
+        .fixedSize()
+        .tint(Color.white.opacity(0.84))
+        .accessibilityLabel(optionsTitle).help(optionsTitle)
     }
 
     private var optionsTitle: String { session.reviewing ? tr("更多操作") : tr("捕捉选项与倒计时") }
@@ -2184,8 +2221,29 @@ private struct CaptureBarDivider: View {
     }
 }
 
+private struct CaptureBarMoreLabel: View {
+    let delay: Int
+    @ViewState private var hovered = false
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(nsImage: ActionGlyph.more.image(size: 15.5, strokeWidthRatio: 2.0 / 24.0, color: NSColor.white.withAlphaComponent(hovered ? 1.0 : 0.84)))
+                .renderingMode(.original)
+            if delay > 0 {
+                Text(tr("%ld 秒", delay)).font(.system(size: 12, weight: .medium))
+            }
+        }
+        .padding(.horizontal, delay > 0 ? 6 : 0)
+        .frame(minWidth: 26, minHeight: 26)
+        .foregroundStyle(Color.white.opacity(hovered ? 1.0 : 0.84))
+        .background(Color.white.opacity(hovered ? 0.10 : 0), in: Capsule(style: .circular))
+        .contentShape(Capsule(style: .circular))
+        .onHover { hovered = $0 }
+    }
+}
+
 private struct CaptureBarIconButton: View {
-    let symbol: String
+    var symbol: String = ""
     var glyph: ActionGlyph? = nil
     let title: String
     var active = false
@@ -2223,7 +2281,7 @@ private struct CaptureBarIconButton: View {
 }
 
 private struct CaptureBarExpandButton: View {
-    let symbol: String
+    let glyph: ActionGlyph
     let title: String
     let active: Bool
     let badge: Bool
@@ -2232,8 +2290,7 @@ private struct CaptureBarExpandButton: View {
 
     var body: some View {
         Button(action: perform) {
-            Image(systemName: symbol)
-                .font(.system(size: 10.5, weight: .semibold))
+            ActionGlyphView(glyph: glyph, size: 13.5, strokeWidthRatio: 2.1 / 24.0)
                 .frame(width: 22, height: 22)
                 .foregroundStyle(active ? Theme.accent : Color.white.opacity(hovered ? 1.0 : 0.86))
                 .background(
@@ -2266,8 +2323,8 @@ private struct DirectToolButton: View {
     var body: some View {
         Button(action: action) {
             Group {
-                if tool.symbol == "textformat" {
-                    Text("T").font(.system(size: 14, weight: .medium, design: .serif))
+                if let glyph = CaptureBar.directToolGlyph(for: tool) {
+                    ActionGlyphView(glyph: glyph, size: 15.5, strokeWidthRatio: 1.9 / 24.0)
                 } else {
                     Image(systemName: tool.symbol ?? "checkerboard.rectangle")
                         .font(.system(size: 13, weight: .regular))
