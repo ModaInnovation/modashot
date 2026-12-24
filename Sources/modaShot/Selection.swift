@@ -34,6 +34,11 @@ final class SelectionPanel: NSPanel {
     private var frozenImageView: NSView?
 
     override var canBecomeKey: Bool { true }
+    // 后台脚本拉起的应用会抢走键盘，Esc 和标注快捷键随之失效。面板不激活本应用，取回键盘不影响对方运行。
+    override func resignKey() {
+        super.resignKey()
+        selectionView?.session?.reclaimKeyboard()
+    }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if !(firstResponder is NSTextView), let view = selectionView,
             view.handleCommand(event) { return true }
@@ -683,6 +688,13 @@ final class SelectionSession: ObservableObject {
             panel.installPreview(frame(for: display))
             panel.setFrame(screen.frame, display: true)
             panels.append(panel)
+        }
+    }
+    // 等系统把键盘交出去之后再取回，立即取回会被随后的切换覆盖。
+    fileprivate func reclaimKeyboard() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !closed, !suspended, !freezing, NSApp.keyWindow == nil, NSApp.modalWindow == nil else { return }
+            active?.window?.makeKey()
         }
     }
     func show() {

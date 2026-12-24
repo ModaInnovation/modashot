@@ -120,6 +120,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private var selection: SelectionSession?
     let discarded = DiscardedCapture()
     private let displayCache = DisplayCaptureCache()
+    var screenLayout = Studio.currentScreenLayout()
     private var loading: Task<Void, Never>?
     private var countdown: NSPanel?
     private(set) var scanNotice: NSPanel?
@@ -1236,7 +1237,14 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
 }
 
 extension Studio {
-    @objc private func screensChanged() {
+    static func currentScreenLayout() -> Set<String> {
+        Set(NSScreen.screens.map { "\($0.displayID ?? 0) \($0.frame) \($0.backingScaleFactor)" })
+    }
+    // 任何应用启动或退出都会改变程序坞大小，系统同样发这个通知。显示器没变时不能打断截图。
+    @objc func screensChanged() {
+        let layout = Self.currentScreenLayout()
+        guard layout != screenLayout else { return }
+        screenLayout = layout
         displayCache.clear()
         displayCache.warm(settings: settings)
         if selection != nil { cancelCapture() }
