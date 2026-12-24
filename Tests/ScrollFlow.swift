@@ -100,6 +100,20 @@ struct ScrollFlowTests {
         #expect(dropped == 2 && !hold.available)
     }
 
+    @Test("A screen change notification without a display change leaves captures alone")
+    @MainActor func dockResizeKeepsCapture() throws {
+        let suite = "modaShot.screens." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let studio = Studio(defaults: defaults)
+        studio.discarded.keep(restore: {})
+        studio.screensChanged()
+        #expect(studio.discarded.available)
+        studio.screenLayout = ["unplugged"]
+        studio.screensChanged()
+        #expect(!studio.discarded.available && studio.screenLayout == Studio.currentScreenLayout())
+    }
+
     @Test("Scrolling captures land in the preview, keeping copy, save and direct annotation")
     func landing() {
         #expect(ScreenshotAction.clipboard.landingInPreview == .copyAndPreview)
