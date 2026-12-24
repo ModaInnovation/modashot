@@ -1643,7 +1643,7 @@ struct BarPillButton: View {
                 }
             }
             .padding(.horizontal, label == nil ? 0 : 9)
-            .frame(minWidth: 32, minHeight: 32)
+            .frame(minWidth: 30, minHeight: 30)
             .foregroundStyle(active ? Theme.accent : Color.white.opacity(0.92))
             .background(
                 active ? Theme.accent.opacity(0.22) : Color.white.opacity(hover ? 0.12 : 0),
@@ -1652,7 +1652,7 @@ struct BarPillButton: View {
                 Capsule().stroke(active ? Theme.accent.opacity(0.55) : .clear, lineWidth: 1))
             .overlay(alignment: .topTrailing) {
                 if badge {
-                    Circle().fill(Theme.accent).frame(width: 5, height: 5).offset(x: -4, y: 5)
+                    Circle().fill(Theme.accent).frame(width: 5, height: 5).offset(x: -4, y: 4)
                 }
             }
             .contentShape(Capsule())
@@ -1668,6 +1668,15 @@ struct BarPillButton: View {
 struct CaptureBarTrailing: Equatable {
     enum PrimaryKind: Equatable {
         case copy, save, edit, done
+
+        var symbol: String {
+            switch self {
+            case .copy: "square.on.square"
+            case .save: "square.and.arrow.down"
+            case .edit: "square.and.pencil"
+            case .done: "checkmark"
+            }
+        }
     }
     let showSaveIcon: Bool
     let showCopyIcon: Bool
@@ -1750,15 +1759,15 @@ struct CaptureBar: View {
 
     @ViewBuilder private var actionRow: some View {
         HStack(spacing: session.reviewing ? 4 : 7) {
-            ToolButton(symbol: "xmark", title: tr("取消　Esc"), size: 13) { session.cancel() }
+            ToolButton(symbol: "xmark", title: tr("取消　Esc"), size: 13, buttonSize: 30) { session.cancel() }
             if session.multiArea {
                 Separator()
                 if session.reviewing {
                     annotateToggle
-                    ToolButton(symbol: "rectangle.stack.badge.plus", title: tr("添加并继续框选　B")) { session.collect() }
+                    ToolButton(symbol: "rectangle.stack.badge.plus", title: tr("添加并继续框选　B"), size: 15, buttonSize: 30) { session.collect() }
                 } else {
                     Label(Shortcut.multiArea.title, systemImage: "rectangle.stack.badge.plus")
-                    ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销上个选区　⌘Z")) { session.removeLastRegion() }
+                    ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销上个选区　⌘Z"), size: 15, buttonSize: 30) { session.removeLastRegion() }
                         .disabled(session.collected.isEmpty)
                 }
             } else if session.shot.isPrivate {
@@ -1781,18 +1790,18 @@ struct CaptureBar: View {
                 overflowMenu
                 Separator()
                 if trailing.showSaveIcon {
-                    ToolButton(symbol: "square.and.arrow.down", title: tr("保存图片　⌘S"), size: 15) {
+                    ToolButton(symbol: "square.and.arrow.down", title: tr("保存图片　⌘S"), size: 15, buttonSize: 30) {
                         session.confirm(action: .file)
                     }
                 }
                 if trailing.showCopyIcon {
-                    ToolButton(symbol: "square.on.square", title: tr("复制图片　⌘C"), size: 15) {
+                    ToolButton(symbol: "square.on.square", title: tr("复制图片　⌘C"), size: 15, buttonSize: 30) {
                         session.confirm(action: .clipboard)
                     }
                 }
                 if trailing.showEditButton {
                     BarPillButton(
-                        symbol: "pencil",
+                        symbol: "square.and.pencil",
                         label: compactBar ? nil : tr("编辑"),
                         title: tr("在编辑器中打开")
                     ) { session.confirm(action: .annotate) }
@@ -1805,60 +1814,57 @@ struct CaptureBar: View {
                 scopes
                 Separator()
                 if session.mode == .video {
-                    ToolButton(symbol: settings.recordMic ? "mic.fill" : "mic.slash", title: tr("麦克风"), active: settings.recordMic) {
+                    ToolButton(symbol: settings.recordMic ? "mic.fill" : "mic.slash", title: tr("麦克风"), active: settings.recordMic, size: 15, buttonSize: 30) {
                         settings.recordMic.toggle()
                     }
                     ToolButton(
                         symbol: settings.recordSystemAudio ? "speaker.wave.2.fill" : "speaker.slash", title: tr("系统声音"),
-                        active: settings.recordSystemAudio
+                        active: settings.recordSystemAudio, size: 15, buttonSize: 30
                     ) { settings.recordSystemAudio.toggle() }
                 }
                 overflowMenu
             }
             Button { session.confirm() } label: {
-                Text(confirmTitle).lineLimit(1).frame(minWidth: 46, maxWidth: max(60, min(140, availableWidth - 460)))
+                HStack(spacing: 5) {
+                    if let symbol = confirmSymbol {
+                        Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+                    }
+                    Text(confirmTitle).lineLimit(1)
+                }
+                .frame(minWidth: 46, maxWidth: max(60, min(140, availableWidth - 460)))
             }.primaryAction(session.mode.isMovie ? .red : Theme.accentFill)
                 .help(confirmHelp)
                 .disabled(session.scope == .area && !session.hasArea && session.collected.isEmpty)
         }
     }
 
+    static func directAnnotationTools(compact: Bool) -> [DrawingTool] {
+        compact ? [.pen, .arrow, .rect] : [.pen, .arrow, .rect, .text, .mosaic]
+    }
+
+    static func directToolTooltip(for tool: DrawingTool, annotating: Bool) -> String {
+        if !annotating, SelectionView.directAnnotationTool(for: tool.key) != tool {
+            return tool == .pen ? tr("画笔（标注中 P）") : tr(tool.rawValue)
+        }
+        return tr(tool.rawValue) + "　" + tool.key.uppercased()
+    }
+
+    static func annotateToggleSymbol(annotating: Bool) -> String {
+        annotating ? "chevron.down.circle" : "chevron.up.circle"
+    }
+
     @ViewBuilder private var directAnnotationStrip: some View {
-        let quickTools: [DrawingTool] = compactBar ? [.arrow, .rect] : [.arrow, .rect, .text, .mosaic]
         HStack(spacing: 1) {
-            ForEach(quickTools, id: \.self) { tool in
-                directToolButton(tool)
+            ForEach(Self.directAnnotationTools(compact: compactBar), id: \.self) { tool in
+                DirectToolButton(
+                    tool: tool,
+                    isActive: session.annotating && session.inlineEditor?.tool == tool,
+                    title: Self.directToolTooltip(for: tool, annotating: session.annotating)
+                ) {
+                    session.setAnnotating(true, tool: tool)
+                }
             }
-            if !compactBar {
-                annotateToggle
-            }
-        }
-    }
-
-    private func directToolButton(_ tool: DrawingTool) -> some View {
-        let isActive = session.annotating && session.inlineEditor?.tool == tool
-        let title = tr(tool.rawValue) + "　" + tool.key.uppercased()
-        return Button {
-            session.setAnnotating(true, tool: tool)
-        } label: {
-            directToolIcon(tool)
-                .frame(width: 28, height: 30)
-                .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.92))
-                .background(isActive ? Theme.accentFill : .clear, in: Circle())
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .help(title)
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(isActive ? .isSelected : [])
-    }
-
-    @ViewBuilder private func directToolIcon(_ tool: DrawingTool) -> some View {
-        if tool.symbol == "textformat" {
-            Text("T").font(.system(size: 15, weight: .semibold, design: .serif))
-        } else {
-            Image(systemName: tool.symbol ?? "checkerboard.rectangle")
-                .font(.system(size: 13.5, weight: .medium))
+            annotateToggle
         }
     }
 
@@ -1880,7 +1886,7 @@ struct CaptureBar: View {
 
     private var annotateToggle: some View {
         BarPillButton(
-            symbol: "ellipsis.rectangle",
+            symbol: Self.annotateToggleSymbol(annotating: session.annotating),
             label: nil,
             title: session.annotating ? tr("收起标注工具　E") : tr("展开标注工具　E"),
             active: session.annotating,
@@ -1927,7 +1933,7 @@ struct CaptureBar: View {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Theme.accent)
-                            .frame(width: 26, height: 32)
+                            .frame(width: 26, height: 30)
                             .contentShape(Rectangle())
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -1981,7 +1987,7 @@ struct CaptureBar: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.82))
-                    .frame(width: 26, height: 32)
+                    .frame(width: 26, height: 30)
                     .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -2092,6 +2098,13 @@ struct CaptureBar: View {
             .controlSize(.large)
     }
 
+    private var confirmSymbol: String? {
+        guard session.reviewing, !session.multiArea, session.quickCommand == nil, !session.shot.isPrivate else {
+            return nil
+        }
+        return trailing.primaryKind.symbol
+    }
+
     private var confirmTitle: String {
         if session.multiArea { return tr("完成（%ld）", session.batchCount) }
         if let quick = session.quickCommand { return quick.title }
@@ -2107,5 +2120,38 @@ struct CaptureBar: View {
             return confirmTitle
         }
         return session.shot.action.title + "　↩"
+    }
+}
+
+private struct DirectToolButton: View {
+    let tool: DrawingTool
+    let isActive: Bool
+    let title: String
+    let action: () -> Void
+    @ViewState private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if tool.symbol == "textformat" {
+                    Text("T").font(.system(size: 15, weight: .semibold, design: .serif))
+                } else {
+                    Image(systemName: tool.symbol ?? "checkerboard.rectangle")
+                        .font(.system(size: 13.5, weight: .medium))
+                }
+            }
+            .frame(width: 28, height: 30)
+            .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.92))
+            .background(
+                isActive ? Theme.accentFill : Color.white.opacity(hovered ? 0.12 : 0),
+                in: Circle()
+            )
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .onHover { hovered = $0 }
     }
 }

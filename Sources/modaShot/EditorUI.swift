@@ -90,18 +90,33 @@ extension View {
 private struct FloatingActionStyle: ButtonStyle {
     let color: Color
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var hovered = false
+
     func makeBody(configuration: Configuration) -> some View {
+        let shape = Capsule()
         // 固定为文字的自然宽度，避免按钮换行，或撑到上限后挤掉同一行的其他文字。
-        configuration.label.font(.body.weight(.medium)).lineLimit(1).fixedSize().padding(.horizontal, 15).frame(height: 34)
-            .foregroundStyle(.white).contentShape(Capsule())
-            .background {
-                if #available(macOS 26, *) {
-                    Capsule().fill(color).glassEffect(.regular.tint(color).interactive(enabled), in: Capsule())
-                } else {
-                    Capsule().fill(color)
-                }
-            }
-            .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.45)
+        configuration.label
+            .font(.system(size: 12.5, weight: .semibold))
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .foregroundStyle(.white)
+            .background(color, in: shape)
+            .overlay(shape.strokeBorder(Color.white.opacity(0.20), lineWidth: 0.75))
+            .overlay(
+                shape.fill(
+                    configuration.isPressed
+                        ? Color.black.opacity(0.14)
+                        : (hovered && enabled ? Color.white.opacity(0.10) : .clear)
+                )
+            )
+            .contentShape(shape)
+            .opacity(enabled ? 1 : 0.45)
+            .onHover { hovered = $0 }
+            .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reduceMotion), value: hovered)
+            .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reduceMotion), value: configuration.isPressed)
     }
 }
 

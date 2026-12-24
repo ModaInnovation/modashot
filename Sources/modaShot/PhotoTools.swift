@@ -459,7 +459,7 @@ struct PinBar: View {
         button("square.on.square", tr("复制　⌘C")) { pin.copyImage() }
         button("square.and.arrow.down", tr("保存　⌘S")) { pin.saveImage() }
         button("text.viewfinder", tr("OCR 识别文字")) { pin.ocrText() }
-        button("pencil", tr("在编辑器中标注")) { pin.editInEditor() }
+        button("square.and.pencil", tr("在编辑器中标注")) { pin.editInEditor() }
     }
     @ViewBuilder private var zoom: some View {
         Divider().frame(height: 14).opacity(0.35)
@@ -472,12 +472,26 @@ struct PinBar: View {
     private var close: some View { button("xmark", tr("取消置顶")) { pin.close() } }
 
     private func button(_ symbol: String, _ title: String, action: @escaping () -> Void) -> some View {
+        PinBarButton(symbol: symbol, title: title, action: action)
+    }
+}
+
+private struct PinBarButton: View {
+    let symbol: String
+    let title: String
+    let action: () -> Void
+    @ViewState private var hovered = false
+
+    var body: some View {
         Button(action: action) {
             Image(systemName: symbol).font(.system(size: 12, weight: .medium))
-                .frame(width: 24, height: 24).contentShape(Circle())
+                .frame(width: 24, height: 24)
+                .background(Color.white.opacity(hovered ? 0.14 : 0), in: Circle())
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .help(title)
         .accessibilityLabel(title)
+        .onHover { hovered = $0 }
     }
 }

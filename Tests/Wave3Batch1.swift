@@ -266,4 +266,53 @@ struct Wave3Batch1Tests {
             #expect(!content.contains("NSAppearance(named: .aqua)"), "Found NSAppearance(named: .aqua) in \(file.lastPathComponent)")
         }
     }
+
+    @Test("CaptureBar shows direct Pen tool, keeps expand toggle on compact widths, and disambiguates symbols")
+    @MainActor func captureBarDirectPenAndCompactExpand() {
+        #expect(CaptureBar.directAnnotationTools(compact: false) == [.pen, .arrow, .rect, .text, .mosaic])
+        #expect(CaptureBar.directAnnotationTools(compact: true) == [.pen, .arrow, .rect])
+        #expect(CaptureBar.directToolTooltip(for: .pen, annotating: false) == tr("画笔（标注中 P）"))
+        #expect(CaptureBar.directToolTooltip(for: .pen, annotating: true) == tr("画笔") + "　P")
+        #expect(CaptureBar.directToolTooltip(for: .arrow, annotating: false) == tr("箭头") + "　A")
+        #expect(CaptureBar.annotateToggleSymbol(annotating: false) == "chevron.up.circle")
+        #expect(CaptureBar.annotateToggleSymbol(annotating: true) == "chevron.down.circle")
+    }
+
+    @Test("CaptureBar primary symbols and PreviewView Copy label collapse behave as specified")
+    @MainActor func captureBarPrimarySymbolsAndPreviewCopyCollapse() {
+        #expect(CaptureBarTrailing.PrimaryKind.copy.symbol == "square.on.square")
+        #expect(CaptureBarTrailing.PrimaryKind.save.symbol == "square.and.arrow.down")
+        #expect(CaptureBarTrailing.PrimaryKind.edit.symbol == "square.and.pencil")
+        #expect(CaptureBarTrailing.PrimaryKind.done.symbol == "checkmark")
+        #expect(PreviewView.showsCopyLabel(for: 264) == true)
+        #expect(PreviewView.showsCopyLabel(for: 190) == true)
+        #expect(PreviewView.showsCopyLabel(for: 189) == false)
+        #expect(PreviewView.showsCopyLabel(for: 120) == false)
+    }
+
+    @Test("Batch 1 localization strings exist and catalogs contain no duplicate keys")
+    @MainActor func batch1LocalizationAndNoDuplicateKeys() throws {
+        let suite = "modaShot.batch1.localization.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let locale = AppLocale(defaults: defaults)
+        locale.preference = .english
+        #expect(locale.string("画笔（标注中 P）") == "Pen (P while annotating)")
+        #expect(locale.string("已复制") == "Copied")
+        try Smoke.checkLanguage()
+
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        for rel in ["Resources/en.lproj/Localizable.strings", "Resources/zh-Hans.lproj/Localizable.strings"] {
+            let text = try String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)
+            var seen = Set<String>()
+            var duplicates: [String] = []
+            for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                guard line.hasPrefix("\""), let range = line.range(of: "\" = \"") else { continue }
+                let key = String(line[line.index(after: line.startIndex)..<range.lowerBound])
+                if !seen.insert(key).inserted { duplicates.append(key) }
+            }
+            #expect(duplicates.isEmpty, "Duplicate keys in \(rel): \(duplicates)")
+        }
+    }
 }
