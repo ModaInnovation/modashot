@@ -36,34 +36,82 @@ struct ScrollFlowTests {
         #expect(full.maxX > 1400 && full.intersects(ScrollOverlayLayout.screenRect(for: regions[5], on: screen)))
     }
 
-    @Test("Auto-scroll waits for the page, stops at the end, and reports pages it cannot move")
-    func autoScrollPacing() {
-        let origin = ContinuousClock.now
-        func at(_ ms: Int) -> ContinuousClock.Instant { origin + .milliseconds(ms) }
-        var pace = AutoScroll(from: 500, now: origin)
-        #expect(pace.next(position: 500, step: 100, now: at(0)) == .scroll)
-        #expect(pace.next(position: 500, step: 100, now: at(50)) == .wait)
-        #expect(pace.next(position: 540, step: 100, now: at(80)) == .wait)
-        #expect(pace.next(position: 600, step: 100, now: at(110)) == .scroll)
-        // 事件偶尔丢失时重发，不会永远等下去。
-        #expect(pace.next(position: 600, step: 100, now: at(270)) == .scroll)
-        #expect(pace.next(position: 700, step: 100, now: at(1900)) == .scroll)
-        // 到底后的回弹不算新内容。
-        #expect(pace.next(position: 690, step: 100, now: at(3000)) == .scroll)
-        #expect(pace.next(position: 700, step: 100, now: at(3950)) == .stop(moved: true))
-        var stuck = AutoScroll(from: 0, now: origin)
-        #expect(stuck.next(position: 0, step: 100, now: at(0)) == .scroll)
-        #expect(stuck.next(position: 0, step: 100, now: at(2100)) == .stop(moved: false))
-        for extent in [80.0, 300, 600, 1400] { #expect(AutoScroll.step(for: extent) <= max(16, extent * 0.2)) }
+    @Test("Speed zone normalizes Cocoa Y top-to-bottom and ramps quadratically past standby")
+    func speedZoneNormalizationAndCurve() {
+        let zone = CGRect(x: 100, y: 200, width: 148, height: 124)
+        #expect(AutoScroll.normalizedY(for: CGPoint(x: 174, y: zone.maxY), in: zone) == 0)
+        #expect(AutoScroll.normalizedY(for: CGPoint(x: 174, y: zone.minY), in: zone) == 1)
+        let mid = AutoScroll.normalizedY(for: CGPoint(x: 174, y: zone.midY), in: zone)
+        #expect(mid.map { abs($0 - 0.5) < 0.001 } == true)
+        #expect(AutoScroll.normalizedY(for: CGPoint(x: zone.minX - 1, y: zone.midY), in: zone) == nil)
+        #expect(AutoScroll.normalizedY(for: CGPoint(x: zone.midX, y: zone.maxY + 1), in: zone) == nil)
+
+        #expect(AutoScroll.speed(for: 0) == 0)
+        #expect(AutoScroll.speed(for: 0.139) == 0)
+        #expect(abs(AutoScroll.speed(for: 0.14) - 45) < 0.01)
+        let s1 = AutoScroll.speed(for: 0.35)
+        let s2 = AutoScroll.speed(for: 0.65)
+        let s3 = AutoScroll.speed(for: 1.0)
+        #expect(s1 > 45 && s2 > s1 && abs(s3 - 460) < 0.01)
     }
 
-    @Test("The pointer starts inside the region and clear of the control bar")
-    func autoScrollAnchor() {
-        let region = CGRect(x: 0, y: 0, width: 1440, height: 800)
-        #expect(AutoScroll.anchor(in: region, avoiding: .zero) == CGPoint(x: 720, y: 400))
-        let bar = CGRect(x: 440, y: 360, width: 560, height: 72)
-        let moved = AutoScroll.anchor(in: region, avoiding: bar)
-        #expect(region.contains(moved) && !bar.contains(moved))
+    @Test("Speed zone accumulates subpixel ticks, caps jumps, honors backpressure, and stalls cleanly")
+    func speedZoneDriverAndBackpressure() {
+        let origin = ContinuousClock.now
+        func at(_ ms: Int) -> ContinuousClock.Instant { origin + .milliseconds(ms) }
+        let zone = CGRect(x: 0, y: 0, width: 148, height: 124)
+        let standbyPoint = CGPoint(x: 74, y: zone.maxY - 124 * 0.08)
+        let slowPoint = CGPoint(x: 74, y: zone.maxY - 124 * 0.1401)
+        let fastPoint = CGPoint(x: 74, y: zone.minY)
+        let outside = CGPoint(x: 200, y: 60)
+
+        var auto = AutoScroll()
+        if case .standby = auto.tick(pointer: standbyPoint, in: zone, extent: 600, position: 0, backpressured: false, now: at(0)) {} else {
+            Issue.record("Expected standby inside top band")
+        }
+        var total = 0
+        for step in 0..<30 {
+            if case .scroll(let pts, _, _) = auto.tick(
+                pointer: slowPoint, in: zone, extent: 600, position: step * 2, backpressured: false, dt: 1.0 / 30.0, now: at(step * 33)) {
+                #expect(pts <= AutoScroll.maxTickStep(for: 600))
+                total += pts
+            } else {
+                Issue.record("Expected scroll tick")
+            }
+        }
+        #expect(abs(total - 45) <= 1)
+        for extent in [40.0, 200, 600, 1400] {
+            #expect(AutoScroll.maxTickStep(for: extent) == Int(min(24, max(4, (extent * 0.08).rounded()))))
+        }
+        if case .scroll(let fastPts, _, _) = auto.tick(
+            pointer: fastPoint, in: zone, extent: 80, position: 60, backpressured: false, dt: 1.0 / 30.0, now: at(1000)) {
+            #expect(fastPts <= AutoScroll.maxTickStep(for: 80))
+        } else {
+            Issue.record("Expected clamped fast tick")
+        }
+        #expect(auto.tick(pointer: outside, in: zone, extent: 600, position: 60, backpressured: false, now: at(1033)) == .idle)
+
+        if case .paused = auto.tick(pointer: fastPoint, in: zone, extent: 600, position: 60, backpressured: true, now: at(1100)) {} else {
+            Issue.record("Expected paused under backpressure")
+        }
+        // 背压期间不应触发到头判断。
+        if case .paused = auto.tick(pointer: fastPoint, in: zone, extent: 600, position: 60, backpressured: true, now: at(4000)) {} else {
+            Issue.record("Backpressure should reset stall clock")
+        }
+        _ = auto.tick(pointer: slowPoint, in: zone, extent: 600, position: 100, backpressured: false, now: at(4100))
+        _ = auto.tick(pointer: slowPoint, in: zone, extent: 600, position: 140, backpressured: false, now: at(4500))
+        if case .stalled(let moved, _) = auto.tick(pointer: slowPoint, in: zone, extent: 600, position: 140, backpressured: false, now: at(6600)) {
+            #expect(moved == true)
+        } else {
+            Issue.record("Expected stalled(moved: true)")
+        }
+        #expect(auto.tick(pointer: outside, in: zone, extent: 600, position: 140, backpressured: false, now: at(6650)) == .idle)
+        _ = auto.tick(pointer: slowPoint, in: zone, extent: 600, position: 140, backpressured: false, now: at(6700))
+        if case .stalled(let moved, _) = auto.tick(pointer: slowPoint, in: zone, extent: 600, position: 140, backpressured: false, now: at(8800)) {
+            #expect(moved == false)
+        } else {
+            Issue.record("Expected stalled(moved: false)")
+        }
     }
 
     @Test("Wheel deltas follow the capture direction")
@@ -74,15 +122,21 @@ struct ScrollFlowTests {
         #expect(AutoScroll.wheel(.left, points: 90) == (0, 90))
     }
 
-    @Test("The floating auto-scroll button avoids the pointer, the bar and small areas")
-    func autoButtonPlacement() {
+    @Test("Speed zone places stably inside region, avoids obstacles, shrinks on compact areas, and hides on tiny areas")
+    func speedZonePlacement() {
         let region = CGRect(x: 100, y: 100, width: 800, height: 600)
-        let size = CGSize(width: 150, height: 44)
-        #expect(AutoScroll.button(size, in: region, avoiding: [.zero], pointer: .zero) == CGPoint(x: 425, y: 124))
-        let top = CGPoint(x: 425, y: 632)
-        #expect(AutoScroll.button(size, in: region, avoiding: [], pointer: CGPoint(x: 500, y: 140)) == top)
-        #expect(AutoScroll.button(size, in: region, avoiding: [CGRect(x: 300, y: 110, width: 400, height: 60)], pointer: .zero) == top)
-        #expect(AutoScroll.button(size, in: CGRect(x: 0, y: 0, width: 160, height: 600), avoiding: [], pointer: .zero) == nil)
+        let standard = ScrollOverlayLayout.speedZoneFrame(in: region, avoiding: [.zero])
+        #expect(standard == CGRect(x: 426, y: 122, width: 148, height: 124))
+        // 避开底部的控制条和预览面板。
+        let bottomBar = CGRect(x: 200, y: 110, width: 600, height: 140)
+        let moved = ScrollOverlayLayout.speedZoneFrame(in: region, avoiding: [bottomBar])
+        #expect(moved.map { region.contains($0) && !$0.intersects(bottomBar) } == true)
+        // 紧凑选区缩小为 124x96。
+        let compact = ScrollOverlayLayout.speedZoneFrame(in: CGRect(x: 0, y: 0, width: 220, height: 180), avoiding: [])
+        #expect(compact?.size == ScrollOverlayLayout.compactSpeedZoneSize)
+        // 过小选区自动隐藏。
+        #expect(ScrollOverlayLayout.speedZoneFrame(in: CGRect(x: 0, y: 0, width: 179, height: 240), avoiding: []) == nil)
+        #expect(ScrollOverlayLayout.speedZoneFrame(in: CGRect(x: 0, y: 0, width: 240, height: 139), avoiding: []) == nil)
     }
 
     @Test("Discarded captures can be restored once, and are dropped when replaced or expired")
@@ -154,7 +208,7 @@ struct ScrollFlowTests {
         #expect(tall.tiles.count == 4)
     }
 
-    @Test("Scroll flow strings exist in the English catalog")
+    @Test("Scroll flow strings exist in the English catalog and axis SF Symbols resolve")
     func localization() throws {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Resources/en.lproj/Localizable.strings")
@@ -162,8 +216,14 @@ struct ScrollFlowTests {
         for key in [
             "单击窗口或拖动框选，松手开始　⇧ 先调整　Esc 取消", "单击开始长图　拖动框选", "自动滚动", "停止自动滚动",
             "自动滚动，可随时停止", "请先在系统设置中允许辅助功能", "已允许，可以开始自动滚动", "已滚到头 · ↩ 完成",
-            "这里无法自动滚动，请手动滚动", "指针移出选区，已停止自动滚动", "指针移出选区即停止", "停留或点按开始自动滚动",
-            "已放弃截图", "恢复", "恢复放弃的截图",
+            "这里无法自动滚动，请手动滚动", "已放弃截图", "恢复", "恢复放弃的截图",
+            "点按开启自动滚动", "需要辅助功能权限", "上慢下快 · 移出即停", "自动滚动中",
+            "隐藏自动滚动区", "显示自动滚动区", "自动滚动速度控制区", "已滚到头", "请手动滚动", "已暂停",
         ] { #expect(table[key]?.isEmpty == false, "缺少英文：\(key)") }
+        for axis in ScrollAxis.allCases {
+            for symbol in [axis.symbol, axis.chevronSymbol, axis.circleSymbol] {
+                #expect(NSImage(systemSymbolName: symbol, accessibilityDescription: nil) != nil, "Missing SF Symbol: \(symbol)")
+            }
+        }
     }
 }

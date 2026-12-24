@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import ModaDesign
 import ModaPermissions
 import ScreenCaptureKit
 import SwiftUI
@@ -12,6 +13,8 @@ enum ScrollAxis: String, CaseIterable, Codable {
     var horizontal: Bool { self == .right || self == .left }
     var backward: Bool { self == .up || self == .left }
     var symbol: String { "arrow." + String(describing: self) + ".to.line" }
+    var chevronSymbol: String { "chevron." + String(describing: self) }
+    var circleSymbol: String { "arrow." + String(describing: self) + ".circle" }
     var opposite: Self {
         switch self {
         case .down: .up
@@ -76,16 +79,44 @@ struct StripSamples {
     private func value(_ line: Int, _ lane: Int) -> Int { Int(bytes[line * Self.lanes + lane]) }
     private func edge(_ line: Int, _ lane: Int) -> Int { Int(contrast[line * Self.lanes + lane]) }
 
+    enum ShiftResult: Equatable {
+        case moved(Int)
+        case still
+        case ambiguous
+        case unmatched
+    }
+    enum PreferredDirection { case ahead, behind }
+    private enum SearchOutcome {
+        case matched(shift: Int, score: Double)
+        case ambiguous
+        case unmatched
+    }
+
     // 两帧间原样不动、且带内容的首尾行数，即固定的顶栏和底栏。
+    // 跳过右侧滚动条列，并对半透明毛玻璃顶栏的轻微亮度漂移留出容差。
     private func fixedBars(_ next: StripSamples) -> (head: Int, tail: Int) {
+        let innerCount = Self.inner.count
         func count(_ line: (Int) -> Int) -> Int {
             var count = 0
             var detailed = false
             while count < length * 2 / 5 {
                 let row = line(count)
-                guard (0..<Self.lanes).allSatisfy({ abs(value(row, $0) - next.value(row, $0)) < 4 }) else { break }
+                var same = 0
+                var edgeCount = 0
+                var sameEdge = 0
+                for lane in Self.inner {
+                    let unchanged = abs(value(row, lane) - next.value(row, lane)) < 6
+                    if unchanged { same += 1 }
+                    if abs(edge(row, lane)) >= 6 || abs(next.edge(row, lane)) >= 6 {
+                        edgeCount += 1
+                        if unchanged { sameEdge += 1 }
+                    }
+                }
+                guard same * 100 >= innerCount * 94,
+                    edgeCount == 0 || sameEdge * 100 >= edgeCount * 85
+                else { break }
                 if count > 0, !detailed {
-                    detailed = (0..<Self.lanes).contains { abs(value(row, $0) - value(line(count - 1), $0)) >= 6 }
+                    detailed = Self.inner.contains { abs(value(row, $0) - value(line(count - 1), $0)) >= 6 }
                 }
                 count += 1
             }
@@ -97,9 +128,10 @@ struct StripSamples {
 
     // 固定的侧栏、顶栏和底栏不随内容移动，参与比对会拉低真实位移的得分，先剔除。
     private func scrollingArea(_ next: StripSamples, bars: (head: Int, tail: Int)) -> (lanes: [Int], lines: Range<Int>) {
-        // 半透明顶栏会随内容变色，仍按原比例留出边缘。
+        // 半透明顶栏会随内容变色，仍按原比例留出边缘；短选区不再过度裁切。
         let margin = max(2, length / 12)
-        let lines = max(margin, bars.head)..<(length - max(margin, bars.tail))
+        let trimmed = max(margin, bars.head)..<(length - max(margin, bars.tail))
+        let lines = trimmed.count >= 32 ? trimmed : bars.head..<(length - bars.tail)
         var moved = [Int32](repeating: 0, count: Self.lanes)
         bytes.withUnsafeBufferPointer { a in
             next.bytes.withUnsafeBufferPointer { b in
@@ -133,31 +165,42 @@ struct StripSamples {
         return still * 2 > total
     }
 
-    // 返回 next 相对当前帧的位移，内容向下或向右推进为正。无法确认时返回空。
-    func shift(to next: StripSamples, tolerance: Double = matchTolerance) -> Int? {
-        guard length == next.length, length >= 48 else { return nil }
-        if bytes == next.bytes { return 0 }
+    // 返回 next 相对当前帧的位移，内容向下或向右推进为正。
+    func shift(
+        to next: StripSamples, tolerance: Double = matchTolerance, preferred: PreferredDirection? = nil
+    ) -> ShiftResult {
+        guard length == next.length, length >= 48 else { return .unmatched }
+        if bytes == next.bytes { return .still }
         let bars = fixedBars(next)
         // 上下大半画面原样不动，是中间弹出了内容，不是滚动。
-        if (bars.head + bars.tail) * 5 >= length * 3 { return 0 }
+        if (bars.head + bars.tail) * 4 >= length * 3 || length - bars.head - bars.tail < 48 { return .still }
         let area = scrollingArea(next, bars: bars)
         guard !area.lanes.isEmpty else {
             // 变化只在首尾边缘或滚动条上。
             let touched = Self.inner.filter { lane in
                 (0..<length).contains { abs(value($0, lane) - next.value($0, lane)) >= 6 }
             }
-            return touched.isEmpty || mostlyStill(next, touched, 0..<length) ? 0 : nil
+            if touched.isEmpty || mostlyStill(next, touched, 0..<length) { return .still }
+            return detailed.count < 12 || next.detailed.count < 12 ? .ambiguous : .unmatched
         }
         let ahead = Self.search(self, next, lanes: area.lanes, lines: area.lines, tolerance: tolerance)
         let behind = Self.search(next, self, lanes: area.lanes, lines: area.lines, tolerance: tolerance)
         switch (ahead, behind) {
-        case let (a?, b?):
-            guard abs(a.score - b.score) > 0.01 else { return nil }
-            return a.score < b.score ? a.shift : -b.shift
-        case let (a?, nil): return a.shift
-        case let (nil, b?): return -b.shift
-        // 找不到可靠位移时，再看是不是静止画面上的局部变化。
-        case (nil, nil): return mostlyStill(next, area.lanes, area.lines) ? 0 : nil
+        case let (.matched(aShift, aScore), .matched(bShift, bScore)):
+            if preferred == .ahead { return bScore + 0.03 < aScore ? .moved(-bShift) : .moved(aShift) }
+            if preferred == .behind { return aScore + 0.03 < bScore ? .moved(aShift) : .moved(-bShift) }
+            guard abs(aScore - bScore) > 0.01 else { return .ambiguous }
+            return aScore < bScore ? .moved(aShift) : .moved(-bShift)
+        case let (.matched(aShift, _), .ambiguous):
+            return preferred == .behind ? .ambiguous : .moved(aShift)
+        case let (.ambiguous, .matched(bShift, _)):
+            return preferred == .ahead ? .ambiguous : .moved(-bShift)
+        case let (.matched(aShift, _), .unmatched): return .moved(aShift)
+        case let (.unmatched, .matched(bShift, _)): return .moved(-bShift)
+        case (.ambiguous, _), (_, .ambiguous):
+            return mostlyStill(next, area.lanes, area.lines) ? .still : .ambiguous
+        case (.unmatched, .unmatched):
+            return mostlyStill(next, area.lanes, area.lines) ? .still : .unmatched
         }
     }
 
@@ -272,12 +315,29 @@ struct StripSamples {
         return detail > count * 2 ? Double(sum) / Double(detail) : 10000
     }
 
+    private static func detailCount(_ rows: [Int], in range: Range<Int>) -> Int {
+        func index(_ bound: Int) -> Int {
+            var low = 0
+            var high = rows.count
+            while low < high {
+                let middle = (low + high) / 2
+                if rows[middle] < bound { low = middle + 1 } else { high = middle }
+            }
+            return low
+        }
+        return max(0, index(range.upperBound) - index(range.lowerBound))
+    }
+
     private static func search(
         _ first: StripSamples, _ second: StripSamples, lanes: [Int], lines: Range<Int>, tolerance: Double
-    ) -> (shift: Int, score: Double)? {
+    ) -> SearchOutcome {
+        // 大段留白或低细节区域暂时保持，不误报断开。
+        guard detailCount(first.detailed, in: lines) >= 12,
+            detailCount(second.detailed, in: lines) >= 12
+        else { return .ambiguous }
         // 保留足够的重叠区域，避免重复内容在大位移下被误判为有效接缝。
         let maxShift = min(first.length * 7 / 10, lines.count - max(24, first.length / 8))
-        guard maxShift >= 1 else { return nil }
+        guard maxShift >= 1 else { return .unmatched }
         func thin(_ count: Int) -> (Grid, Grid) {
             let stride = max(1, lanes.count / count)
             let some = lanes.enumerated().filter { $0.offset % stride == 0 }.map(\.element)
@@ -293,13 +353,13 @@ struct StripSamples {
         }
         let coarse = thin(14)
         let costs = (0...maxShift).map { shift in
-            shift == 0 ? Double.infinity : score(first, second, shift, grids: coarse, lines: lines, probes: 32)
+            shift == 0 ? Double.infinity : score(first, second, shift, grids: coarse, lines: lines, probes: 48)
         }
         // 表格每隔一行就有一个相似位置，粗搜选出的局部最低点都要逐级复核，不能只看前几名。
         let valleys = (1...maxShift).filter { shift in
-            costs[shift] < 0.8 && costs[shift] <= costs[shift - 1] && (shift == maxShift || costs[shift] <= costs[shift + 1])
+            costs[shift] < 0.9 && costs[shift] <= costs[shift - 1] && (shift == maxShift || costs[shift] <= costs[shift + 1])
         }.sorted { costs[$0] < costs[$1] }.prefix(48)
-        guard !valleys.isEmpty else { return nil }
+        guard !valleys.isEmpty else { return .unmatched }
         let medium = thin(36)
         let finalists = valleys.map { refine($0, 2, medium, 80) }.sorted { $0.score < $1.score }
         var best = (shift: 0, score: Double.infinity)
@@ -312,9 +372,10 @@ struct StripSamples {
             let local = refine(finalist.shift, 1, full, 300)
             if local.score < best.score { (best, runnerUp) = (local, best.score) } else { runnerUp = min(runnerUp, local.score) }
         }
-        // 重复的空白、表格线等可能产生多个相同偏移，等待更有辨识度的下一帧。
-        guard best.score < tolerance, runnerUp > best.score + 0.01 else { return nil }
-        return best
+        guard best.score < tolerance else { return .unmatched }
+        // 重复的空白、聊天行或表格线可能产生多个相同偏移，安静等待更有辨识度的下一帧。
+        guard runnerUp > best.score + 0.01 else { return .ambiguous }
+        return .matched(shift: best.shift, score: best.score)
     }
 }
 
@@ -322,6 +383,8 @@ struct StripSamples {
 actor ScrollMosaic {
     private struct Step {
         let frame: ScrollPixels
+        let sample: StripSamples
+        let offset: Int
         let start: Int
         var shift: Int
         // 沿拼接方向，前端与末端固定栏的长度。
@@ -343,6 +406,8 @@ actor ScrollMosaic {
     static let glimpseCross = 320
     enum Tracking: Equatable {
         case aligned
+        // 重复行或大段留白暂时无法区分偏移，安静保持当前状态，不提示往回滚。
+        case hold
         // 与已截内容失去重叠，附带能接回去的滚动方向。还没识别出方向时为空。
         case lost(ScrollAxis?)
     }
@@ -351,6 +416,8 @@ actor ScrollMosaic {
     // exact 为假时来自采集流，颜色略有偏差，只用来推算位移。
     private var cursor: (frame: ScrollPixels, sample: StripSamples, position: Int, exact: Bool)?
     private var movedForward: Bool?
+    private var isLost = false
+    private var anchors: [(sample: StripSamples, offset: Int)] = []
     private var movingCross: [Bool] = []
     private var lastProfile: [UInt8]?
     private var fixedLanes = Array(repeating: false, count: StripSamples.lanes)
@@ -437,21 +504,26 @@ actor ScrollMosaic {
         guard cut > step.start else { throw ShotError(tr("无法拼接图片。")) }
         return cut
     }
-    private func shift(from first: StripSamples, to second: StripSamples) -> Int? {
-        first.shift(to: second).map { axis.backward ? -$0 : $0 }
+    private func shift(from first: StripSamples, to second: StripSamples, preferForward: Bool) -> StripSamples.ShiftResult {
+        let preferred: StripSamples.PreferredDirection? = preferForward ? (axis.backward ? .behind : .ahead) : nil
+        let result = first.shift(to: second, preferred: preferred)
+        if case .moved(let delta) = result { return .moved(axis.backward ? -delta : delta) }
+        return result
     }
     private func begin(_ frame: ScrollPixels, _ sample: StripSamples) throws {
         try open(frame)
         last = frame
         previous = sample
         cursor = (frame, sample, 0, true)
+        isLost = false
+        anchors = []
         movingCross = Array(repeating: false, count: cross(frame))
     }
     private func commit(_ frame: ScrollPixels, _ sample: StripSamples, shift: Int) throws {
         guard let last, let previous else { return }
         try validate(length + shift)
         let motion = previous.motion(to: sample, shift: axis.backward ? -shift : shift)
-        let step = Step(frame: last, start: start, shift: shift,
+        let step = Step(frame: last, sample: previous, offset: offset, start: start, shift: shift,
             lead: axis.backward ? motion.tail : motion.head, trail: axis.backward ? motion.head : motion.tail)
         let cut = try seam(step, extent: sample.length)
         try markMovement(from: last, to: frame)
@@ -459,6 +531,8 @@ actor ScrollMosaic {
         let bytes = max(1, last.rowBytes * last.height)
         let capacity = max(1, min(8, 32_000_000 / bytes))
         if steps.count > capacity { steps.removeFirst(steps.count - capacity) }
+        anchors.append((previous, offset))
+        if anchors.count > 3 { anchors.removeFirst(anchors.count - 3) }
         // 预览里还没落块的部分可能已盖住末端，连同上一帧的尾部一起重画。
         sketch(last, start..<cut, at: offset)
         joins += 1
@@ -471,34 +545,100 @@ actor ScrollMosaic {
         bars = (motion.head, motion.tail)
         for lane in fixedLanes.indices where motion.fixedLanes[lane] { fixedLanes[lane] = true }
     }
-    // 截图较慢，突然快速滚动时可能已失去重叠。这时沿途中的采集流画面逐段推算位移，再接上截图。
-    func track(_ image: CGImage, through bridge: [CVPixelBuffer] = []) throws -> Tracking {
+    // 截图较慢，突然快速滚动时可能已失去重叠。先探测采集流链路是否真的能接回精确帧，再原子提交。
+    func track(_ image: CGImage, through bridge: [CVPixelBuffer] = [], recovering: Bool = false) throws -> Tracking {
         guard let frame = ScrollPixels(image) else { throw ShotError(tr("无法分析截图。")) }
-        let result = try track(frame)
-        guard result != .aligned, !bridge.isEmpty else { return result }
-        for buffer in bridge { if let step = ScrollPixels(buffer) { _ = try track(step, exact: false) } }
-        return try track(frame)
+        let direct = try track(frame, recovering: recovering)
+        guard case .lost = direct, !bridge.isEmpty, let last, let initialCursor = cursor else { return direct }
+        let frameSample = try StripSamples(frame, horizontal: horizontal)
+        var probeSample = initialCursor.sample
+        var probeForward = movedForward
+        var chain: [ScrollPixels] = []
+        var connected = false
+        for buffer in bridge {
+            guard let step = ScrollPixels(buffer), step.width == last.width, step.height == last.height else { continue }
+            let sample = try StripSamples(step, horizontal: horizontal)
+            guard case .moved(let moved) = shift(
+                from: probeSample, to: sample, preferForward: offset > 0 && probeForward == true)
+            else { continue }
+            probeSample = sample
+            probeForward = moved > 0
+            chain.append(step)
+            switch shift(from: probeSample, to: frameSample, preferForward: offset > 0 && probeForward == true) {
+            case .moved, .still:
+                connected = true
+            default:
+                continue
+            }
+            if connected { break }
+        }
+        guard connected else { return direct }
+        let savedCursor = cursor
+        let savedForward = movedForward
+        let savedLost = isLost
+        for step in chain { _ = try track(step, exact: false) }
+        let finalResult = try track(frame, exact: true, recovering: recovering)
+        if finalResult != .aligned {
+            cursor = savedCursor
+            movedForward = savedForward
+            isLost = savedLost
+            return direct
+        }
+        return finalResult
     }
     // 连续跟踪画面位置。往回看不会报错，超出末端四分之一屏才落一块，避免产生大量细碎接缝。
-    func track(_ frame: ScrollPixels, exact: Bool = true) throws -> Tracking {
+    func track(_ frame: ScrollPixels, exact: Bool = true, recovering: Bool = false) throws -> Tracking {
         var sample = try StripSamples(frame, horizontal: horizontal)
         guard let last, let previous, let current = cursor else {
             try begin(frame, sample)
             return .aligned
         }
         guard frame.width == last.width, frame.height == last.height else { return .lost(nil) }
+        var resolved: Int?
+        switch shift(from: current.sample, to: sample, preferForward: offset > 0 && movedForward == true) {
+        case .moved(let moved):
+            resolved = current.position + moved
+            movedForward = moved > 0
+        case .still:
+            resolved = current.position
+        case .ambiguous:
+            return .hold
+        case .unmatched:
+            break
+        }
+        if resolved == nil, current.position != offset {
+            switch shift(from: previous, to: sample, preferForward: false) {
+            case .moved(let moved): resolved = offset + moved
+            case .still: resolved = offset
+            case .ambiguous: return .hold
+            case .unmatched: break
+            }
+        }
+        if resolved == nil, recovering || isLost {
+            for anchor in anchors.reversed() {
+                switch shift(from: anchor.sample, to: sample, preferForward: false) {
+                case .moved(let moved) where anchor.offset + moved >= 0:
+                    resolved = anchor.offset + moved
+                    if let target = resolved, target != current.position { movedForward = target > current.position }
+                case .still:
+                    resolved = anchor.offset
+                default:
+                    continue
+                }
+                if resolved != nil { break }
+            }
+        }
         var position: Int
-        if let moved = shift(from: current.sample, to: sample) {
-            position = current.position + moved
-            if moved != 0 { movedForward = moved > 0 }
-        } else if current.position != offset, let moved = shift(from: previous, to: sample) {
-            position = offset + moved
+        if let resolved {
+            position = resolved
         } else if offset == 0, let turned = try turn(from: last, to: frame) {
             (sample, position) = turned
             movedForward = true
         } else {
+            isLost = true
             return .lost(movedForward.map { $0 ? axis.opposite : axis })
         }
+        isLost = false
         // 第一块落定前方向仍可变，跟随用户实际滚动的方向。
         if offset == 0 && position < 0 {
             axis = axis.opposite
@@ -519,11 +659,13 @@ actor ScrollMosaic {
     private func turn(from first: ScrollPixels, to second: ScrollPixels) throws -> (StripSamples, Int)? {
         let before = try StripSamples(first, horizontal: !horizontal)
         let after = try StripSamples(second, horizontal: !horizontal)
-        guard let moved = before.shift(to: after, tolerance: 0.12), moved != 0 else { return nil }
+        guard case .moved(let moved) = before.shift(to: after, tolerance: 0.12), moved != 0 else { return nil }
         axis = horizontal ? (moved > 0 ? .down : .up) : (moved > 0 ? .right : .left)
         try open(first)
         previous = before
         cursor = (first, before, 0, true)
+        isLost = false
+        anchors.removeAll()
         lastProfile = nil
         movingCross = Array(repeating: false, count: cross(first))
         fixedLanes = Array(repeating: false, count: StripSamples.lanes)
@@ -535,7 +677,8 @@ actor ScrollMosaic {
         guard let previous, let cursor, cursor.position > offset else { return }
         var amount = cursor.position - offset
         // 直接比对末端帧可以消除逐帧累计误差。结果相差较大时说明内容重复，以连续跟踪为准。
-        if let direct = shift(from: previous, to: cursor.sample), abs(direct - amount) <= 3, direct > 0 { amount = direct }
+        if case .moved(let direct) = shift(from: previous, to: cursor.sample, preferForward: false),
+            abs(direct - amount) <= 3, direct > 0 { amount = direct }
         try commit(cursor.frame, cursor.sample, shift: amount)
     }
 
@@ -592,15 +735,17 @@ actor ScrollMosaic {
     func undo() throws -> Int {
         try? settle()
         guard let step = steps.last else { return length }
-        let sample = try StripSamples(step.frame, horizontal: horizontal)
+        let sample = step.sample
         steps.removeLast()
         joins -= 1
         offset -= step.shift
+        anchors.removeAll { $0.offset >= offset }
         start = step.start
         place(step.frame, start..<sample.length, at: offset)
         last = step.frame
         previous = sample
         cursor = (step.frame, sample, offset, true)
+        isLost = false
         lastProfile = nil
         movedForward = true
         return length
@@ -669,6 +814,8 @@ actor ScrollMosaic {
             joins = 0
         }
         steps.removeAll()
+        anchors.removeAll()
+        isLost = false
         guard let last, let canvas else { throw ShotError(tr("没有可用的截图。")) }
         let content = try contentRange()
         var box = rect(0, length, extent: limit, cross: cross(last))
@@ -754,6 +901,34 @@ enum ScrollOverlayLayout {
 
 extension ScrollOverlayLayout {
     static let previewCross: CGFloat = 160
+    static let speedZoneSize = CGSize(width: 148, height: 124)
+    static let compactSpeedZoneSize = CGSize(width: 124, height: 96)
+
+    // 速度区固定放在选区内侧下部中央，避开控制条与预览；停下时不随光标位置跳边。
+    static func speedZoneFrame(in region: CGRect, avoiding taken: [CGRect]) -> CGRect? {
+        guard region.width >= 180, region.height >= 140 else { return nil }
+        let sizes = region.width >= 260 && region.height >= 220
+            ? [speedZoneSize, compactSpeedZoneSize]
+            : [compactSpeedZoneSize]
+        let margin: CGFloat = region.height >= 220 ? 22 : 14
+        let obstacles = taken.filter { !$0.isEmpty }
+        for size in sizes {
+            let candidates = [
+                CGPoint(x: region.midX - size.width / 2, y: region.minY + margin),
+                CGPoint(x: region.midX - size.width / 2, y: region.midY - size.height / 2),
+                CGPoint(x: region.midX - size.width / 2, y: region.maxY - margin - size.height),
+                CGPoint(x: region.minX + 16, y: region.minY + margin),
+                CGPoint(x: region.maxX - 16 - size.width, y: region.minY + margin),
+                CGPoint(x: region.minX + 16, y: region.midY - size.height / 2),
+                CGPoint(x: region.maxX - 16 - size.width, y: region.midY - size.height / 2),
+            ]
+            for origin in candidates {
+                let frame = CGRect(origin: CGPoint(x: origin.x.rounded(), y: origin.y.rounded()), size: size)
+                if region.contains(frame), !obstacles.contains(where: { $0.intersects(frame) }) { return frame }
+            }
+        }
+        return nil
+    }
 
     // 实时长图放在选区旁边。纵向滚动放左右，横向滚动放上下，屏幕放不下时贴在选区内侧，鼠标事件照常穿透。
     static func previewFrame(
@@ -835,56 +1010,97 @@ private final class ScrollRegionBorderView: NSView {
     }
 }
 
-// 自动滚动由画面反馈推进：上一步基本到位才发下一步，页面卡顿时不会越积越多，滚不动就停。
+// CleanShot X 风格的穿透式速度区：顶部待机，越往下越快，移出即停，不瞬移指针。
 struct AutoScroll {
-    enum Step: Equatable { case scroll, wait, stop(moved: Bool) }
-    static let dwell = Duration.milliseconds(350)
-    static let retry = Duration.milliseconds(150)
-    // 给懒加载留出时间，超过仍没有新内容才算到头。
+    enum TickResult: Equatable {
+        case idle
+        case paused(normalizedY: Double)
+        case standby(normalizedY: Double)
+        case scroll(points: Int, normalizedY: Double, speed: Double)
+        case stalled(moved: Bool, normalizedY: Double)
+    }
+    static let tickHz: Double = 30
+    static let tickInterval = Duration.milliseconds(33)
+    static let standbyBand: Double = 0.14
+    static let minSpeed: Double = 45
+    static let maxSpeed: Double = 460
+    // 给懒加载留出时间，持续推进超过仍没有新内容才算到头。
     static let patience = Duration.seconds(2)
-    private var target = 0
+
+    private var residual: Double = 0
     private var furthest = 0
     private var moved = false
-    private var lastMove = ContinuousClock.now
-    private var lastPost: ContinuousClock.Instant?
+    private var lastMove: ContinuousClock.Instant?
+    private var stalled: Bool?
 
-    init(from position: Int = 0, now: ContinuousClock.Instant = .now) {
-        target = position
+    mutating func reset(position: Int = 0) {
+        residual = 0
         furthest = position
-        lastMove = now
+        moved = false
+        lastMove = nil
+        stalled = nil
     }
 
-    mutating func next(position: Int, step: Int, now: ContinuousClock.Instant = .now) -> Step {
-        if position > furthest {
+    // Cocoa 屏幕坐标 maxY 在顶部、minY 在底部；归一化为顶部 t = 0、底部 t = 1。
+    static func normalizedY(for pointer: CGPoint, in frame: CGRect) -> Double? {
+        guard frame.height > 0,
+            pointer.x >= frame.minX, pointer.x <= frame.maxX,
+            pointer.y >= frame.minY, pointer.y <= frame.maxY
+        else { return nil }
+        return min(max(Double((frame.maxY - pointer.y) / frame.height), 0), 1)
+    }
+
+    static func speed(for t: Double) -> Double {
+        let clamped = min(max(t, 0), 1)
+        guard clamped >= standbyBand else { return 0 }
+        let u = (clamped - standbyBand) / (1 - standbyBand)
+        return minSpeed + (maxSpeed - minSpeed) * u * u
+    }
+
+    static func maxTickStep(for extent: CGFloat) -> Int {
+        Int(min(24, max(4, (extent * 0.08).rounded())))
+    }
+
+    mutating func tick(
+        pointer: CGPoint, in zoneFrame: CGRect, extent: CGFloat, position: Int,
+        backpressured: Bool, dt: Double = 1.0 / tickHz, now: ContinuousClock.Instant = .now
+    ) -> TickResult {
+        guard let t = Self.normalizedY(for: pointer, in: zoneFrame) else {
+            reset(position: position)
+            return .idle
+        }
+        if backpressured {
+            residual = 0
+            if lastMove != nil { lastMove = now }
+            return .paused(normalizedY: t)
+        }
+        let rate = Self.speed(for: t)
+        guard rate > 0 else {
+            residual = 0
+            lastMove = nil
+            return .standby(normalizedY: t)
+        }
+        if let stalled { return .stalled(moved: stalled, normalizedY: t) }
+        if let anchor = lastMove {
+            if position > furthest {
+                furthest = position
+                moved = true
+                lastMove = now
+            } else if now - anchor >= Self.patience {
+                residual = 0
+                stalled = moved
+                return .stalled(moved: moved, normalizedY: t)
+            }
+        } else {
             furthest = position
-            moved = true
+            moved = false
             lastMove = now
-        } else if now - lastMove >= Self.patience {
-            return .stop(moved: moved)
         }
-        if let lastPost, position < target - step / 4, now - lastPost < Self.retry { return .wait }
-        lastPost = now
-        target = position + step
-        return .scroll
-    }
-
-    // 每步约为选区的 15%，相邻两帧始终留有足够重叠。
-    static func step(for extent: CGFloat) -> CGFloat { min(120, max(16, (extent * 0.15).rounded())) }
-
-    // 指针放在选区中央，控制条压在中央时让到旁边。
-    static func anchor(in region: CGRect, avoiding bar: CGRect) -> CGPoint {
-        let spots = [0.5, 0.3, 0.7].map { CGPoint(x: region.midX, y: region.minY + region.height * $0) }
-        return spots.first { !bar.contains($0) } ?? spots[0]
-    }
-
-    // 浮动按钮放在选区底部或顶部，避开控制条和预览。指针已经在的地方不放，免得挡住手动滚动或立刻触发。
-    static func button(_ size: CGSize, in region: CGRect, avoiding taken: [CGRect], pointer: CGPoint) -> CGPoint? {
-        guard region.width >= size.width + 40, region.height >= size.height * 4 else { return nil }
-        let x = (region.midX - size.width / 2).rounded()
-        return [region.minY + 24, region.maxY - 24 - size.height].map { CGPoint(x: x, y: $0.rounded()) }.first { origin in
-            let frame = CGRect(origin: origin, size: size)
-            return !frame.insetBy(dx: -12, dy: -12).contains(pointer) && !taken.contains { $0.intersects(frame) }
-        }
+        let raw = residual + rate * dt
+        let cap = Self.maxTickStep(for: extent)
+        let emit = min(cap, Int(raw.rounded(.down)))
+        residual = raw >= Double(cap) ? 0 : raw - Double(emit)
+        return .scroll(points: emit, normalizedY: t, speed: rate)
     }
 
     static func wheel(_ axis: ScrollAxis, points: CGFloat) -> (vertical: Int32, horizontal: Int32) {
@@ -896,7 +1112,7 @@ struct AutoScroll {
 // 采集流告知画面何时变化，静止时不产生任何开销。流的画面有色差，长图像素仍由单张截图取得，最近几帧只在截图对不上时用来推算位移。
 final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     static let framesPerSecond: CMTimeScale = 30
-    static let kept = 4
+    static let kept = 14
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "modaShot.scroll", qos: .userInitiated)
     private let arrived: @Sendable () -> Void
@@ -915,7 +1131,8 @@ final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         guard lock.withLock({ stream == nil }) else { return }
         let config = source.configuration()
         config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.queueDepth = Self.kept + 2
+        // ScreenCaptureKit 建议 queueDepth 不超过 8；桥接帧在锁外复制后脱离系统缓冲池。
+        config.queueDepth = min(8, Self.kept + 2)
         config.minimumFrameInterval = CMTime(value: 1, timescale: Self.framesPerSecond)
         let next = SCStream(filter: source.filter, configuration: config, delegate: self)
         try next.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -962,14 +1179,31 @@ final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         if missed { queue.asyncAfter(deadline: time, execute: arrived) }
     }
 
+    private static func detach(_ source: CVPixelBuffer) -> CVPixelBuffer? {
+        guard CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_32BGRA,
+            CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
+        let width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source)
+        var copy: CVPixelBuffer?
+        guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &copy) == kCVReturnSuccess,
+            let target = copy, CVPixelBufferLockBaseAddress(target, []) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(target, []) }
+        guard let src = CVPixelBufferGetBaseAddress(source), let dst = CVPixelBufferGetBaseAddress(target) else { return nil }
+        let srcStride = CVPixelBufferGetBytesPerRow(source), dstStride = CVPixelBufferGetBytesPerRow(target)
+        let rowLength = min(srcStride, dstStride, width * 4)
+        for row in 0..<height { memcpy(dst + row * dstStride, src + row * srcStride, rowLength) }
+        return target
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, let buffer = sampleBuffer.imageBuffer,
             let info = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]])?.first,
             let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete else { return }
+        let stored = Self.detach(buffer) ?? buffer
         let time: DispatchTime? = lock.withLock {
             guard stream === self.stream else { return nil }
-            recent.append((.now(), buffer))
+            recent.append((.now(), stored))
             if recent.count > Self.kept { recent.removeFirst() }
             guard !changed else { return nil }
             changed = true
@@ -991,14 +1225,27 @@ final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
 
 @MainActor
 final class ScrollCapture: ObservableObject {
-    // 自动滚动靠它定时判断是否滚到头，预览也靠它补上最后一次刷新。画面静止且没有这些事时一直休眠。
+    // 预览与失配宽限期靠它定时唤醒；画面静止且无待处理事项时休眠。
     static let refreshInterval = Duration.milliseconds(100)
-    // 匀速滚动时每次推进约四分之一屏，最慢与预览的刷新频率一致。加速时不等待，免得跳过太多而失去重叠。
+    // 匀速滚动时每次推进约四分之一屏；加速或高速滚动时不等待，免得跳过太多而失去重叠。
     static func pause(extent: Int, speed: Double, before: Double) -> Double {
-        speed > before * 1.5 ? 0 : min(0.1, Double(extent) / 4 / max(speed, 1))
+        if speed > before * 1.5 || speed > Double(extent) * 0.6 { return 0 }
+        return min(0.1, Double(extent) / 4 / max(speed, 1))
     }
-    // 快速滑动的单帧模糊或重复内容很快会恢复，连续多帧对不上才提示。
+    // 连续多帧且持续超过宽限期仍无法对齐，才提示往回滚。
     static let lostFrameLimit = 3
+    static let lostGracePeriod = Duration.milliseconds(450)
+    static let lostCooldown: Double = 0.04
+    static let inFlightBackpressure = Duration.milliseconds(120)
+    static func shouldFailMatch(lostFrames: Int, sinceAligned elapsed: Duration) -> Bool {
+        lostFrames >= lostFrameLimit && elapsed >= lostGracePeriod
+    }
+    static func shouldSettleOnFinish(lastTracking: ScrollMosaic.Tracking?, hasCommitted: Bool) -> Bool {
+        switch lastTracking {
+        case .lost: hasCommitted
+        case .aligned, .hold, .none: true
+        }
+    }
     enum Edit { case undo, adjust(Int) }
     enum HotKeyAction: Equatable { case finish, cancel, undo }
     @Published var status = tr("准备中…")
@@ -1008,7 +1255,6 @@ final class ScrollCapture: ObservableObject {
         didSet {
             (borderPanel?.contentView as? ScrollRegionBorderView)?.paused = paused
             if paused { autoScrolling = false }
-            syncAutoButton()
             wake()
         }
     }
@@ -1016,16 +1262,21 @@ final class ScrollCapture: ObservableObject {
         didSet {
             (borderPanel?.contentView as? ScrollRegionBorderView)?.matchFailed = matchFailed
             if matchFailed { autoScrolling = false }
-            syncAutoButton()
         }
     }
     @Published var showSeamTools = false
+    @Published var showAutoScrollZone = true { didSet { if showAutoScrollZone != oldValue { syncSpeedZonePanel() } } }
+    @Published private(set) var hasAutoScrollAccess = false
+    @Published private(set) var speedZoneNormalizedY: Double?
+    @Published private(set) var speedZoneSpeed: Double = 0
+    @Published private(set) var speedZoneStalled: Bool?
+    @Published private(set) var speedZoneCompact = false
     @Published private(set) var preview: ScrollMosaic.Glimpse?
     @Published private(set) var recoveryAxis: ScrollAxis?
-    @Published private(set) var autoScrolling = false { didSet { if autoScrolling != oldValue { syncAutoButton() } } }
+    @Published private(set) var autoScrolling = false
     @Published private(set) var notice: String? { didSet { noticed = .now } }
     private var noticed = ContinuousClock.now
-    @Published private(set) var canAutoScroll = false
+    @Published var canAutoScroll = false
     @Published var canUndo = false
     @Published private(set) var edit: Edit?
     @Published private(set) var axis: ScrollAxis
@@ -1034,13 +1285,10 @@ final class ScrollCapture: ObservableObject {
     private(set) var borderPanel: NSPanel?
     private(set) var controlPanel: NSPanel?
     private(set) var previewPanel: NSPanel?
-    private(set) var autoButton: NSPanel?
-    private var hoverWait: Task<Void, Never>?
-    private lazy var hoverTarget: HoverTarget = {
-        let target = HoverTarget()
-        target.changed = { [weak self] in self?.hoverAutoButton($0) }
-        return target
-    }()
+    private(set) var speedZonePanel: NSPanel?
+    private var speedZoneFrame: CGRect?
+    private var pausedForPermission = false
+    private nonisolated(unsafe) var speedTracker: Task<Void, Never>?
     // 放弃后仍留着已拼好的部分，恢复时接着滚动。
     private var mosaic: ScrollMosaic?
     private var placePreview: ((Bool) -> CGRect)?
@@ -1048,14 +1296,16 @@ final class ScrollCapture: ObservableObject {
     private var auto = AutoScroll()
     // 选区与控制条，屏幕坐标。
     private var scrollTarget: (region: CGRect, bar: CGRect)?
-    private var pixelScale: CGFloat = 1
     private var permissionWait: Task<Void, Never>?
     private var lostFrames = 0
+    private var lastAlignedAt = ContinuousClock.now
+    private var processingStartedAt: ContinuousClock.Instant?
     private var delay: Task<Void, Never>?
     private var waiting: CheckedContinuation<Void, Never>?
     private var feed: ScrollFeed?
     private var previewStale = false
     init(_ axis: ScrollAxis) { self.axis = axis }
+    deinit { speedTracker?.cancel() }
 
     private func wake() {
         delay?.cancel()
@@ -1070,7 +1320,7 @@ final class ScrollCapture: ObservableObject {
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 waiting = continuation
-                guard !paused, autoScrolling || previewStale else { return }
+                guard !paused, previewStale || (lostFrames > 0 && !matchFailed) else { return }
                 delay = Task { [weak self] in
                     try? await Task.sleep(for: Self.refreshInterval)
                     if !Task.isCancelled { self?.wake() }
@@ -1081,81 +1331,133 @@ final class ScrollCapture: ObservableObject {
         }
     }
 
-    func toggleAutoScroll() {
-        if autoScrolling {
-            autoScrolling = false
+    func toggleAutoScrollZone() {
+        guard canAutoScroll else { return }
+        showAutoScrollZone.toggle()
+    }
+
+    func requestAutoScrollPermission() {
+        guard canAutoScroll, ready, edit == nil, !done else { return }
+        if PostEventAccess.preflight() {
+            hasAutoScrollAccess = true
+            pausedForPermission = false
+            paused = false
+            syncSpeedZonePanel()
             return
         }
-        guard canAutoScroll, let scrollTarget, ready, edit == nil, !done else { return }
-        guard PostEventAccess.preflight() else {
-            // 首次使用时才申请权限。系统弹窗和设置窗口可能盖住选区，先暂停取帧。
-            paused = true
-            notice = tr("请先在系统设置中允许辅助功能")
-            permissionWait?.cancel()
-            permissionWait = Task { [weak self] in
-                while !Task.isCancelled, !PostEventAccess.preflight() {
-                    try? await Task.sleep(for: .seconds(1))
-                }
-                guard !Task.isCancelled else { return }
-                self?.notice = tr("已允许，可以开始自动滚动")
-            }
-            PostEventAccess.requestOrOpenSettings()
-            return
-        }
+        // 首次点击才申请权限，指针经过不会意外弹出系统弹窗。
+        paused = true
+        pausedForPermission = true
+        notice = tr("请先在系统设置中允许辅助功能")
         permissionWait?.cancel()
-        found()
-        notice = nil
-        paused = false
-        auto = AutoScroll(from: previewed?.progress.position ?? 0)
-        // 滚轮事件由指针所在的窗口接收。只在开始时移动一次指针，之后用户随时可以移开来停止。
-        let center = AutoScroll.anchor(in: scrollTarget.region, avoiding: scrollTarget.bar)
-        let top = NSScreen.screens.first?.frame.maxY ?? 0
-        CGWarpMouseCursorPosition(CGPoint(x: center.x, y: top - center.y))
-        CGAssociateMouseAndMouseCursorPosition(1)
-        autoScrolling = true
+        permissionWait = Task { [weak self] in
+            while !Task.isCancelled, !PostEventAccess.preflight() {
+                try? await Task.sleep(for: .seconds(1))
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.hasAutoScrollAccess = true
+            self.notice = tr("已允许，可以开始自动滚动")
+            self.syncSpeedZonePanel()
+        }
+        PostEventAccess.requestOrOpenSettings()
     }
 
-    // 选区里的浮动按钮。滚动时必须让开，否则滚轮会落在按钮上而不是页面上。
-    private func syncAutoButton() {
-        guard let autoButton, let scrollTarget else { return }
-        hoverWait?.cancel()
-        let avoid = [scrollTarget.bar, previewPanel?.frame ?? .zero]
-        let spot = autoScrolling || matchFailed ? nil : AutoScroll.button(
-            autoButton.frame.size, in: scrollTarget.region, avoiding: avoid, pointer: NSEvent.mouseLocation)
-        if let spot { autoButton.setFrameOrigin(spot) }
-        // 始终留在屏幕上，只调透明度，否则会从截图的排除名单里漏掉。
-        autoButton.alphaValue = spot == nil ? 0 : 1
-        autoButton.ignoresMouseEvents = spot == nil
-    }
-
-    // 停留片刻才开始，指针路过不会误触。还没授权时要点一下，不能因为路过就弹系统窗口。
-    func hoverAutoButton(_ inside: Bool) {
-        hoverWait?.cancel()
-        guard inside, !paused, PostEventAccess.preflight() else { return }
-        hoverWait = Task { [weak self] in
-            do { try await Task.sleep(for: AutoScroll.dwell) } catch { return }
-            guard let self, !autoScrolling, !paused, !matchFailed else { return }
-            toggleAutoScroll()
+    private func startSpeedTracker() {
+        guard speedTracker == nil else { return }
+        speedTracker = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                self.tickSpeedZone()
+                do { try await Task.sleep(for: AutoScroll.tickInterval) } catch { return }
+            }
         }
     }
 
-    private func advanceAutoScroll(_ progress: ScrollMosaic.Progress) {
-        guard autoScrolling, !done, let scrollTarget else { return }
+    private func stopSpeedTracker() {
+        speedTracker?.cancel()
+        speedTracker = nil
+    }
+
+    private func clearSpeedZoneState() {
+        autoScrolling = false
+        speedZoneNormalizedY = nil
+        speedZoneSpeed = 0
+        speedZoneStalled = nil
+        auto.reset(position: previewed?.progress.position ?? 0)
+    }
+
+    // 速度区保持在选区内固定位置，授权后穿透点击与滚轮，直接驱动指针下方的窗口。
+    private func syncSpeedZonePanel() {
+        guard let speedZonePanel, let scrollTarget else { return }
+        let frame = ScrollOverlayLayout.speedZoneFrame(
+            in: scrollTarget.region, avoiding: [scrollTarget.bar, previewPanel?.frame ?? .zero])
+        speedZoneFrame = frame
+        let available = frame != nil
+        if canAutoScroll != available { canAutoScroll = available }
+        let compact = (frame?.width ?? ScrollOverlayLayout.speedZoneSize.width) < 140
+        if speedZoneCompact != compact { speedZoneCompact = compact }
+        if let frame, showAutoScrollZone {
+            if speedZonePanel.frame != frame { speedZonePanel.setFrame(frame, display: true) }
+            speedZonePanel.alphaValue = 1
+            speedZonePanel.ignoresMouseEvents = hasAutoScrollAccess
+            if hasAutoScrollAccess { startSpeedTracker() } else { stopSpeedTracker() }
+        } else {
+            speedZonePanel.alphaValue = 0
+            speedZonePanel.ignoresMouseEvents = true
+            stopSpeedTracker()
+            clearSpeedZoneState()
+        }
+    }
+
+    private func tickSpeedZone() {
+        guard showAutoScrollZone, hasAutoScrollAccess, let zoneFrame = speedZoneFrame,
+            let scrollTarget, ready, !done else { return }
         let pointer = NSEvent.mouseLocation
-        guard scrollTarget.region.contains(pointer), !scrollTarget.bar.contains(pointer) else {
-            autoScrolling = false
-            notice = tr("指针移出选区，已停止自动滚动")
-            return
+        if pausedForPermission && paused,
+            let t = AutoScroll.normalizedY(for: pointer, in: zoneFrame), t >= AutoScroll.standbyBand {
+            pausedForPermission = false
+            paused = false
         }
-        let extent = progress.axis.horizontal ? scrollTarget.region.width : scrollTarget.region.height
-        let points = AutoScroll.step(for: extent)
-        switch auto.next(position: progress.position, step: Int(points * pixelScale)) {
-        case .wait: break
-        case .stop(let moved):
-            autoScrolling = false
-            notice = moved ? tr("已滚到头 · ↩ 完成") : tr("这里无法自动滚动，请手动滚动")
-        case .scroll:
-            let wheel = AutoScroll.wheel(progress.axis, points: points)
+        let now = ContinuousClock.now
+        let inFlightSlow = processingStartedAt.map { $0.duration(to: now) > Self.inFlightBackpressure } ?? false
+        let backpressured = paused || matchFailed || edit != nil || done || lostFrames > 0 || inFlightSlow
+        let extent = axis.horizontal ? scrollTarget.region.width : scrollTarget.region.height
+        let result = auto.tick(
+            pointer: pointer, in: zoneFrame, extent: extent,
+            position: previewed?.progress.position ?? 0, backpressured: backpressured, now: now)
+        switch result {
+        case .idle:
+            if autoScrolling { autoScrolling = false }
+            if speedZoneNormalizedY != nil { speedZoneNormalizedY = nil }
+            if speedZoneSpeed != 0 { speedZoneSpeed = 0 }
+            if speedZoneStalled != nil { speedZoneStalled = nil }
+        case .paused(let t):
+            if autoScrolling { autoScrolling = false }
+            if speedZoneNormalizedY.map({ abs($0 - t) > 0.008 }) ?? true { speedZoneNormalizedY = t }
+            if speedZoneSpeed != 0 { speedZoneSpeed = 0 }
+        case .standby(let t):
+            if autoScrolling { autoScrolling = false }
+            if speedZoneNormalizedY.map({ abs($0 - t) > 0.008 }) ?? true { speedZoneNormalizedY = t }
+            if speedZoneSpeed != 0 { speedZoneSpeed = 0 }
+            if speedZoneStalled != nil { speedZoneStalled = nil }
+        case .stalled(let moved, let t):
+            if autoScrolling { autoScrolling = false }
+            if speedZoneNormalizedY.map({ abs($0 - t) > 0.008 }) ?? true { speedZoneNormalizedY = t }
+            if speedZoneSpeed != 0 { speedZoneSpeed = 0 }
+            if speedZoneStalled != moved {
+                speedZoneStalled = moved
+                notice = moved ? tr("已滚到头 · ↩ 完成") : tr("这里无法自动滚动，请手动滚动")
+            }
+        case .scroll(let points, let t, let rate):
+            if !autoScrolling {
+                autoScrolling = true
+                if speedZoneStalled != nil { speedZoneStalled = nil }
+                if notice == tr("已滚到头 · ↩ 完成") || notice == tr("这里无法自动滚动，请手动滚动") { notice = nil }
+            }
+            if speedZoneNormalizedY.map({ abs($0 - t) > 0.008 }) ?? true { speedZoneNormalizedY = t }
+            if abs(speedZoneSpeed - rate) > 1 { speedZoneSpeed = rate }
+            guard points > 0 else { return }
+            let wheel = AutoScroll.wheel(axis, points: CGFloat(points))
             guard let event = CGEvent(
                 scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
                 wheel1: wheel.vertical, wheel2: wheel.horizontal, wheel3: 0) else { return }
@@ -1165,7 +1467,7 @@ final class ScrollCapture: ObservableObject {
 
     func request(_ action: Edit) {
         guard edit == nil, canUndo else { return }
-        found()
+        recordAligned()
         paused = true
         edit = action
     }
@@ -1210,6 +1512,7 @@ final class ScrollCapture: ObservableObject {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.ignoresMouseEvents = true
+        panel.sharingType = .none
         panel.animationBehavior = .none
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
@@ -1303,8 +1606,14 @@ final class ScrollCapture: ObservableObject {
         self.mosaic = mosaic
         // 恢复时接着上次的长图，状态从头开始。
         (done, cancelled, paused, edit, notice) = (false, false, false, nil, nil)
-        found()
-        pixelScale = CGFloat(source.filter.pointPixelScale)
+        pausedForPermission = false
+        hasAutoScrollAccess = PostEventAccess.preflight()
+        showAutoScrollZone = true
+        auto.reset()
+        speedZoneNormalizedY = nil
+        speedZoneSpeed = 0
+        speedZoneStalled = nil
+        recordAligned()
         let size = CGSize(width: 560, height: 72)
         if let region = source.region {
             borderPanel = makeBorderPanel(for: region, on: screen)
@@ -1316,10 +1625,10 @@ final class ScrollCapture: ObservableObject {
         bar.animationBehavior = .none
         // 窗口阴影即使已从画面中排除，仍会让系统在静止时不停送来相同的帧。
         bar.hasShadow = false
+        bar.sharingType = .none
         controlPanel = bar
         if let region = source.region {
             scrollTarget = (ScrollOverlayLayout.screenRect(for: region, on: screen.frame), bar.frame)
-            canAutoScroll = true
             let place = { [frame = bar.frame] (horizontal: Bool) in
                 ScrollOverlayLayout.previewFrame(
                     for: region, horizontal: horizontal, bar: frame,
@@ -1332,27 +1641,29 @@ final class ScrollCapture: ObservableObject {
             panel.animationBehavior = .none
             panel.ignoresMouseEvents = true
             panel.hasShadow = false
+            panel.sharingType = .none
             previewPanel = panel
-            let button = floatingPanel(ScrollAutoButton(session: self), size: ScrollAutoButton.size, origin: .zero, darkHUD: true)
-            button.contentView?.addTrackingArea(NSTrackingArea(
-                rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: hoverTarget))
-            button.level = bar.level
-            button.animationBehavior = .none
-            button.isMovableByWindowBackground = false
-            button.hasShadow = false
-            autoButton = button
-            syncAutoButton()
+            let zone = floatingPanel(
+                ScrollSpeedZone(session: self), size: ScrollOverlayLayout.speedZoneSize, origin: .zero, darkHUD: true)
+            zone.level = bar.level
+            zone.animationBehavior = .none
+            zone.isMovableByWindowBackground = false
+            zone.hasShadow = false
+            zone.sharingType = .none
+            speedZonePanel = zone
+            syncSpeedZonePanel()
         }
         let hotKeyIDs = keys.map { registerHotKeys(on: $0) } ?? []
         defer {
             showSeamTools = false
             autoScrolling = false
             permissionWait?.cancel()
-            hoverWait?.cancel()
-            autoButton?.orderOut(nil)
-            autoButton?.contentView = nil
-            autoButton?.close()
-            autoButton = nil
+            stopSpeedTracker()
+            speedZonePanel?.orderOut(nil)
+            speedZonePanel?.contentView = nil
+            speedZonePanel?.close()
+            speedZonePanel = nil
+            speedZoneFrame = nil
             previewPanel?.orderOut(nil)
             previewPanel?.contentView = nil
             previewPanel?.close()
@@ -1367,7 +1678,9 @@ final class ScrollCapture: ObservableObject {
             bar.close()
             controlPanel = nil
         }
-        let overlayIDs = Self.validOverlayIDs([borderPanel?.windowNumber, bar.windowNumber, previewPanel?.windowNumber, autoButton?.windowNumber])
+        let overlayIDs = Self.validOverlayIDs([
+            borderPanel?.windowNumber, bar.windowNumber, previewPanel?.windowNumber, speedZonePanel?.windowNumber,
+        ])
         let captureSource: CaptureSource
         if source.filter.style == .display, let displayID = screen.displayID {
             captureSource = await Self.excludingOwnOverlays(
@@ -1398,25 +1711,35 @@ final class ScrollCapture: ObservableObject {
                         try await update(mosaic)
                     } else if !paused {
                         try await feed.start(captureSource)
-                        if try feed.take() {
+                        let hasFrame = try feed.take()
+                        let needsConfirm = !hasFrame && lostFrames > 0 && !matchFailed
+                            && lastAlignedAt.duration(to: .now) >= Self.lostGracePeriod
+                        if hasFrame || needsConfirm {
                             let time = DispatchTime.now()
+                            processingStartedAt = .now
+                            defer { processingStartedAt = nil }
                             let frame = try await captureSource.screenshot()
                             // 取图期间按了暂停、撤销或完成，画面可能已被弹窗盖住，不能再拼进去。
                             if !paused && !done {
-                                switch try await mosaic.track(frame, through: lostFrames == 0 ? feed.bridge : []) {
+                                let bridge = (lostFrames <= 2 || matchFailed) ? feed.bridge : []
+                                let result = try await mosaic.track(
+                                    frame, through: bridge, recovering: lostFrames > 0 || matchFailed)
+                                switch result {
                                 case .aligned:
                                     feed.forget(before: time)
-                                    found()
+                                    recordAligned()
                                     let progress = try await update(mosaic)
                                     let elapsed = max(0.001, Double(time.uptimeNanoseconds - tracked.time.uptimeNanoseconds) / 1e9)
                                     let speed = Double(abs(progress.position - tracked.position)) / elapsed
                                     let extent = progress.axis.horizontal ? frame.width : frame.height
-                                    // 自动滚动靠画面反馈推进，同样不等待。
+                                    // 自动滚动由速度区平滑驱动，同样不等待。
                                     feed.rest(until: time + (autoScrolling ? 0 : Self.pause(extent: extent, speed: speed, before: tracked.speed)))
                                     tracked = (time, progress.position, speed)
+                                case .hold:
+                                    feed.rest(until: time + Self.lostCooldown)
                                 case .lost(let direction):
-                                    lost(direction)
-                                    feed.rest(until: time)
+                                    recordLost(direction)
+                                    feed.rest(until: time + Self.lostCooldown)
                                 }
                             }
                         } else if ready {
@@ -1434,31 +1757,45 @@ final class ScrollCapture: ObservableObject {
             }
             try Task.checkCancellation()
             if cancelled { throw CancellationError() }
-            // 按下完成时画面可能刚滚动过，补拍确认末尾已接上。接不上就先提示，再按一次完成则保留已截部分。
+            // 按下完成时画面可能刚滚动过，补拍确认末尾已接上；已有内容且仅遭遇边缘回弹/重复帧时温和收尾。
             if paused || matchFailed { break }
+            let hasCommitted = await mosaic.progress.committed > 0 || canUndo
             var attached = false
+            var lastTracking: ScrollMosaic.Tracking?
             for _ in 0..<Self.lostFrameLimit where !attached {
                 guard let frame = try? await captureSource.screenshot() else { attached = true; break }
-                switch try? await mosaic.track(frame, through: lostFrames == 0 ? feed.bridge : []) {
-                case .lost(let direction): lost(direction)
-                default: attached = true
+                let result = try? await mosaic.track(
+                    frame, through: feed.bridge, recovering: lostFrames > 0)
+                lastTracking = result
+                switch result {
+                case .lost:
+                    try? await Task.sleep(for: .milliseconds(40))
+                default:
+                    attached = true
                 }
             }
-            if attached || cancelled { break }
+            if attached || cancelled || Self.shouldSettleOnFinish(lastTracking: lastTracking, hasCommitted: hasCommitted) {
+                break
+            }
+            if case .lost(let direction) = lastTracking {
+                lostFrames = max(lostFrames, Self.lostFrameLimit)
+                recordLost(direction, now: lastAlignedAt + Self.lostGracePeriod)
+            }
             done = false
         }
         if cancelled { throw CancellationError() }
         return try await mosaic.takeImage()
     }
-    private func found() {
+    func recordAligned(now: ContinuousClock.Instant = .now) {
         lostFrames = 0
+        lastAlignedAt = now
         if matchFailed { matchFailed = false }
         if recovery { recovery = false }
         if recoveryAxis != nil { recoveryAxis = nil }
     }
-    private func lost(_ direction: ScrollAxis?) {
+    func recordLost(_ direction: ScrollAxis?, now: ContinuousClock.Instant = .now) {
         lostFrames += 1
-        guard lostFrames >= Self.lostFrameLimit else { return }
+        guard Self.shouldFailMatch(lostFrames: lostFrames, sinceAligned: lastAlignedAt.duration(to: now)) else { return }
         let hint = direction.map { tr($0.recoveryHint) } ?? tr("请滚回刚才的位置")
         if status != hint { status = hint }
         if !recovery { recovery = true }
@@ -1472,7 +1809,7 @@ final class ScrollCapture: ObservableObject {
         if axis != progress.axis {
             if axis.horizontal != progress.axis.horizontal, let frame = placePreview?(progress.axis.horizontal) {
                 previewPanel?.setFrame(frame, display: true)
-                syncAutoButton()
+                syncSpeedZonePanel()
             }
             axis = progress.axis
         }
@@ -1493,7 +1830,6 @@ final class ScrollCapture: ObservableObject {
             let label = "\(progress.length) px"
             if status != label { status = label }
         }
-        advanceAutoScroll(progress)
         return progress
     }
 }
@@ -1502,7 +1838,7 @@ struct ScrollControls: View {
     @ObservedObject var session: ScrollCapture
     private var hint: String {
         if session.recovery { return tr("对上后自动继续") }
-        return session.autoScrolling ? tr("指针移出选区即停止") : tr("↩ 完成 · Esc 取消")
+        return session.autoScrolling ? tr("上慢下快 · 移出即停") : tr("↩ 完成 · Esc 取消")
     }
     var body: some View {
         HStack(spacing: 7) {
@@ -1528,10 +1864,10 @@ struct ScrollControls: View {
                 .disabled(!session.canUndo || session.edit != nil)
             if session.canAutoScroll {
                 BarPillButton(
-                    symbol: "arrow.\(session.axis).circle", label: tr("自动滚动"),
-                    title: session.autoScrolling ? tr("停止自动滚动") : tr("自动滚动，可随时停止"),
-                    active: session.autoScrolling
-                ) { session.toggleAutoScroll() }
+                    symbol: session.axis.circleSymbol, label: tr("自动滚动"),
+                    title: session.showAutoScrollZone ? tr("隐藏自动滚动区") : tr("显示自动滚动区"),
+                    active: session.showAutoScrollZone
+                ) { session.toggleAutoScrollZone() }
                     .disabled(!session.ready || session.edit != nil)
             }
             ToolButton(symbol: "ellipsis", title: tr("接缝微调"), active: session.showSeamTools) {
@@ -1578,26 +1914,183 @@ struct ScrollControls: View {
     }
 }
 
-final class HoverTarget: NSResponder {
-    var changed: ((Bool) -> Void)?
-    override func mouseEntered(with event: NSEvent) { changed?(true) }
-    override func mouseExited(with event: NSEvent) { changed?(false) }
+struct ScrollSpeedZoneState: Equatable {
+    var axis: ScrollAxis = .down
+    var hasAccess = true
+    var normalizedY: Double?
+    var speed: Double = 0
+    var stalled: Bool?
+    var paused = false
+    var matchFailed = false
+    var compact = false
 }
 
-struct ScrollAutoButton: View {
-    static let size = CGSize(width: 150, height: 44)
+struct ScrollSpeedZoneView: View {
+    let state: ScrollSpeedZoneState
+    var onRequestPermission: () -> Void = {}
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var hovered = false
+
+    private var active: Bool {
+        guard state.hasAccess, !state.paused, !state.matchFailed, state.stalled == nil,
+            let t = state.normalizedY else { return false }
+        return t >= AutoScroll.standbyBand
+    }
+
+    private var intensity: Int {
+        guard active, let t = state.normalizedY else { return 0 }
+        let u = (t - AutoScroll.standbyBand) / (1 - AutoScroll.standbyBand)
+        return u < 0.36 ? 1 : (u < 0.72 ? 2 : 3)
+    }
+
+    private var caption: String {
+        if state.paused || state.matchFailed { return tr("已暂停") }
+        if let stalled = state.stalled { return stalled ? tr("已滚到头") : tr("请手动滚动") }
+        return active ? tr("自动滚动中") : tr("上慢下快 · 移出即停")
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        Group {
+            if state.hasAccess {
+                speedContent
+            } else {
+                permissionContent(shape)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .darkHUDSurface(shape, shadow: false)
+        .opacity(state.hasAccess && (state.paused || state.matchFailed) ? 0.65 : 1)
+        .foregroundStyle(Color.white.opacity(0.95))
+        .environment(\.appearsActive, true)
+        .environment(\.colorScheme, .dark)
+        .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reduceMotion), value: active)
+        .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reduceMotion), value: intensity)
+    }
+
+    private func permissionContent(_ shape: RoundedRectangle) -> some View {
+        Button(action: onRequestPermission) {
+            VStack(spacing: state.compact ? 6 : 8) {
+                Image(systemName: state.axis.circleSymbol)
+                    .font(.system(size: state.compact ? 17 : 20, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: state.compact ? 30 : 34, height: state.compact ? 30 : 34)
+                    .background(Theme.accent.opacity(0.18), in: Circle())
+                VStack(spacing: 2) {
+                    Text(tr("点按开启自动滚动"))
+                        .font(.system(size: state.compact ? 11 : 12, weight: .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Text(tr("需要辅助功能权限"))
+                        .font(.system(size: 10, weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.62))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.white.opacity(hovered ? 0.08 : 0), in: shape)
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .help(tr("点按开启自动滚动"))
+        .accessibilityLabel(tr("点按开启自动滚动"))
+        .onHover { hovered = $0 }
+    }
+
+    private var speedContent: some View {
+        let trackHeight: CGFloat = state.compact ? 54 : 74
+        let thumbRatio = state.normalizedY ?? 0.07
+        let clampedY = max(0, min(1, thumbRatio)) * trackHeight
+        let standbyY = AutoScroll.standbyBand * trackHeight
+        let fillHeight = active ? max(0, clampedY - standbyY) : 0
+        return VStack(spacing: state.compact ? 7 : 10) {
+            HStack(spacing: state.compact ? 12 : 16) {
+                // 左侧阶梯标尺：提示上慢下快的速度梯度。
+                VStack(alignment: .trailing, spacing: state.compact ? 9 : 13) {
+                    ForEach([6.0, 11.0, 16.0], id: \.self) { width in
+                        Capsule()
+                            .fill(Color.white.opacity(active ? 0.34 : 0.20))
+                            .frame(width: state.compact ? width * 0.8 : width, height: 2)
+                    }
+                }
+                .frame(width: state.compact ? 14 : 18)
+
+                // 中央速度轨：顶部待机刻线 + 品牌紫填充进度 + 跟随光标的胶囊滑块。
+                ZStack(alignment: .top) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.14))
+                        .frame(width: 4, height: trackHeight)
+                    if fillHeight > 0 {
+                        Capsule()
+                            .fill(LinearGradient(
+                                colors: [Theme.accent.opacity(0.55), Theme.accentFill],
+                                startPoint: .top, endPoint: .bottom))
+                            .frame(width: 4, height: fillHeight)
+                            .offset(y: standbyY)
+                    }
+                    Capsule()
+                        .fill(Color.white.opacity(0.40))
+                        .frame(width: 16, height: 1.5)
+                        .offset(y: standbyY - 0.75)
+                    Capsule()
+                        .fill(active ? Theme.accentFill : Color.white.opacity(0.55))
+                        .frame(width: active ? (state.compact ? 28 : 34) : (state.compact ? 20 : 24), height: active ? 8 : 6)
+                        .overlay {
+                            Capsule()
+                                .fill(Color.white.opacity(active ? 0.72 : 0.28))
+                                .frame(width: active ? (state.compact ? 14 : 18) : 10, height: 1.5)
+                        }
+                        .offset(y: max(0, min(trackHeight - (active ? 8 : 6), clampedY - (active ? 4 : 3))))
+                        .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reduceMotion), value: clampedY)
+                }
+                .frame(width: state.compact ? 28 : 34, height: trackHeight)
+
+                // 右侧自适应方向箭头：随速度档位点亮 1~3 枚。
+                let chevronLayout = state.axis.horizontal
+                    ? AnyLayout(HStackLayout(spacing: -2))
+                    : AnyLayout(VStackLayout(spacing: -2))
+                chevronLayout {
+                    ForEach(0..<3, id: \.self) { index in
+                        let lit = active && index < intensity
+                        let showIdle = !active && index == 1
+                        Image(systemName: state.axis.chevronSymbol)
+                            .font(.system(size: state.compact ? 9 : 10, weight: .bold))
+                            .foregroundStyle(lit ? Theme.accent : Color.white.opacity(showIdle ? 0.45 : 0.14))
+                            .opacity(lit ? (0.55 + Double(index) * 0.22) : 1)
+                    }
+                }
+                .frame(width: state.compact ? 18 : 22)
+            }
+            Text(caption)
+                .font(.system(size: state.compact ? 9.5 : 10.5, weight: .medium))
+                .foregroundStyle(active ? Color.white.opacity(0.92) : Color.white.opacity(0.68))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, state.compact ? 8 : 12)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(tr("自动滚动速度控制区"))
+        .accessibilityValue(caption)
+    }
+}
+
+struct ScrollSpeedZone: View {
     @ObservedObject var session: ScrollCapture
     var body: some View {
-        BarPillButton(
-            symbol: "arrow.\(session.axis).circle", label: tr("自动滚动"), title: tr("停留或点按开始自动滚动")
-        ) { session.toggleAutoScroll() }
-            .disabled(!session.ready || session.edit != nil)
-            .padding(4)
-            .darkHUDSurface(Capsule(), shadow: false)
-            .foregroundStyle(Color.white.opacity(0.95))
-            .environment(\.appearsActive, true)
-            .environment(\.colorScheme, .dark)
-            .frame(width: Self.size.width, height: Self.size.height)
+        ScrollSpeedZoneView(
+            state: ScrollSpeedZoneState(
+                axis: session.axis,
+                hasAccess: session.hasAutoScrollAccess,
+                normalizedY: session.speedZoneNormalizedY,
+                speed: session.speedZoneSpeed,
+                stalled: session.speedZoneStalled,
+                paused: session.paused,
+                matchFailed: session.matchFailed,
+                compact: session.speedZoneCompact),
+            onRequestPermission: { session.requestAutoScrollPermission() })
     }
 }
 
