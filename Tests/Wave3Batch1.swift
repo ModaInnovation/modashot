@@ -266,4 +266,106 @@ struct Wave3Batch1Tests {
             #expect(!content.contains("NSAppearance(named: .aqua)"), "Found NSAppearance(named: .aqua) in \(file.lastPathComponent)")
         }
     }
+
+    @Test("CaptureBar shows direct Pen tool, keeps expand toggle on compact widths, and disambiguates symbols")
+    @MainActor func captureBarDirectPenAndCompactExpand() {
+        #expect(CaptureBar.directAnnotationTools(compact: false) == [.pen, .arrow, .rect, .text, .mosaic])
+        #expect(CaptureBar.directAnnotationTools(compact: true) == [.pen, .arrow, .rect])
+        #expect(CaptureBar.directToolTooltip(for: .pen, annotating: false) == tr("画笔（标注中 P）"))
+        #expect(CaptureBar.directToolTooltip(for: .pen, annotating: true) == tr("画笔") + "　P")
+        #expect(CaptureBar.directToolTooltip(for: .arrow, annotating: false) == tr("箭头") + "　A")
+        #expect(CaptureBar.annotateToggleGlyph(annotating: false) == .chevronUp)
+        #expect(CaptureBar.annotateToggleGlyph(annotating: true) == .chevronDown)
+        #expect(CaptureBar.directToolGlyph(for: .pen) == .pen)
+        #expect(CaptureBar.directToolGlyph(for: .arrow) == .arrow)
+        #expect(CaptureBar.directToolGlyph(for: .rect) == .rect)
+        #expect(CaptureBar.directToolGlyph(for: .text) == .text)
+        #expect(CaptureBar.directToolGlyph(for: .mosaic) == .mosaic)
+        #expect(CaptureBar.directToolGlyph(for: .select) == nil)
+    }
+
+    @Test("CaptureBar primary symbols and PreviewView Copy label collapse behave as specified")
+    @MainActor func captureBarPrimarySymbolsAndPreviewCopyCollapse() {
+        #expect(CaptureBarTrailing.PrimaryKind.copy.symbol == "square.on.square")
+        #expect(CaptureBarTrailing.PrimaryKind.save.symbol == "square.and.arrow.down")
+        #expect(CaptureBarTrailing.PrimaryKind.edit.symbol == "square.and.pencil")
+        #expect(CaptureBarTrailing.PrimaryKind.done.symbol == "checkmark")
+        #expect(CaptureBarTrailing.PrimaryKind.copy.glyph == .copy)
+        #expect(CaptureBarTrailing.PrimaryKind.save.glyph == .save)
+        #expect(CaptureBarTrailing.PrimaryKind.edit.glyph == .edit)
+        #expect(CaptureBarTrailing.PrimaryKind.done.glyph == .check)
+        #expect(PreviewView.showsCopyLabel(for: 264) == true)
+        #expect(PreviewView.showsCopyLabel(for: 210) == true)
+        #expect(PreviewView.showsCopyLabel(for: 209) == false)
+        #expect(PreviewView.showsCopyLabel(for: 200) == false)
+        #expect(PreviewView.showsCopyLabel(for: 120) == false)
+    }
+
+    @Test("ActionGlyph vector paths share the normalized 4...20 optical grid")
+    func actionGlyphsShareNormalizedOpticalGrid() {
+        let invalidRects: [CGRect] = [
+            .zero,
+            CGRect(x: 0, y: 0, width: -10, height: 24),
+            CGRect(x: 0, y: 0, width: 24, height: 0),
+            CGRect(x: CGFloat.nan, y: 0, width: 24, height: 24),
+            CGRect(x: 0, y: 0, width: CGFloat.infinity, height: 24),
+        ]
+        for glyph in ActionGlyph.allCases {
+            for rect in invalidRects {
+                #expect(glyph.path(in: rect).isEmpty, "Expected empty path for \(glyph) in \(rect)")
+            }
+        }
+
+        let grid = CGRect(x: 0, y: 0, width: 24, height: 24)
+        for glyph in [ActionGlyph.copy, .save, .ocr, .pin, .edit, .pen, .rect, .mosaic, .scrollCapture] {
+            let bounds = glyph.path(in: grid).boundingRect
+            #expect(!bounds.isEmpty, "Empty path for \(glyph)")
+            #expect(bounds.minX >= 3.8 && bounds.maxX <= 20.2, "X out of bounds for \(glyph): \(bounds)")
+            #expect(bounds.minY >= 3.8 && bounds.maxY <= 20.2, "Y out of bounds for \(glyph): \(bounds)")
+            #expect(bounds.width >= 14.5 && bounds.width <= 16.2, "Width drift for \(glyph): \(bounds.width)")
+            #expect(bounds.height >= 14.5 && bounds.height <= 16.2, "Height drift for \(glyph): \(bounds.height)")
+            #expect(abs(bounds.midX - 12.0) <= 0.5, "midX drift for \(glyph): \(bounds.midX)")
+            #expect(abs(bounds.midY - 12.0) <= 0.5, "midY drift for \(glyph): \(bounds.midY)")
+        }
+        for glyph in [ActionGlyph.arrow, .text, .close, .more, .chevronUp, .chevronDown, .check] {
+            let bounds = glyph.path(in: grid).boundingRect
+            #expect(!bounds.isEmpty, "Empty path for \(glyph)")
+            #expect(bounds.minX >= 4.0 && bounds.maxX <= 20.0, "X out of bounds for \(glyph): \(bounds)")
+            #expect(bounds.minY >= 4.0 && bounds.maxY <= 20.0, "Y out of bounds for \(glyph): \(bounds)")
+            #expect(abs(bounds.midX - 12.0) <= 0.5, "midX drift for \(glyph): \(bounds.midX)")
+            #expect(abs(bounds.midY - 12.0) <= 0.5, "midY drift for \(glyph): \(bounds.midY)")
+        }
+        let moreImage = ActionGlyph.more.image(size: 15.5, strokeWidthRatio: 2.0 / 24.0)
+        #expect(moreImage.isTemplate)
+        #expect(moreImage.size == NSSize(width: 15.5, height: 15.5))
+        let chevronImage = ActionGlyph.chevronDown.image(size: 10, strokeWidthRatio: 2.2 / 24.0, color: .white)
+        #expect(!chevronImage.isTemplate)
+        #expect(chevronImage.size == NSSize(width: 10, height: 10))
+    }
+
+    @Test("Batch 1 localization strings exist and catalogs contain no duplicate keys")
+    @MainActor func batch1LocalizationAndNoDuplicateKeys() throws {
+        let suite = "modaShot.batch1.localization.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let locale = AppLocale(defaults: defaults)
+        locale.preference = .english
+        #expect(locale.string("画笔（标注中 P）") == "Pen (P while annotating)")
+        #expect(locale.string("已复制") == "Copied")
+        try Smoke.checkLanguage()
+
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        for rel in ["Resources/en.lproj/Localizable.strings", "Resources/zh-Hans.lproj/Localizable.strings"] {
+            let text = try String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)
+            var seen = Set<String>()
+            var duplicates: [String] = []
+            for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                guard line.hasPrefix("\""), let range = line.range(of: "\" = \"") else { continue }
+                let key = String(line[line.index(after: line.startIndex)..<range.lowerBound])
+                if !seen.insert(key).inserted { duplicates.append(key) }
+            }
+            #expect(duplicates.isEmpty, "Duplicate keys in \(rel): \(duplicates)")
+        }
+    }
 }

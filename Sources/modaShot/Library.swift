@@ -1,4 +1,5 @@
 import AppKit
+import ModaDesign
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -535,49 +536,42 @@ struct PreviewView: View {
     @ObservedObject var card: PreviewCard
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.colorScheme) private var colorScheme
 
     @ObservedObject private var recall = Studio.shared.recall
     private var vertical: Bool { card.size.width < 150 }
     private var showingTools: Bool { card.alwaysShowTools || card.hovering || voiceOver }
 
+    static func showsCopyLabel(for cardWidth: CGFloat) -> Bool {
+        cardWidth >= 210
+    }
+
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let isDark = colorScheme == .dark
         picture
             .frame(width: card.size.width, height: card.size.height)
-            .background(Color(nsColor: Theme.workspace)).clipShape(shape)
-            .overlay {
-                Group {
-                    shape.strokeBorder(.white.opacity(0.88), lineWidth: 2)
-                    shape.strokeBorder(.black.opacity(0.12), lineWidth: 0.5)
-                }.allowsHitTesting(false)
-            }
-            .contentShape(shape)
+            .background(Color(nsColor: Theme.workspace))
             .overlay(alignment: .top) {
                 if card.longAxis != nil {
                     Text(verbatim: "\(card.image.width) × \(card.image.height)")
                         .font(.caption.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-                        .padding(.horizontal, 8).frame(height: 22).floatingSurface(Capsule())
-                        .padding(.top, 11).padding(.horizontal, 40).allowsHitTesting(false)
+                        .foregroundStyle(Theme.ink)
+                        .padding(.horizontal, 8).frame(height: 22)
+                        .previewGlassSurface(Capsule(style: .circular), shadow: false)
+                        .padding(.top, 8).padding(.horizontal, 36).allowsHitTesting(false)
                 }
             }
-            .contextMenu { moreActions }
             .overlay(alignment: .topTrailing) {
                 if showingTools {
-                    Menu { moreActions } label: {
-                        Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(Theme.ink)
-                    }.menuStyle(.borderlessButton).menuIndicator(.hidden)
-                        .frame(width: 27, height: 27).floatingSurface(Circle()).padding(9)
-                        .accessibilityLabel(tr("更多操作")).help(tr("更多操作"))
+                    PreviewMoreButton { moreActions }
+                        .padding(8)
                 }
             }
             .overlay(alignment: .topLeading) {
                 if showingTools {
-                    Button(action: card.close) {
-                        Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
-                            .frame(width: 27, height: 27).contentShape(Circle())
-                    }.buttonStyle(.plain).floatingSurface(Circle()).padding(9)
-                        .accessibilityLabel(tr("关闭预览")).help(tr("关闭预览"))
+                    PreviewCornerCloseButton(action: card.close)
+                        .padding(8)
                 }
             }
             .overlay(alignment: vertical ? .bottomTrailing : .bottom) {
@@ -588,15 +582,33 @@ struct PreviewView: View {
             }
             .overlay {
                 if let notice = card.notice, !showingTools || notice == .empty {
+                    let green = previewConfirmedGreen(isDark: isDark)
                     HStack(spacing: 5) {
-                        Image(systemName: notice == .empty ? "text.magnifyingglass" : "checkmark.circle.fill").foregroundStyle(.green)
-                        if !vertical { Text(tr(notice.rawValue)).font(.callout.weight(.medium)) }
-                    }.padding(.horizontal, 10).frame(height: 28).floatingSurface(Capsule())
-                        .padding(9).accessibilityLabel(tr(notice.rawValue)).allowsHitTesting(false)
+                        Image(systemName: notice == .empty ? "text.magnifyingglass" : "checkmark.circle.fill")
+                            .foregroundStyle(notice == .empty ? Theme.ink.opacity(0.76) : green)
+                        if !vertical { Text(tr(notice.rawValue)).font(.system(size: 12, weight: .medium)) }
+                    }
+                    .foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .previewGlassSurface(Capsule(style: .circular))
+                    .padding(8)
+                    .accessibilityLabel(tr(notice.rawValue))
+                    .allowsHitTesting(false)
                 }
             }
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(
+                    isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.10),
+                    lineWidth: 0.5
+                )
+                .allowsHitTesting(false)
+            }
+            .contentShape(shape)
+            .contextMenu { moreActions }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: card.hovering)
-            .animation(.easeOut(duration: 0.12), value: card.notice)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: card.notice)
             .environment(\.appearsActive, true)
     }
 
@@ -646,48 +658,296 @@ struct PreviewView: View {
         Button(tr("关闭全部浮窗")) { card.closeAll?() }
     }
 
-    // 浮窗可以比完整操作栏窄。先缩小按钮，仍放不下时只留复制、保存和标注，其余在「更多操作」中。
+    // 浮窗可以比完整操作栏窄。优先展示带文字的「复制」，放不下时依次收起次要图标与文字，始终保留复制、保存和标注。
     @ViewBuilder private var actions: some View {
         if vertical {
-            strip(35, full: false).padding(10)
+            strip(labeledCopy: false, full: false).padding(8)
         } else {
-            ViewThatFits(in: .horizontal) {
-                strip(35, full: true)
-                strip(30, full: true)
-                strip(35, full: false)
+            Group {
+                if Self.showsCopyLabel(for: card.size.width) {
+                    ViewThatFits(in: .horizontal) {
+                        strip(labeledCopy: true, full: true)
+                        strip(labeledCopy: true, full: false)
+                        strip(labeledCopy: false, full: true)
+                        strip(labeledCopy: false, full: false)
+                    }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        strip(labeledCopy: false, full: true)
+                        strip(labeledCopy: false, full: false)
+                    }
+                }
             }
             // 矮浮窗的操作栏与角上的关闭、更多按钮同高，两侧要让出它们的位置。
-            .padding(.horizontal, card.size.height < 100 ? 37 : 10).padding(.vertical, 10)
+            .padding(.horizontal, card.size.height < 100 ? 34 : 8).padding(.vertical, 8)
         }
     }
 
-    private func strip(_ side: CGFloat, full: Bool) -> some View {
-        let layout = vertical ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
+    private func strip(labeledCopy: Bool, full: Bool) -> some View {
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 2))
         return layout {
-            ToolButton(
-                symbol: card.notice == .copied ? "checkmark.circle.fill" : "square.on.square",
-                title: tr("复制"), active: card.notice == .copied, size: 15, buttonSize: side
+            PreviewCopyButton(
+                copied: card.notice == .copied,
+                showsLabel: labeledCopy
             ) {
                 card.action(copy: true)
-            }.disabled(card.working)
-            ToolButton(
-                symbol: card.notice == .saved ? "checkmark.circle.fill" : "square.and.arrow.down",
-                title: tr("保存…"), active: card.notice == .saved, size: 15, buttonSize: side
+            }
+            .disabled(card.working)
+            if vertical {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: 12, height: 0.5)
+                    .padding(.vertical, 2)
+            } else {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: 0.5, height: 12)
+                    .padding(.horizontal, 3)
+            }
+            PreviewDockIconButton(
+                glyph: card.notice == .saved ? .check : .save,
+                title: card.notice == .saved ? tr("已保存") : tr("保存…"),
+                confirmed: card.notice == .saved
             ) {
                 card.action(copy: false)
-            }.disabled(card.working)
+            }
+            .disabled(card.working)
             if full {
-                ToolButton(symbol: "text.viewfinder", title: tr("识别并复制文字"), size: 15, buttonSize: side) {
+                PreviewDockIconButton(glyph: .ocr, title: tr("识别并复制文字")) {
                     card.scan(qr: false)
-                }.disabled(card.working)
-                ToolButton(symbol: "pin", title: tr("置顶图片"), size: 15, buttonSize: side, perform: card.pin)
+                }
+                .disabled(card.working)
+                PreviewDockIconButton(glyph: .pin, title: tr("置顶图片"), action: card.pin)
                     .disabled(card.working)
             }
-            Button(action: card.edit) {
-                Image(systemName: "pencil").font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white).frame(width: side - 1, height: side - 1)
-                    .background(Theme.accentFill, in: Circle()).contentShape(Circle())
-            }.buttonStyle(.plain).accessibilityLabel(tr("标注")).help(tr("标注"))
-        }.padding(5).floatingSurface(Capsule())
+            PreviewDockIconButton(glyph: .edit, title: tr("标注"), action: card.edit)
+        }
+        .padding(.horizontal, vertical ? 3 : 4)
+        .padding(.vertical, vertical ? 4 : 3)
+        .previewGlassSurface(Capsule(style: .circular))
+    }
+}
+
+private func previewConfirmedGreen(isDark: Bool) -> Color {
+    isDark
+        ? Color(.sRGB, red: 74.0 / 255.0, green: 222.0 / 255.0, blue: 128.0 / 255.0, opacity: 1)
+        : Color(.sRGB, red: 21.0 / 255.0, green: 128.0 / 255.0, blue: 61.0 / 255.0, opacity: 1)
+}
+
+private struct PreviewGlassModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let shadow: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let isDark = colorScheme == .dark
+        content
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(
+                        isDark
+                            ? Color(.sRGB, red: 28.0 / 255.0, green: 30.0 / 255.0, blue: 38.0 / 255.0, opacity: 0.78)
+                            : Color.white.opacity(0.76)
+                    )
+                }
+            }
+            .overlay(
+                shape.strokeBorder(
+                    isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                    lineWidth: 0.5
+                )
+                .allowsHitTesting(false)
+            )
+            .shadow(color: .black.opacity(shadow ? (isDark ? 0.30 : 0.12) : 0), radius: 6, y: 2)
+    }
+}
+
+private extension View {
+    func previewGlassSurface<S: InsettableShape>(_ shape: S, shadow: Bool = true) -> some View {
+        modifier(PreviewGlassModifier(shape: shape, shadow: shadow))
+    }
+}
+
+private struct PreviewAccentPillStyle: ButtonStyle {
+    let confirmed: Bool
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @ViewState private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = Capsule(style: .circular)
+        let isDark = colorScheme == .dark
+        configuration.label
+            .background {
+                if confirmed {
+                    shape.fill(Color.green.opacity(isDark ? 0.20 : 0.14))
+                } else {
+                    ZStack {
+                        shape.fill(Theme.accentFill)
+                        shape.fill(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.10), .clear],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    }
+                }
+            }
+            .overlay {
+                if !confirmed {
+                    shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                }
+            }
+            .overlay {
+                if !confirmed {
+                    shape.fill(
+                        configuration.isPressed
+                            ? Color.black.opacity(0.14)
+                            : (hovered && enabled ? Color.white.opacity(0.10) : .clear)
+                    )
+                } else {
+                    shape.fill(
+                        configuration.isPressed
+                            ? Color.green.opacity(0.10)
+                            : (hovered && enabled ? Color.green.opacity(0.06) : .clear)
+                    )
+                }
+            }
+            .contentShape(shape)
+            .opacity(enabled ? 1 : 0.45)
+            .onHover { hovered = $0 }
+            .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reduceMotion), value: hovered)
+            .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reduceMotion), value: configuration.isPressed)
+    }
+}
+
+private struct PreviewGhostCircleStyle: ButtonStyle {
+    let confirmed: Bool
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @ViewState private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let isDark = colorScheme == .dark
+        let fill: Color = if confirmed {
+            Color.green.opacity(isDark ? 0.20 : 0.14)
+        } else if configuration.isPressed {
+            Color.primary.opacity(0.12)
+        } else if hovered && enabled {
+            Color.primary.opacity(0.08)
+        } else {
+            .clear
+        }
+        configuration.label
+            .background(fill, in: Circle())
+            .contentShape(Circle())
+            .opacity(enabled ? 1 : 0.35)
+            .onHover { hovered = $0 }
+            .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reduceMotion), value: hovered)
+            .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reduceMotion), value: configuration.isPressed)
+    }
+}
+
+private struct PreviewCopyButton: View {
+    let copied: Bool
+    let showsLabel: Bool
+    let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let confirmedInk = previewConfirmedGreen(isDark: colorScheme == .dark)
+        Button(action: action) {
+            HStack(spacing: 4) {
+                ActionGlyphView(
+                    glyph: copied ? .check : .copy,
+                    size: 14,
+                    strokeWidthRatio: copied ? 2.25 / 24.0 : 2.0 / 24.0
+                )
+                if showsLabel {
+                    Text(copied ? tr("已复制") : tr("复制"))
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+            .foregroundStyle(copied ? confirmedInk : .white)
+            .padding(.horizontal, showsLabel ? 9 : 0)
+            .frame(minWidth: 24, minHeight: 24, maxHeight: 24)
+        }
+        .buttonStyle(PreviewAccentPillStyle(confirmed: copied))
+        .accessibilityLabel(copied ? tr("已复制") : tr("复制"))
+        .help(tr("复制"))
+    }
+}
+
+private struct PreviewDockIconButton: View {
+    let glyph: ActionGlyph
+    let title: String
+    var confirmed = false
+    let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @ViewState private var hovered = false
+
+    var body: some View {
+        let confirmedInk = previewConfirmedGreen(isDark: colorScheme == .dark)
+        Button(action: action) {
+            ActionGlyphView(
+                glyph: glyph,
+                size: 15.5,
+                strokeWidthRatio: confirmed ? 2.2 / 24.0 : 1.9 / 24.0
+            )
+            .foregroundStyle(confirmed ? confirmedInk : Theme.ink.opacity(hovered ? 1.0 : 0.76))
+            .frame(width: 24, height: 24)
+        }
+        .buttonStyle(PreviewGhostCircleStyle(confirmed: confirmed))
+        .onHover { hovered = $0 }
+        .accessibilityLabel(title)
+        .help(title)
+    }
+}
+
+private struct PreviewCornerCloseButton: View {
+    let action: () -> Void
+    @ViewState private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(Theme.ink.opacity(hovered ? 1.0 : 0.78))
+                .frame(width: 22, height: 22)
+        }
+        .buttonStyle(PreviewGhostCircleStyle(confirmed: false))
+        .previewGlassSurface(Circle())
+        .onHover { hovered = $0 }
+        .accessibilityLabel(tr("关闭预览"))
+        .help(tr("关闭预览"))
+    }
+}
+
+private struct PreviewMoreButton<MenuContent: View>: View {
+    @ViewBuilder let menuContent: () -> MenuContent
+    @ViewState private var hovered = false
+
+    var body: some View {
+        Menu(content: menuContent) {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.ink.opacity(hovered ? 1.0 : 0.78))
+                .frame(width: 22, height: 22)
+                .background(Color.primary.opacity(hovered ? 0.08 : 0), in: Circle())
+                .contentShape(Circle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 22, height: 22)
+        .previewGlassSurface(Circle())
+        .onHover { hovered = $0 }
+        .accessibilityLabel(tr("更多操作"))
+        .help(tr("更多操作"))
     }
 }

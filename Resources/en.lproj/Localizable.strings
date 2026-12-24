@@ -662,10 +662,9 @@
 "导出诊断包时附加当前标注截图" = "Attach annotated screenshot to diagnostic bundle";
 "默认不附带截图图像或 OCR 原文，开启后仅在手动导出诊断包时附带当前标注图。" = "Screenshots and OCR text are excluded by default. Enable to include the current annotated image only when manually exporting a diagnostic bundle.";
 
-"编辑" = "Edit";
 "在编辑器中打开" = "Open in Editor";
 "单击选窗　拖拽框选" = "Click to snap window   Drag to select";
-"展开标注工具　E" = "Expand Annotation Tools  E";
+"画笔（标注中 P）" = "Pen (P while annotating)";
 "快速启动器" = "Quick Launcher";
 "欢迎使用 modaShot" = "Welcome to modaShot";
 "新手引导…" = "Onboarding…";
