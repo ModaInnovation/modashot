@@ -25,10 +25,16 @@ final class RecordingStore: ObservableObject {
         }
         deinit { close(fd) }
     }
+    private struct LeaseEntry {
+        let url: URL
+        let lease: Lease
+    }
     nonisolated static let directory = URL.applicationSupportDirectory.appendingPathComponent("modaShot/Recordings", isDirectory: true)
     private let manager = FileManager.default
     let root: URL
-    private var leases: [URL: Lease] = [:]
+    private let rootKey: String
+    private var leases: [String: LeaseEntry] = [:]
+    private var damagedFolderKeys = Set<String>()
     @Published private(set) var bytes: Int64 = 0
     @Published private(set) var unexportedCount = 0
     @Published private(set) var unexportedBytes: Int64 = 0
@@ -42,8 +48,55 @@ final class RecordingStore: ObservableObject {
         recovering = value
     }
 
+    nonisolated static func canonicalURL(_ url: URL, isDirectory: Bool? = nil) -> URL {
+        let standardized = url.standardizedFileURL
+        let fm = FileManager.default
+        var current = standardized
+        var missing: [String] = []
+        while !fm.fileExists(atPath: current.path) {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            missing.append(current.lastPathComponent)
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath().standardizedFileURL
+        for (index, component) in missing.reversed().enumerated() {
+            let isLast = index == missing.count - 1
+            if isLast, let isDirectory {
+                resolved.appendPathComponent(component, isDirectory: isDirectory)
+            } else {
+                resolved.appendPathComponent(component, isDirectory: true)
+            }
+        }
+        if missing.isEmpty, let isDirectory {
+            return URL(fileURLWithPath: resolved.path, isDirectory: isDirectory)
+        }
+        return resolved.standardizedFileURL
+    }
+
+    nonisolated static func folderKey(_ url: URL) -> String {
+        var path = canonicalURL(url).path
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        return path
+    }
+
+    private nonisolated static func lstatMode(_ url: URL) -> mode_t? {
+        var path = url.path
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        return st.st_mode & S_IFMT
+    }
+
+    private func isOwnedFolderURL(_ url: URL) -> Bool {
+        Self.lstatMode(url) == S_IFDIR
+            && Self.folderKey(url.deletingLastPathComponent()) == rootKey
+    }
+
     init(root: URL = RecordingStore.directory) {
-        self.root = root
+        let canonicalRoot = Self.canonicalURL(root, isDirectory: true)
+        self.root = canonicalRoot
+        self.rootKey = Self.folderKey(canonicalRoot)
     }
     nonisolated static func available(_ directory: URL) -> Int64? {
         let attributes = try? FileManager.default.attributesOfFileSystem(forPath: directory.path)
@@ -61,7 +114,7 @@ final class RecordingStore: ObservableObject {
             guard let lease = Lease(folder) else { throw ShotError(tr("无法创建录制缓存。")) }
             let metadata = Metadata(name: name, gif: mode == .gif, fps: fps)
             try JSONEncoder().encode(metadata).write(to: folder.appendingPathComponent("clip.json"), options: .atomic)
-            leases[folder] = lease
+            leases[Self.folderKey(folder)] = LeaseEntry(url: folder, lease: lease)
             return folder
         } catch {
             try? manager.removeItem(at: folder)
@@ -71,36 +124,53 @@ final class RecordingStore: ObservableObject {
     private func folders() throws -> [URL] {
         guard manager.fileExists(atPath: root.path) else { return [] }
         return try manager.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            .filter { url in
+            .compactMap { url in
                 guard UUID(uuidString: url.lastPathComponent) != nil,
-                    let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
-                return values.isDirectory == true && values.isSymbolicLink != true
+                    Self.lstatMode(url) == S_IFDIR,
+                    let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                    values.isDirectory == true && values.isSymbolicLink != true
+                else { return nil }
+                return root.appendingPathComponent(url.lastPathComponent, isDirectory: true)
             }
     }
     private func parts(_ folder: URL) throws -> [URL] {
         try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            .filter { file in
+            .compactMap { file in
                 let attrs = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                return file.pathExtension == "mp4" && attrs?.isRegularFile == true && attrs?.isSymbolicLink != true
+                guard file.pathExtension == "mp4",
+                    Self.lstatMode(file) == S_IFREG,
+                    attrs?.isRegularFile == true && attrs?.isSymbolicLink != true
+                else { return nil }
+                return folder.appendingPathComponent(file.lastPathComponent, isDirectory: false)
             }.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
     private func exported(_ folder: URL) -> Bool {
-        manager.fileExists(atPath: folder.appendingPathComponent("exported").path)
+        Self.lstatMode(folder.appendingPathComponent("exported")) == S_IFREG
     }
     private func consumed(_ folder: URL) -> Bool {
-        manager.fileExists(atPath: folder.appendingPathComponent("consumed").path)
+        Self.lstatMode(folder.appendingPathComponent("consumed")) == S_IFREG
     }
     private func isSettled(_ folder: URL) -> Bool {
         exported(folder) || consumed(folder)
     }
     func markExported(_ clip: Clip) throws {
-        guard let folder = clip.files.first?.deletingLastPathComponent(), leases[folder] != nil else { return }
-        try Data().write(to: folder.appendingPathComponent("exported"), options: .atomic)
+        guard let rawFolder = clip.files.first?.deletingLastPathComponent(),
+            isOwnedFolderURL(rawFolder),
+            let entry = leases[Self.folderKey(rawFolder)]
+        else { return }
+        let marker = entry.url.appendingPathComponent("exported")
+        guard Self.lstatMode(marker) != S_IFLNK else { return }
+        try Data().write(to: marker, options: .atomic)
         refreshSize()
     }
     func markConsumed(_ clip: Clip) throws {
-        guard let folder = clip.files.first?.deletingLastPathComponent(), leases[folder] != nil else { return }
-        try Data().write(to: folder.appendingPathComponent("consumed"), options: .atomic)
+        guard let rawFolder = clip.files.first?.deletingLastPathComponent(),
+            isOwnedFolderURL(rawFolder),
+            let entry = leases[Self.folderKey(rawFolder)]
+        else { return }
+        let marker = entry.url.appendingPathComponent("consumed")
+        guard Self.lstatMode(marker) != S_IFLNK else { return }
+        try Data().write(to: marker, options: .atomic)
         refreshSize()
     }
     func recover() async -> [Clip] {
@@ -113,11 +183,16 @@ final class RecordingStore: ObservableObject {
         var clips: [Clip] = []
         do {
             for folder in try folders() {
-                guard leases[folder] == nil, let lease = Lease(folder) else { continue }
-                leases[folder] = lease
+                let key = Self.folderKey(folder)
+                guard leases[key] == nil, let lease = Lease(folder) else { continue }
+                leases[key] = LeaseEntry(url: folder, lease: lease)
                 if isSettled(folder) { continue }
                 do {
-                    let info = try JSONDecoder().decode(Metadata.self, from: Data(contentsOf: folder.appendingPathComponent("clip.json")))
+                    let metadataURL = folder.appendingPathComponent("clip.json")
+                    guard Self.lstatMode(metadataURL) == S_IFREG else {
+                        throw ShotError(tr("录制片段无法读取。"))
+                    }
+                    let info = try JSONDecoder().decode(Metadata.self, from: Data(contentsOf: metadataURL))
                     guard (1...120).contains(info.fps) else { throw ShotError(tr("录制片段无法读取。")) }
                     let candidates = try parts(folder)
                     if candidates.isEmpty {
@@ -127,12 +202,18 @@ final class RecordingStore: ObservableObject {
                     var valid: [URL] = []
                     for part in candidates {
                         if (try? await MediaExport.validateVideo(part)) != nil { valid.append(part) }
-                        else { damaged += 1 }
+                        else {
+                            damagedFolderKeys.insert(key)
+                            damaged = damagedFolderKeys.count
+                        }
                     }
                     guard !valid.isEmpty else { continue }
                     clips.append(Clip(files: valid, mode: info.gif ? .gif : .video, fps: info.fps,
                         name: tr("已恢复 · %@", info.name)))
-                } catch { damaged += 1 }
+                } catch {
+                    damagedFolderKeys.insert(key)
+                    damaged = damagedFolderKeys.count
+                }
             }
         } catch { message = error.localizedDescription }
         return clips
@@ -144,7 +225,9 @@ final class RecordingStore: ObservableObject {
             var unexportedSize: Int64 = 0
             var settledFolders = 0
             var settledSize: Int64 = 0
+            var existingKeys = Set<String>()
             for folder in try folders() {
+                existingKeys.insert(Self.folderKey(folder))
                 var folderBytes: Int64 = 0
                 let clips = try parts(folder)
                 for part in clips {
@@ -160,6 +243,8 @@ final class RecordingStore: ObservableObject {
                     unexportedSize += folderBytes
                 }
             }
+            damagedFolderKeys.formIntersection(existingKeys)
+            damaged = damagedFolderKeys.count
             bytes = total
             unexportedCount = unexportedFolders
             unexportedBytes = unexportedSize
@@ -172,39 +257,46 @@ final class RecordingStore: ObservableObject {
         if files.allSatisfy({ $0 == "clip.json" }) { try remove(folder) }
     }
     func remove(_ folder: URL) throws {
-        guard leases[folder] != nil else { return }
-        try manager.removeItem(at: folder)
-        leases[folder] = nil
+        let key = Self.folderKey(folder)
+        guard isOwnedFolderURL(folder), let entry = leases[key] else { return }
+        try manager.removeItem(at: entry.url)
+        leases[key] = nil
+        damagedFolderKeys.remove(key)
+        damaged = damagedFolderKeys.count
     }
     func cleanExported(excluding protected: Set<URL>) -> Set<URL> {
-        let protectedNormalized = Set(protected.map { $0.resolvingSymlinksInPath() })
+        guard !recovering else { return [] }
+        let protectedKeys = Set(protected.map(Self.folderKey))
         var removed = Set<URL>()
         message = ""
-        for folder in Array(leases.keys) where !protectedNormalized.contains(folder.resolvingSymlinksInPath()) && isSettled(folder) {
+        for (key, entry) in Array(leases) where !protectedKeys.contains(key) && isSettled(entry.url) {
             do {
-                try remove(folder)
-                removed.insert(folder)
+                try remove(entry.url)
+                removed.insert(entry.url)
             } catch { message = error.localizedDescription }
         }
         refreshSize()
         return removed
     }
     func unexportedFolders(excluding protected: Set<URL>) -> Set<URL> {
-        let protectedNormalized = Set(protected.map { $0.resolvingSymlinksInPath() })
-        return Set(leases.keys.filter { !protectedNormalized.contains($0.resolvingSymlinksInPath()) && !isSettled($0) })
+        guard !recovering else { return [] }
+        let protectedKeys = Set(protected.map(Self.folderKey))
+        return Set(leases.compactMap { key, entry in
+            (!protectedKeys.contains(key) && !isSettled(entry.url)) ? entry.url : nil
+        })
     }
     func discardUnexported(excluding protected: Set<URL>) -> Set<URL> {
-        let protectedNormalized = Set(protected.map { $0.resolvingSymlinksInPath() })
+        guard !recovering else { return [] }
+        let protectedKeys = Set(protected.map(Self.folderKey))
         var removed = Set<URL>()
         message = ""
-        for folder in Array(leases.keys) where !protectedNormalized.contains(folder.resolvingSymlinksInPath()) && !isSettled(folder) {
+        for (key, entry) in Array(leases) where !protectedKeys.contains(key) && !isSettled(entry.url) {
             do {
-                try remove(folder)
-                removed.insert(folder)
+                try remove(entry.url)
+                removed.insert(entry.url)
             } catch { message = error.localizedDescription }
         }
         refreshSize()
-        if unexportedCount == 0 { damaged = 0 }
         return removed
     }
     func openInFinder() {
@@ -221,6 +313,14 @@ struct RecordingStorageSettings: View {
 
     private func formattedBytes(_ value: Int64) -> String {
         value.formatted(.byteCount(style: .file, spellsOutZero: false).locale(ModaLocale.shared.locale))
+    }
+
+    private var discardMessage: String {
+        let size = formattedBytes(store.unexportedBytes)
+        if store.unexportedCount == 1 {
+            return tr("将删除 1 个未导出的本地录制片段（%@），此操作无法撤销。正在录制、导出或已打开的录制窗口不会被删除。", size)
+        }
+        return tr("将删除 %ld 个未导出的本地录制片段（%@），此操作无法撤销。正在录制、导出或已打开的录制窗口不会被删除。", store.unexportedCount, size)
     }
 
     @ViewBuilder private var rows: some View {
@@ -243,7 +343,7 @@ struct RecordingStorageSettings: View {
         ModaSettingRow(
             tr("未导出录制"),
             "tray.full",
-            detail: store.unexportedCount > 0 ? tr("可在「最近捕捉」中重新打开导出。") : nil
+            detail: !studio.unexportedRecordings.isEmpty ? tr("可在「最近捕捉」中重新打开导出。") : nil
         ) {
             HStack(spacing: 8) {
                 Text(store.unexportedCount == 0 ? tr("无") : tr("%ld 个 · %@", store.unexportedCount, formattedBytes(store.unexportedBytes)))
@@ -268,7 +368,7 @@ struct RecordingStorageSettings: View {
             Button(tr("取消"), role: .cancel) {}
             Button(tr("清空"), role: .destructive) { _ = studio.discardUnexportedRecordings() }
         } message: {
-            Text(tr("将删除 %ld 个未导出的本地录制片段（%@），此操作无法撤销。正在录制或导出中的片段不会被删除。", store.unexportedCount, formattedBytes(store.unexportedBytes)))
+            Text(discardMessage)
         }
         ModaSettingsDivider()
         ModaSettingRow(tr("缓存文件夹"), "folder") {

@@ -7,11 +7,12 @@ import Testing
 
 @Suite("Recording update block", .serialized)
 struct RecordingUpdateBlockTests {
+    // Deliberately return the unresolved temporary URL (e.g. /var/...) so tests exercise RecordingStore canonicalization.
     private static func makeTempRoot(_ prefix: String) throws -> URL {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("modaShot-\(prefix)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        return root.resolvingSymlinksInPath()
+        return root
     }
 
     private static func makeValidMP4(at url: URL) async throws {
@@ -104,16 +105,151 @@ struct RecordingUpdateBlockTests {
             let fresh = RecordingStore(root: root)
             let recovered = await fresh.recover()
             #expect(recovered.count == 1)
-            #expect(recovered.first?.files.first?.deletingLastPathComponent().resolvingSymlinksInPath() == unexportedFolder.resolvingSymlinksInPath())
+            #expect(recovered.first?.files.first?.deletingLastPathComponent() == unexportedFolder)
 
             let removed = fresh.cleanExported(excluding: [])
-            // Compare parent (still on disk) and folder name because Foundation skips /private stripping on deleted paths.
-            #expect(removed.count == 1)
-            #expect(removed.first?.lastPathComponent == consumedFolder.lastPathComponent)
-            #expect(removed.first?.deletingLastPathComponent().resolvingSymlinksInPath() == root.resolvingSymlinksInPath())
+            #expect(removed == [consumedFolder])
             #expect(!FileManager.default.fileExists(atPath: consumedFolder.path))
             #expect(FileManager.default.fileExists(atPath: unexportedFolder.path))
         }
+    }
+
+    @Test("Canonicalization handles symlinked roots while rejecting symlink escapes inside Recordings")
+    @MainActor func symlinkedRootAndSymlinkEscapeRejection() async throws {
+        let base = try Self.makeTempRoot("symlink")
+        let fm = FileManager.default
+        let realRoot = base.appendingPathComponent("real", isDirectory: true)
+        let symlinkRoot = base.appendingPathComponent("link", isDirectory: true)
+        let outsideDir = base.appendingPathComponent("outside-\(UUID().uuidString)", isDirectory: true)
+        let outsideMP4 = base.appendingPathComponent("outside.mp4")
+        defer { try? fm.removeItem(at: base) }
+
+        try fm.createDirectory(at: realRoot, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: symlinkRoot, withDestinationURL: realRoot)
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        let outsideDirMP4 = outsideDir.appendingPathComponent("000000.mp4")
+        try await Self.makeValidMP4(at: outsideDirMP4)
+        try Data("{\"name\":\"outside\",\"gif\":false,\"fps\":30}".utf8)
+            .write(to: outsideDir.appendingPathComponent("clip.json"))
+        try await Self.makeValidMP4(at: outsideMP4)
+
+        // (a) Unresolved symlinked root + trailing-slash-free URL matching
+        var store: RecordingStore? = RecordingStore(root: symlinkRoot)
+        let createdFolder = try store!.create(name: "via-link", mode: .video, fps: 30)
+        let realCreatedFolder = realRoot.appendingPathComponent(createdFolder.lastPathComponent, isDirectory: true)
+        let unresolvedFile = symlinkRoot
+            .appendingPathComponent(createdFolder.lastPathComponent, isDirectory: true)
+            .appendingPathComponent("000000.mp4")
+        try await Self.makeValidMP4(at: unresolvedFile)
+        let clipViaLink = Clip(files: [unresolvedFile], mode: .video, fps: 30, name: "via-link")
+
+        try store!.markConsumed(clipViaLink)
+        #expect(fm.fileExists(atPath: realCreatedFolder.appendingPathComponent("consumed").path))
+
+        let noTrailingSlash = URL(fileURLWithPath: symlinkRoot.appendingPathComponent(createdFolder.lastPathComponent).path, isDirectory: false)
+        #expect(store!.cleanExported(excluding: [noTrailingSlash]).isEmpty)
+        #expect(fm.fileExists(atPath: realCreatedFolder.path))
+        store = nil
+
+        do {
+            let fresh = RecordingStore(root: symlinkRoot)
+            #expect(await fresh.recover().isEmpty)
+            let removed = fresh.cleanExported(excluding: [])
+            #expect(removed == [createdFolder])
+            #expect(!fm.fileExists(atPath: realCreatedFolder.path))
+        }
+
+        // (b) Symlinked directory and symlinked .mp4 inside realRoot must be ignored and never modified/deleted.
+        let escapeDirUUID = UUID().uuidString
+        let escapeDirLink = realRoot.appendingPathComponent(escapeDirUUID, isDirectory: true)
+        try fm.createSymbolicLink(at: escapeDirLink, withDestinationURL: outsideDir)
+
+        let legitWithLinkedMP4 = realRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: legitWithLinkedMP4, withIntermediateDirectories: true)
+        try Data("{\"name\":\"linked-mp4\",\"gif\":false,\"fps\":30}".utf8)
+            .write(to: legitWithLinkedMP4.appendingPathComponent("clip.json"))
+        let linkedMP4 = legitWithLinkedMP4.appendingPathComponent("000000.mp4")
+        try fm.createSymbolicLink(at: linkedMP4, withDestinationURL: outsideMP4)
+
+        let checker = RecordingStore(root: symlinkRoot)
+        let recovered = await checker.recover()
+        #expect(recovered.isEmpty)
+        #expect(checker.bytes == 0)
+        #expect(checker.unexportedCount == 0)
+
+        let escapeClip = Clip(files: [escapeDirLink.appendingPathComponent("000000.mp4")], mode: .video, fps: 30, name: "escape")
+        try checker.markExported(escapeClip)
+        try checker.markConsumed(escapeClip)
+        try checker.remove(escapeDirLink)
+        _ = checker.cleanExported(excluding: [])
+        _ = checker.discardUnexported(excluding: [])
+
+        #expect(fm.fileExists(atPath: outsideDir.path))
+        #expect(fm.fileExists(atPath: outsideDirMP4.path))
+        #expect(!fm.fileExists(atPath: outsideDir.appendingPathComponent("exported").path))
+        #expect(!fm.fileExists(atPath: outsideDir.appendingPathComponent("consumed").path))
+        #expect(fm.fileExists(atPath: outsideMP4.path))
+    }
+
+    @Test("autoSaveRecording is protected from discard, clean, and history eviction while transferring")
+    @MainActor func autoSaveRecordingProtectedFromDiscardCleanAndEviction() async throws {
+        let base = try Self.makeTempRoot("autosave")
+        let root = base.appendingPathComponent("cache", isDirectory: true)
+        let exportDir = base.appendingPathComponent("exports", isDirectory: true)
+        let suite = "com.modashot.autosave.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: base)
+        }
+
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        let store = RecordingStore(root: root)
+        let studio = Studio(defaults: defaults, recordings: store)
+        studio.settings.autoSaveRecordings = true
+        studio.settings.folder = exportDir
+        studio.settings.output.count = 1
+
+        let clipFolder = try store.create(name: "auto-save-clip", mode: .video, fps: 30)
+        let clipFile = clipFolder.appendingPathComponent("000000.mp4")
+        try await Self.makeValidMP4(at: clipFile)
+        let clip = Clip(files: [clipFile], mode: .video, fps: 30, name: "auto-save-clip")
+
+        // Pre-build the second MP4 outside `store` so `store` only owns `clipFolder` during discard checks,
+        // and no `await` yields the MainActor between starting auto-save and verifying protection.
+        let newerTemplate = base.appendingPathComponent("newer.mp4")
+        try await Self.makeValidMP4(at: newerTemplate)
+
+        studio.completeRecording(folder: clipFolder, clip: clip, error: nil, cancelled: false, screen: nil)
+        #expect(!studio.transferring.isEmpty)
+
+        // 1) While still unexported, `transferring` must protect `clipFolder` from explicit discard.
+        #expect(studio.discardUnexportedRecordings().isEmpty)
+        #expect(FileManager.default.fileExists(atPath: clipFolder.path))
+
+        // 2) Even after `markConsumed` (clearing `unsaved`), `transferring` must protect `clipFolder`
+        //    from both `cleanRecordings()` and `remember(_:)` history eviction.
+        studio.markConsumed(clip)
+        studio.cleanRecordings()
+        #expect(FileManager.default.fileExists(atPath: clipFolder.path))
+
+        studio.settings.autoSaveRecordings = false
+        let newerFolder = try store.create(name: "newer-clip", mode: .video, fps: 30)
+        let newerFile = newerFolder.appendingPathComponent("000000.mp4")
+        try FileManager.default.copyItem(at: newerTemplate, to: newerFile)
+        let newerClip = Clip(files: [newerFile], mode: .video, fps: 30, name: "newer-clip")
+        studio.completeRecording(folder: newerFolder, clip: newerClip, error: nil, cancelled: false, screen: nil)
+        #expect(FileManager.default.fileExists(atPath: clipFolder.path))
+
+        for _ in 0..<250 where !studio.transferring.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(studio.transferring.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: exportDir.appendingPathComponent("auto-save-clip.mp4").path))
+        #expect(FileManager.default.fileExists(atPath: clipFolder.appendingPathComponent("exported").path))
+
+        studio.cleanRecordings()
+        #expect(!FileManager.default.fileExists(atPath: clipFolder.path))
     }
 
     @Test("Studio.updateBlocker allows persisted unsaved clips while still blocking active work")
@@ -142,7 +278,8 @@ struct RecordingUpdateBlockTests {
         #expect(center.updateBlocker?() == nil)
 
         store.setRecoveringForTest(true)
-        #expect(studio.updateBlocker != nil)
+        #expect(studio.updateBlocker == tr("正在恢复录制缓存，请稍后再安装更新。"))
+        #expect(studio.updateBlocker != tr("请先导出录制，再安装更新。"))
         store.setRecoveringForTest(false)
         #expect(studio.updateBlocker == nil)
 
@@ -162,7 +299,7 @@ struct RecordingUpdateBlockTests {
         #expect(studio.updateBlocker == nil)
     }
 
-    @Test("discardUnexportedRecordings removes only inactive unexported cache folders")
+    @Test("discardUnexportedRecordings protects active, open, transferring, external, and recovering recordings")
     @MainActor func discardUnexportedProtectsActiveAndExternalFolders() throws {
         let root = try Self.makeTempRoot("discard")
         let suite = "com.modashot.discard.\(UUID().uuidString)"
@@ -181,6 +318,15 @@ struct RecordingUpdateBlockTests {
         try Data("old".utf8).write(to: unexportedFile)
         let unexportedClip = Clip(files: [unexportedFile], mode: .video, fps: 30, name: "old")
         studio.completeRecording(folder: unexportedFolder, clip: unexportedClip, error: nil, cancelled: false, screen: nil)
+
+        let openFolder = try store.create(name: "open-editor", mode: .video, fps: 30)
+        let openFile = openFolder.appendingPathComponent("000000.mp4")
+        try Data("open".utf8).write(to: openFile)
+        let openClip = Clip(files: [openFile], mode: .video, fps: 30, name: "open-editor")
+        studio.completeRecording(folder: openFolder, clip: openClip, error: nil, cancelled: false, screen: nil)
+        let openWindow = MainWindow(contentRect: CGRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+        openWindow.clip = ClipModel(openClip)
+        studio.setWindowsForTest([openWindow])
 
         let transferringFolder = try store.create(name: "transferring", mode: .video, fps: 30)
         let transferringFile = transferringFolder.appendingPathComponent("000000.mp4")
@@ -202,18 +348,52 @@ struct RecordingUpdateBlockTests {
         let externalFolder = try otherStore.create(name: "external", mode: .video, fps: 30)
         try Data("ext".utf8).write(to: externalFolder.appendingPathComponent("000000.mp4"))
 
+        // While recovering, clean/discard are strictly blocked.
+        store.setRecoveringForTest(true)
+        #expect(store.cleanExported(excluding: []).isEmpty)
+        #expect(store.discardUnexported(excluding: []).isEmpty)
+        #expect(studio.discardUnexportedRecordings().isEmpty)
+        #expect(FileManager.default.fileExists(atPath: unexportedFolder.path))
+        store.setRecoveringForTest(false)
+
         let removed = studio.discardUnexportedRecordings()
         #expect(removed == [unexportedFolder])
         #expect(!FileManager.default.fileExists(atPath: unexportedFolder.path))
+        #expect(FileManager.default.fileExists(atPath: openFolder.path))
         #expect(FileManager.default.fileExists(atPath: activeFolder.path))
         #expect(FileManager.default.fileExists(atPath: transferringFolder.path))
         #expect(FileManager.default.fileExists(atPath: externalFolder.path))
-        #expect(studio.unexportedRecordings.count == 1)
-        #expect(studio.unexportedRecordings.first?.name == "transferring")
-        #expect(studio.history.count == 1)
+        #expect(Set(studio.unexportedRecordings.map(\.name)) == ["open-editor", "transferring"])
+        #expect(studio.history.count == 2)
+
+        studio.setWindowsForTest([])
+        let removedAfterClose = studio.discardUnexportedRecordings()
+        #expect(removedAfterClose == [openFolder])
+        #expect(!FileManager.default.fileExists(atPath: openFolder.path))
+        #expect(studio.unexportedRecordings.map(\.name) == ["transferring"])
 
         studio.setRecorderForTest(nil)
         studio.transferring[transferKey] = nil
+    }
+
+    @Test("damaged folders are tracked by canonical key without double counting")
+    @MainActor func damagedFoldersTrackedByCanonicalKey() async throws {
+        let root = try Self.makeTempRoot("damaged")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        var owner: RecordingStore? = RecordingStore(root: root)
+        let folder = try owner!.create(name: "corrupt", mode: .video, fps: 30)
+        try Data("not-a-video".utf8).write(to: folder.appendingPathComponent("000000.mp4"))
+        owner = nil
+
+        let fresh = RecordingStore(root: root)
+        #expect(await fresh.recover().isEmpty)
+        #expect(fresh.damaged == 1)
+        #expect(await fresh.recover().isEmpty)
+        #expect(fresh.damaged == 1)
+        let removed = fresh.discardUnexported(excluding: [])
+        #expect(removed.count == 1)
+        #expect(fresh.damaged == 0)
     }
 
     @Test("ModaShotDiagnosticContributor reports privacy-safe recordingCache metrics")
@@ -274,7 +454,9 @@ struct RecordingUpdateBlockTests {
             "查看",
             "清空未导出…",
             "清空未导出的录制缓存？",
-            "将删除 %ld 个未导出的本地录制片段（%@），此操作无法撤销。正在录制或导出中的片段不会被删除。",
+            "将删除 1 个未导出的本地录制片段（%@），此操作无法撤销。正在录制、导出或已打开的录制窗口不会被删除。",
+            "将删除 %ld 个未导出的本地录制片段（%@），此操作无法撤销。正在录制、导出或已打开的录制窗口不会被删除。",
+            "正在恢复录制缓存，请稍后再安装更新。",
             "清空",
             "缓存文件夹",
         ]

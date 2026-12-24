@@ -745,6 +745,8 @@
 "查看" = "View";
 "清空未导出…" = "Discard Unexported…";
 "清空未导出的录制缓存？" = "Discard unexported recordings?";
-"将删除 %ld 个未导出的本地录制片段（%@），此操作无法撤销。正在录制或导出中的片段不会被删除。" = "Deletes %ld unexported local clips (%@). This cannot be undone. Active recordings or exports will not be removed.";
+"将删除 1 个未导出的本地录制片段（%@），此操作无法撤销。正在录制、导出或已打开的录制窗口不会被删除。" = "Deletes 1 unexported local clip (%@). This cannot be undone. Active recordings, exports, and open clip windows will not be removed.";
+"将删除 %ld 个未导出的本地录制片段（%@），此操作无法撤销。正在录制、导出或已打开的录制窗口不会被删除。" = "Deletes %ld unexported local clips (%@). This cannot be undone. Active recordings, exports, and open clip windows will not be removed.";
+"正在恢复录制缓存，请稍后再安装更新。" = "Restoring recording storage. Try updating again in a moment.";
 "清空" = "Discard";
 "缓存文件夹" = "Storage folder";

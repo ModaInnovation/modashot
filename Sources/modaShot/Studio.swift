@@ -157,6 +157,9 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     func setRecorderForTest(_ value: Recorder?) {
         recorder = value
     }
+    func setWindowsForTest(_ testWindows: [MainWindow]) {
+        windows = testWindows
+    }
     private var savingScreenshots = 0
     private var openRequests = Set<UUID>()
     private var icon: NSImage?
@@ -890,7 +893,9 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                         !windows.contains(where: { $0.recentID == old.id })
                     else { return false }
                     if case .recording(let clip) = old.media {
-                        return !clip.files.contains(where: { unsaved.contains($0) || transferring.values.contains($0) })
+                        let protectedKeys = Set(unsaved.map { RecordingStore.folderKey($0.deletingLastPathComponent()) })
+                            .union(transferring.values.map { RecordingStore.folderKey($0.deletingLastPathComponent()) })
+                        return !clip.files.contains(where: { protectedKeys.contains(RecordingStore.folderKey($0.deletingLastPathComponent())) })
                     }
                     return true
                 }), i > 0
@@ -900,7 +905,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             case .image(let photo): if !photo.isExample { try? FileManager.default.removeItem(at: photo.file) }
             case .recording(let clip):
                 if let folder = clip.files.first?.deletingLastPathComponent() {
-                    do { try recordings.remove(folder) } catch { recordings.message = error.localizedDescription }
+                    do {
+                        try recordings.remove(folder)
+                        recordings.refreshSize()
+                    } catch { recordings.message = error.localizedDescription }
                 }
             }
         }
@@ -1187,8 +1195,13 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             counter += 1
         }
         savingScreenshots += 1
+        let transferKey = UUID()
+        if let file = clip.files.first { transferring[transferKey] = file }
         Task {
-            defer { savingScreenshots -= 1 }
+            defer {
+                transferring[transferKey] = nil
+                savingScreenshots -= 1
+            }
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 let asset = try await clip.asset()
@@ -1208,15 +1221,22 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         let files = openFiles + Array(unsaved) + Array(transferring.values) + (clipPreview?.model.clip.files ?? [])
         let protected = Set(files.map { $0.deletingLastPathComponent() }).union(activeFolders)
         let removed = recordings.cleanExported(excluding: protected)
+        let removedKeys = Set(removed.map(RecordingStore.folderKey))
         history.removeAll { entry in
             guard case .recording(let clip) = entry.media, let file = clip.files.first else { return false }
-            return removed.contains(file.deletingLastPathComponent())
+            return removedKeys.contains(RecordingStore.folderKey(file.deletingLastPathComponent()))
         }
     }
     @discardableResult
     func discardUnexportedRecordings() -> Set<URL> {
+        guard !recordings.recovering else { return [] }
         var protected = Set<URL>()
         if let active = recorder?.directory { protected.insert(active) }
+        for win in windows {
+            if let folder = win.clip?.clip.files.first?.deletingLastPathComponent() {
+                protected.insert(folder)
+            }
+        }
         for file in transferring.values {
             protected.insert(file.deletingLastPathComponent())
         }
@@ -1225,30 +1245,19 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         {
             protected.insert(folder)
         }
-        for win in windows where win.clip?.progress != nil {
-            if let folder = win.clip?.clip.files.first?.deletingLastPathComponent() {
-                protected.insert(folder)
-            }
-        }
-        let removable = recordings.unexportedFolders(excluding: protected)
+        let removableKeys = Set(recordings.unexportedFolders(excluding: protected).map(RecordingStore.folderKey))
         if let preview = clipPreview, preview.model.progress == nil,
            let folder = preview.model.clip.files.first?.deletingLastPathComponent(),
-           removable.contains(folder)
+           removableKeys.contains(RecordingStore.folderKey(folder))
         {
             preview.close()
         }
-        for win in windows where win.clip?.progress == nil {
-            if let folder = win.clip?.clip.files.first?.deletingLastPathComponent(),
-               removable.contains(folder)
-            {
-                win.close()
-            }
-        }
         let removed = recordings.discardUnexported(excluding: protected)
-        unsaved = unsaved.filter { !removed.contains($0.deletingLastPathComponent()) }
+        let removedKeys = Set(removed.map(RecordingStore.folderKey))
+        unsaved = unsaved.filter { !removedKeys.contains(RecordingStore.folderKey($0.deletingLastPathComponent())) }
         history.removeAll { entry in
             guard case .recording(let clip) = entry.media, let file = clip.files.first else { return false }
-            return removed.contains(file.deletingLastPathComponent())
+            return removedKeys.contains(RecordingStore.folderKey(file.deletingLastPathComponent()))
         }
         return removed
     }
@@ -1262,7 +1271,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         if drafts.busy || writingFiles {
             return tr("请等待保存或导出完成，再安装更新。")
         }
-        if recordings.recovering { return tr("请先导出录制，再安装更新。") }
+        if recordings.recovering { return tr("正在恢复录制缓存，请稍后再安装更新。") }
         if windows.contains(where: { $0.editor?.hasPendingEdits == true }) {
             return tr("请保存标注或关闭编辑窗口，再安装更新。")
         }
