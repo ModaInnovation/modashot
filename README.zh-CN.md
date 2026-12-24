@@ -15,11 +15,13 @@
   <a href="README.md" lang="en">English</a>
 </p>
 
+modaShot 是免费开源的 **CleanShot X 平替**，可以看看[两者的对比](https://modainnovation.com/compare/cleanshot-alternative/zh)。它属于 Moda 系列，一套免费开源的 [Setapp 平替](https://github.com/ModaInnovation)。
+
 [![在冻结画面上调整选区、绘制箭头和直接复制截图。点击观看《Hold That.》](https://modainnovation.com/modashot/selection.webp)](https://modainnovation.com/modashot#film)
 
 按下 **⌃⌥A** 冻结画面，拖动框选，按住 **⇧** 松开鼠标，就能在选区内调整边界、标注或复制文字。想截取同一个菜单的多个细节，按 **B** 添加当前选区，再继续框选。
 
-[安装与更新](#安装与更新) · [选区操作](#选区操作) · [产品路线图](ROADMAP.md) · [本机构建](#本机构建)
+[安装与更新](#安装与更新) · [选区操作](#选区操作) · [产品路线图](ROADMAP.zh-CN.md) · [本机构建](#本机构建)
 
 ## 功能
 
@@ -81,7 +83,7 @@
 
 ## 安装与更新
 
-从[官网](https://modainnovation.com/modashot/download)或 [GitHub Releases](https://github.com/ModaInnovation/modashot/releases/latest) 下载适用于 Apple 芯片的 DMG，将应用拖入「应用程序」后启动。当前版本使用自签名证书，尚未通过 Apple 公证。如果 macOS 拦截首次启动，可在「系统设置 → 隐私与安全性」中选择「仍要打开」。
+从[官网](https://modainnovation.com/modashot/download)或 [GitHub Releases](https://github.com/ModaInnovation/modashot/releases/latest) 下载适用于 Apple 芯片的 DMG，将应用拖入「应用程序」后启动。如果 macOS 拦截首次启动，可在「系统设置 → 隐私与安全性」中选择「仍要打开」。
 
 手动启动会打开快速操作窗口，可直接截图、录制或打开图片标注。关闭窗口后，点菜单栏的「打开 modaShot」可再次打开。
 
@@ -129,3 +131,5 @@ modaShot 使用 Swift、AppKit、SwiftUI、ScreenCaptureKit 和 Vision 构建。
 ## 许可证
 
 [Apache License 2.0](LICENSE)
+
+文中提到的其他产品名称是各自所有者的商标，与 Moda Innovation 没有关联。
