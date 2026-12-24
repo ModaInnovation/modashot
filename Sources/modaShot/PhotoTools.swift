@@ -453,7 +453,7 @@ struct PinBar: View {
     private func bar<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         HStack(spacing: 3, content: content)
             .padding(.horizontal, 6).padding(.vertical, 4)
-            .darkHUDSurface(Capsule())
+            .darkHUDSurface(Capsule(style: .circular))
     }
     @ViewBuilder private var actions: some View {
         button("square.on.square", tr("复制　⌘C")) { pin.copyImage() }
@@ -484,9 +484,10 @@ private struct PinBarButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 12, weight: .medium))
+            Image(systemName: symbol).font(.system(size: 12, weight: .regular))
+                .foregroundStyle(Color.white.opacity(hovered ? 1.0 : 0.80))
                 .frame(width: 24, height: 24)
-                .background(Color.white.opacity(hovered ? 0.14 : 0), in: Circle())
+                .background(Color.white.opacity(hovered ? 0.10 : 0), in: Circle())
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)

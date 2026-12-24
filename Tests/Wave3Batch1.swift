@@ -274,8 +274,8 @@ struct Wave3Batch1Tests {
         #expect(CaptureBar.directToolTooltip(for: .pen, annotating: false) == tr("画笔（标注中 P）"))
         #expect(CaptureBar.directToolTooltip(for: .pen, annotating: true) == tr("画笔") + "　P")
         #expect(CaptureBar.directToolTooltip(for: .arrow, annotating: false) == tr("箭头") + "　A")
-        #expect(CaptureBar.annotateToggleSymbol(annotating: false) == "chevron.up.circle")
-        #expect(CaptureBar.annotateToggleSymbol(annotating: true) == "chevron.down.circle")
+        #expect(CaptureBar.annotateToggleSymbol(annotating: false) == "chevron.up")
+        #expect(CaptureBar.annotateToggleSymbol(annotating: true) == "chevron.down")
     }
 
     @Test("CaptureBar primary symbols and PreviewView Copy label collapse behave as specified")

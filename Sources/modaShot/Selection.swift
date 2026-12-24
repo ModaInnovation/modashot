@@ -1637,25 +1637,25 @@ struct BarPillButton: View {
     var body: some View {
         Button(action: perform) {
             HStack(spacing: 4) {
-                Image(systemName: symbol).font(.system(size: 13.5, weight: .medium))
+                Image(systemName: symbol).font(.system(size: 13, weight: .regular))
                 if let label {
-                    Text(label).font(.system(size: 12.5, weight: active ? .semibold : .medium)).lineLimit(1).fixedSize()
+                    Text(label).font(.system(size: 12, weight: active ? .semibold : .medium)).lineLimit(1).fixedSize()
                 }
             }
-            .padding(.horizontal, label == nil ? 0 : 9)
-            .frame(minWidth: 30, minHeight: 30)
-            .foregroundStyle(active ? Theme.accent : Color.white.opacity(0.92))
+            .padding(.horizontal, label == nil ? 0 : 8)
+            .frame(minWidth: 26, minHeight: 26)
+            .foregroundStyle(active ? Theme.accent : Color.white.opacity(hover ? 1.0 : 0.84))
             .background(
-                active ? Theme.accent.opacity(0.22) : Color.white.opacity(hover ? 0.12 : 0),
-                in: Capsule())
+                active ? Theme.accent.opacity(0.22) : Color.white.opacity(hover ? 0.10 : 0),
+                in: Capsule(style: .circular))
             .overlay(
-                Capsule().stroke(active ? Theme.accent.opacity(0.55) : .clear, lineWidth: 1))
+                Capsule(style: .circular).strokeBorder(active ? Theme.accent.opacity(0.45) : .clear, lineWidth: 0.5))
             .overlay(alignment: .topTrailing) {
                 if badge {
-                    Circle().fill(Theme.accent).frame(width: 5, height: 5).offset(x: -4, y: 4)
+                    Circle().fill(Theme.accent).frame(width: 4.5, height: 4.5).offset(x: -3, y: 3)
                 }
             }
-            .contentShape(Capsule())
+            .contentShape(Capsule(style: .circular))
         }
         .buttonStyle(.plain)
         .help(title)
@@ -1743,13 +1743,13 @@ struct CaptureBar: View {
         VStack(spacing: 6) {
             if session.reviewing, session.annotating, let model = session.inlineEditor {
                 SelectionTools(model: model, compact: availableWidth < 680)
-                    .padding(.horizontal, 8).padding(.vertical, 5)
-                    .darkHUDSurface(Capsule())
+                    .padding(.horizontal, 7).padding(.vertical, 4)
+                    .darkHUDSurface(Capsule(style: .circular))
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
             actionRow
-                .padding(.horizontal, 9).padding(.vertical, 6)
-                .darkHUDSurface(Capsule())
+                .padding(.horizontal, 6).padding(.vertical, 4)
+                .darkHUDSurface(Capsule(style: .circular))
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: session.annotating)
         .foregroundStyle(Color.white.opacity(0.95))
@@ -1758,23 +1758,25 @@ struct CaptureBar: View {
     }
 
     @ViewBuilder private var actionRow: some View {
-        HStack(spacing: session.reviewing ? 4 : 7) {
-            ToolButton(symbol: "xmark", title: tr("取消　Esc"), size: 13, buttonSize: 30) { session.cancel() }
+        HStack(spacing: session.reviewing ? 3 : 5) {
+            CaptureBarIconButton(symbol: "xmark", title: tr("取消　Esc"), size: 11.5, weight: .medium) { session.cancel() }
             if session.multiArea {
-                Separator()
+                CaptureBarDivider()
                 if session.reviewing {
                     annotateToggle
-                    ToolButton(symbol: "rectangle.stack.badge.plus", title: tr("添加并继续框选　B"), size: 15, buttonSize: 30) { session.collect() }
+                    CaptureBarIconButton(symbol: "rectangle.stack.badge.plus", title: tr("添加并继续框选　B")) { session.collect() }
                 } else {
                     Label(Shortcut.multiArea.title, systemImage: "rectangle.stack.badge.plus")
-                    ToolButton(symbol: "arrow.uturn.backward", title: tr("撤销上个选区　⌘Z"), size: 15, buttonSize: 30) { session.removeLastRegion() }
+                        .font(.system(size: 12, weight: .medium))
+                    CaptureBarIconButton(symbol: "arrow.uturn.backward", title: tr("撤销上个选区　⌘Z")) { session.removeLastRegion() }
                         .disabled(session.collected.isEmpty)
                 }
             } else if session.shot.isPrivate {
                 Label(tr("隐私截图"), systemImage: "lock.shield")
+                    .font(.system(size: 12, weight: .medium))
                 scopes
             } else if session.reviewing {
-                Separator()
+                CaptureBarDivider()
                 directAnnotationStrip
                 postScrollControl
                 BarPillButton(
@@ -1788,14 +1790,14 @@ struct CaptureBar: View {
                     title: SelectionCommand.pin.title + "　" + SelectionCommand.pin.key.uppercased()
                 ) { session.confirm(command: .pin) }
                 overflowMenu
-                Separator()
+                CaptureBarDivider()
                 if trailing.showSaveIcon {
-                    ToolButton(symbol: "square.and.arrow.down", title: tr("保存图片　⌘S"), size: 15, buttonSize: 30) {
+                    CaptureBarIconButton(symbol: "square.and.arrow.down", title: tr("保存图片　⌘S")) {
                         session.confirm(action: .file)
                     }
                 }
                 if trailing.showCopyIcon {
-                    ToolButton(symbol: "square.on.square", title: tr("复制图片　⌘C"), size: 15, buttonSize: 30) {
+                    CaptureBarIconButton(symbol: "square.on.square", title: tr("复制图片　⌘C")) {
                         session.confirm(action: .clipboard)
                     }
                 }
@@ -1807,31 +1809,31 @@ struct CaptureBar: View {
                     ) { session.confirm(action: .annotate) }
                 }
             } else if let quick = session.quickCommand {
-                Image(systemName: quick.symbol)
+                Image(systemName: quick.symbol).font(.system(size: 13, weight: .regular))
             } else {
                 modeSwitcher
-                Separator()
+                CaptureBarDivider()
                 scopes
-                Separator()
+                CaptureBarDivider()
                 if session.mode == .video {
-                    ToolButton(symbol: settings.recordMic ? "mic.fill" : "mic.slash", title: tr("麦克风"), active: settings.recordMic, size: 15, buttonSize: 30) {
+                    CaptureBarIconButton(symbol: settings.recordMic ? "mic.fill" : "mic.slash", title: tr("麦克风"), active: settings.recordMic) {
                         settings.recordMic.toggle()
                     }
-                    ToolButton(
+                    CaptureBarIconButton(
                         symbol: settings.recordSystemAudio ? "speaker.wave.2.fill" : "speaker.slash", title: tr("系统声音"),
-                        active: settings.recordSystemAudio, size: 15, buttonSize: 30
+                        active: settings.recordSystemAudio
                     ) { settings.recordSystemAudio.toggle() }
                 }
                 overflowMenu
             }
             Button { session.confirm() } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4.5) {
                     if let symbol = confirmSymbol {
-                        Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+                        Image(systemName: symbol).font(.system(size: 11.5, weight: .medium))
                     }
                     Text(confirmTitle).lineLimit(1)
                 }
-                .frame(minWidth: 46, maxWidth: max(60, min(140, availableWidth - 460)))
+                .frame(minWidth: 42, maxWidth: max(56, min(136, availableWidth - 460)))
             }.primaryAction(session.mode.isMovie ? .red : Theme.accentFill)
                 .help(confirmHelp)
                 .disabled(session.scope == .area && !session.hasArea && session.collected.isEmpty)
@@ -1850,7 +1852,7 @@ struct CaptureBar: View {
     }
 
     static func annotateToggleSymbol(annotating: Bool) -> String {
-        annotating ? "chevron.down.circle" : "chevron.up.circle"
+        annotating ? "chevron.down" : "chevron.up"
     }
 
     @ViewBuilder private var directAnnotationStrip: some View {
@@ -1885,9 +1887,8 @@ struct CaptureBar: View {
     }
 
     private var annotateToggle: some View {
-        BarPillButton(
+        CaptureBarExpandButton(
             symbol: Self.annotateToggleSymbol(annotating: session.annotating),
-            label: nil,
             title: session.annotating ? tr("收起标注工具　E") : tr("展开标注工具　E"),
             active: session.annotating,
             badge: !session.annotating && session.hasAnnotations
@@ -1931,9 +1932,9 @@ struct CaptureBar: View {
                         }
                     } label: {
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(Theme.accent)
-                            .frame(width: 26, height: 30)
+                            .frame(width: 22, height: 26)
                             .contentShape(Rectangle())
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -1948,7 +1949,7 @@ struct CaptureBar: View {
             }
         }
         .padding(2)
-        .background(Color.white.opacity(0.08), in: Capsule())
+        .background(Color.white.opacity(0.08), in: Capsule(style: .circular))
     }
 
     private func modeSegment(title: String, symbol: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -1960,11 +1961,11 @@ struct CaptureBar: View {
                 Text(title).font(.system(size: 12.5, weight: active ? .semibold : .medium)).lineLimit(1).fixedSize()
             }
             .padding(.horizontal, compactBar ? 7 : 8)
-            .frame(height: 28)
-            .foregroundStyle(active ? Theme.accent : Color.white.opacity(0.92))
-            .background(active ? Theme.accent.opacity(0.22) : .clear, in: Capsule())
-            .overlay(Capsule().stroke(active ? Theme.accent.opacity(0.55) : .clear, lineWidth: 1))
-            .contentShape(Capsule())
+            .frame(height: 22)
+            .foregroundStyle(active ? Theme.accent : Color.white.opacity(0.86))
+            .background(active ? Theme.accent.opacity(0.22) : .clear, in: Capsule(style: .circular))
+            .overlay(Capsule(style: .circular).strokeBorder(active ? Theme.accent.opacity(0.45) : .clear, lineWidth: 0.5))
+            .contentShape(Capsule(style: .circular))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -1985,9 +1986,9 @@ struct CaptureBar: View {
                 scrollDirectionItems
             } label: {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.82))
-                    .frame(width: 26, height: 30)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.76))
+                    .frame(width: 22, height: 26)
                     .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -2025,20 +2026,23 @@ struct CaptureBar: View {
                 captureOptions
             }
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 Image(systemName: session.reviewing ? "ellipsis.circle" : "slider.horizontal.3")
+                    .font(.system(size: 13, weight: .regular))
                 if !session.reviewing {
                     if session.mode.isMovie {
                         Text("\(session.mode == .gif ? settings.gifFPS : settings.videoFPS) fps")
+                            .font(.system(size: 12, weight: .medium))
                     } else if availableWidth >= 780 {
                         Text(session.shot.action.title)
+                            .font(.system(size: 12, weight: .medium))
                     }
                 }
-                if session.delay > 0 { Text(tr("%ld 秒", session.delay)) }
+                if session.delay > 0 { Text(tr("%ld 秒", session.delay)).font(.system(size: 12, weight: .medium)) }
             }
-            .frame(minHeight: 30)
+            .frame(minWidth: session.reviewing ? 26 : nil, minHeight: 26)
             .contentShape(Rectangle())
-        }.menuStyle(.borderlessButton).fixedSize().tint(Color.white.opacity(0.92))
+        }.menuStyle(.borderlessButton).fixedSize().tint(Color.white.opacity(0.84))
             .accessibilityLabel(optionsTitle).help(optionsTitle)
     }
 
@@ -2123,6 +2127,80 @@ struct CaptureBar: View {
     }
 }
 
+private struct CaptureBarDivider: View {
+    var body: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.14))
+            .frame(width: 0.5, height: 13)
+            .padding(.horizontal, 3)
+    }
+}
+
+private struct CaptureBarIconButton: View {
+    let symbol: String
+    let title: String
+    var active = false
+    var size: CGFloat = 13
+    var weight: Font.Weight = .regular
+    let perform: () -> Void
+    @ViewState private var hovered = false
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        Button(action: perform) {
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: weight))
+                .frame(width: 26, height: 26)
+                .foregroundStyle(active ? Color.white : Color.white.opacity(hovered && enabled ? 1.0 : 0.84))
+                .background(
+                    active ? Theme.accentFill : Color.white.opacity(hovered && enabled ? 0.10 : 0),
+                    in: Circle()
+                )
+                .contentShape(Circle())
+                .opacity(enabled ? 1 : 0.35)
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .onHover { hovered = $0 }
+    }
+}
+
+private struct CaptureBarExpandButton: View {
+    let symbol: String
+    let title: String
+    let active: Bool
+    let badge: Bool
+    let perform: () -> Void
+    @ViewState private var hovered = false
+
+    var body: some View {
+        Button(action: perform) {
+            Image(systemName: symbol)
+                .font(.system(size: 10.5, weight: .semibold))
+                .frame(width: 22, height: 22)
+                .foregroundStyle(active ? Theme.accent : Color.white.opacity(hovered ? 1.0 : 0.86))
+                .background(
+                    active ? Theme.accent.opacity(0.22) : Color.white.opacity(hovered ? 0.15 : 0.08),
+                    in: Circle()
+                )
+                .overlay(alignment: .topTrailing) {
+                    if badge {
+                        Circle().fill(Theme.accent).frame(width: 4.5, height: 4.5).offset(x: 0, y: 0)
+                    }
+                }
+                .frame(width: 26, height: 26)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .onHover { hovered = $0 }
+    }
+}
+
 private struct DirectToolButton: View {
     let tool: DrawingTool
     let isActive: Bool
@@ -2134,16 +2212,16 @@ private struct DirectToolButton: View {
         Button(action: action) {
             Group {
                 if tool.symbol == "textformat" {
-                    Text("T").font(.system(size: 15, weight: .semibold, design: .serif))
+                    Text("T").font(.system(size: 14, weight: .medium, design: .serif))
                 } else {
                     Image(systemName: tool.symbol ?? "checkerboard.rectangle")
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: 13, weight: .regular))
                 }
             }
-            .frame(width: 28, height: 30)
-            .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.92))
+            .frame(width: 26, height: 26)
+            .foregroundStyle(isActive ? Color.white : Color.white.opacity(hovered ? 1.0 : 0.84))
             .background(
-                isActive ? Theme.accentFill : Color.white.opacity(hovered ? 0.12 : 0),
+                isActive ? Theme.accentFill : Color.white.opacity(hovered ? 0.10 : 0),
                 in: Circle()
             )
             .contentShape(Circle())

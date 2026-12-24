@@ -546,45 +546,41 @@ struct PreviewView: View {
         cardWidth >= 190
     }
 
-    private static let confirmedGreen = Color(.sRGB, red: 0.45, green: 0.94, blue: 0.62, opacity: 1)
-
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let cornerShape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let isDark = colorScheme == .dark
         picture
             .frame(width: card.size.width, height: card.size.height)
             .background(Color(nsColor: Theme.workspace)).clipShape(shape)
             .overlay {
-                Group {
-                    shape.inset(by: 0.75).strokeBorder(
-                        colorScheme == .dark ? Color.white.opacity(0.14) : Color.white.opacity(0.55),
-                        lineWidth: 0.75
-                    )
-                    shape.strokeBorder(ModaTheme.line, lineWidth: 0.75)
-                }.allowsHitTesting(false)
+                shape.strokeBorder(
+                    isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.10),
+                    lineWidth: 0.5
+                )
+                .allowsHitTesting(false)
             }
             .contentShape(shape)
             .overlay(alignment: .top) {
                 if card.longAxis != nil {
                     Text(verbatim: "\(card.image.width) × \(card.image.height)")
                         .font(.caption.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-                        .padding(.horizontal, 8).frame(height: 22).floatingSurface(Capsule())
-                        .padding(.top, 11).padding(.horizontal, 40).allowsHitTesting(false)
+                        .foregroundStyle(Theme.ink)
+                        .padding(.horizontal, 8).frame(height: 22)
+                        .previewGlassSurface(Capsule(style: .circular), shadow: false)
+                        .padding(.top, 8).padding(.horizontal, 36).allowsHitTesting(false)
                 }
             }
             .contextMenu { moreActions }
             .overlay(alignment: .topTrailing) {
                 if showingTools {
-                    PreviewMoreButton(shape: cornerShape) { moreActions }
-                        .padding(9)
-                        .environment(\.colorScheme, .dark)
+                    PreviewMoreButton { moreActions }
+                        .padding(8)
                 }
             }
             .overlay(alignment: .topLeading) {
                 if showingTools {
-                    PreviewCornerCloseButton(shape: cornerShape, action: card.close)
-                        .padding(9)
-                        .environment(\.colorScheme, .dark)
+                    PreviewCornerCloseButton(action: card.close)
+                        .padding(8)
                 }
             }
             .overlay(alignment: vertical ? .bottomTrailing : .bottom) {
@@ -595,17 +591,17 @@ struct PreviewView: View {
             }
             .overlay {
                 if let notice = card.notice, !showingTools || notice == .empty {
+                    let green = previewConfirmedGreen(isDark: isDark)
                     HStack(spacing: 5) {
                         Image(systemName: notice == .empty ? "text.magnifyingglass" : "checkmark.circle.fill")
-                            .foregroundStyle(notice == .empty ? Color.white.opacity(0.90) : Self.confirmedGreen)
-                        if !vertical { Text(tr(notice.rawValue)).font(.callout.weight(.medium)) }
+                            .foregroundStyle(notice == .empty ? Theme.ink.opacity(0.76) : green)
+                        if !vertical { Text(tr(notice.rawValue)).font(.system(size: 12, weight: .medium)) }
                     }
+                    .foregroundStyle(Theme.ink)
                     .padding(.horizontal, 10)
-                    .frame(height: 28)
-                    .darkHUDSurface(Capsule(), shadow: false)
-                    .foregroundStyle(Color.white.opacity(0.95))
-                    .environment(\.colorScheme, .dark)
-                    .padding(9)
+                    .frame(height: 26)
+                    .previewGlassSurface(Capsule(style: .circular))
+                    .padding(8)
                     .accessibilityLabel(tr(notice.rawValue))
                     .allowsHitTesting(false)
                 }
@@ -682,13 +678,12 @@ struct PreviewView: View {
                 }
             }
             // 矮浮窗的操作栏与角上的关闭、更多按钮同高，两侧要让出它们的位置。
-            .padding(.horizontal, card.size.height < 100 ? 39 : 8).padding(.vertical, 8)
+            .padding(.horizontal, card.size.height < 100 ? 34 : 8).padding(.vertical, 8)
         }
     }
 
     private func strip(labeledCopy: Bool, full: Bool) -> some View {
-        let dockShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        let layout = vertical ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 2))
         return layout {
             PreviewCopyButton(
                 copied: card.notice == .copied,
@@ -697,6 +692,17 @@ struct PreviewView: View {
                 card.action(copy: true)
             }
             .disabled(card.working)
+            if vertical {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: 12, height: 0.5)
+                    .padding(.vertical, 2)
+            } else {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: 0.5, height: 12)
+                    .padding(.horizontal, 3)
+            }
             PreviewDockIconButton(
                 symbol: card.notice == .saved ? "checkmark" : "square.and.arrow.down",
                 title: card.notice == .saved ? tr("已保存") : tr("保存…"),
@@ -713,66 +719,132 @@ struct PreviewView: View {
                 PreviewDockIconButton(symbol: "pin", title: tr("置顶图片"), action: card.pin)
                     .disabled(card.working)
             }
-            PreviewAnnotateButton(action: card.edit)
+            PreviewDockIconButton(symbol: "square.and.pencil", title: tr("标注"), action: card.edit)
         }
-        .padding(4)
-        .darkHUDSurface(dockShape, shadow: false)
-        .foregroundStyle(Color.white.opacity(0.95))
-        .environment(\.colorScheme, .dark)
+        .padding(.horizontal, vertical ? 3 : 4)
+        .padding(.vertical, vertical ? 4 : 3)
+        .previewGlassSurface(Capsule(style: .circular))
     }
 }
 
-private let previewConfirmedGreen = Color(.sRGB, red: 0.45, green: 0.94, blue: 0.62, opacity: 1)
+private func previewConfirmedGreen(isDark: Bool) -> Color {
+    isDark
+        ? Color(.sRGB, red: 74.0 / 255.0, green: 222.0 / 255.0, blue: 128.0 / 255.0, opacity: 1)
+        : Color(.sRGB, red: 21.0 / 255.0, green: 128.0 / 255.0, blue: 61.0 / 255.0, opacity: 1)
+}
 
-private struct PreviewPlateButtonStyle: ButtonStyle {
-    enum Tone {
-        case subtle
-        case primary
-        case confirmed
-        case ghost
+private struct PreviewGlassModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let shadow: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let isDark = colorScheme == .dark
+        content
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(
+                        isDark
+                            ? Color(.sRGB, red: 28.0 / 255.0, green: 30.0 / 255.0, blue: 38.0 / 255.0, opacity: 0.78)
+                            : Color.white.opacity(0.76)
+                    )
+                }
+            }
+            .overlay(
+                shape.strokeBorder(
+                    isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                    lineWidth: 0.5
+                )
+                .allowsHitTesting(false)
+            )
+            .shadow(color: .black.opacity(shadow ? (isDark ? 0.32 : 0.14) : 0), radius: 10, y: 4)
     }
+}
 
-    let tone: Tone
-    let cornerRadius: CGFloat
+private extension View {
+    func previewGlassSurface<S: InsettableShape>(_ shape: S, shadow: Bool = true) -> some View {
+        modifier(PreviewGlassModifier(shape: shape, shadow: shadow))
+    }
+}
+
+private struct PreviewAccentPillStyle: ButtonStyle {
+    let confirmed: Bool
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @ViewState private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let fill: Color = switch tone {
-        case .subtle:
-            Color.white.opacity(configuration.isPressed ? 0.08 : (hovered && enabled ? 0.20 : 0.12))
-        case .primary:
-            Theme.accentFill
-        case .confirmed:
-            Color.green.opacity(configuration.isPressed ? 0.18 : (hovered && enabled ? 0.28 : 0.22))
-        case .ghost:
-            Color.white.opacity(configuration.isPressed ? 0.08 : (hovered && enabled ? 0.16 : 0))
-        }
-        let border: Color = switch tone {
-        case .subtle:
-            Color.white.opacity(0.18)
-        case .primary:
-            Color.white.opacity(0.20)
-        case .confirmed:
-            Color.green.opacity(0.50)
-        case .ghost:
-            .clear
-        }
-        let overlayFill: Color = if tone == .primary {
-            configuration.isPressed
-                ? Color.black.opacity(0.14)
-                : (hovered && enabled ? Color.white.opacity(0.10) : .clear)
+        let shape = Capsule(style: .circular)
+        let isDark = colorScheme == .dark
+        configuration.label
+            .background {
+                if confirmed {
+                    shape.fill(Color.green.opacity(isDark ? 0.20 : 0.14))
+                } else {
+                    ZStack {
+                        shape.fill(Theme.accentFill)
+                        shape.fill(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.10), .clear],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    }
+                }
+            }
+            .overlay {
+                if !confirmed {
+                    shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                }
+            }
+            .overlay {
+                if !confirmed {
+                    shape.fill(
+                        configuration.isPressed
+                            ? Color.black.opacity(0.14)
+                            : (hovered && enabled ? Color.white.opacity(0.10) : .clear)
+                    )
+                } else {
+                    shape.fill(
+                        configuration.isPressed
+                            ? Color.green.opacity(0.10)
+                            : (hovered && enabled ? Color.green.opacity(0.06) : .clear)
+                    )
+                }
+            }
+            .contentShape(shape)
+            .opacity(enabled ? 1 : 0.45)
+            .onHover { hovered = $0 }
+            .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reduceMotion), value: hovered)
+            .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reduceMotion), value: configuration.isPressed)
+    }
+}
+
+private struct PreviewGhostCircleStyle: ButtonStyle {
+    let confirmed: Bool
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @ViewState private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let isDark = colorScheme == .dark
+        let fill: Color = if confirmed {
+            Color.green.opacity(isDark ? 0.20 : 0.14)
+        } else if configuration.isPressed {
+            Color.primary.opacity(0.12)
+        } else if hovered && enabled {
+            Color.primary.opacity(0.08)
         } else {
             .clear
         }
         configuration.label
-            .background(fill, in: shape)
-            .overlay(shape.strokeBorder(border, lineWidth: border == .clear ? 0 : 0.75))
-            .overlay(shape.fill(overlayFill))
-            .contentShape(shape)
-            .opacity(enabled ? 1 : 0.45)
+            .background(fill, in: Circle())
+            .contentShape(Circle())
+            .opacity(enabled ? 1 : 0.35)
             .onHover { hovered = $0 }
             .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reduceMotion), value: hovered)
             .animation(ModaMotion.animation(ModaMotion.hover, reducedMotion: reduceMotion), value: configuration.isPressed)
@@ -783,24 +855,26 @@ private struct PreviewCopyButton: View {
     let copied: Bool
     let showsLabel: Bool
     let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let confirmedInk = previewConfirmedGreen(isDark: colorScheme == .dark)
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: copied ? "checkmark" : "square.on.square")
-                    .font(.system(size: 12, weight: copied ? .semibold : .medium))
+                    .font(.system(size: 11.5, weight: copied ? .semibold : .medium))
                 if showsLabel {
                     Text(copied ? tr("已复制") : tr("复制"))
-                        .font(.system(size: 12, weight: copied ? .semibold : .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
                         .fixedSize()
                 }
             }
-            .foregroundStyle(copied ? previewConfirmedGreen : Color.white.opacity(0.95))
+            .foregroundStyle(copied ? confirmedInk : .white)
             .padding(.horizontal, showsLabel ? 9 : 0)
-            .frame(minWidth: 26, minHeight: 26, maxHeight: 26)
+            .frame(minWidth: 24, minHeight: 24, maxHeight: 24)
         }
-        .buttonStyle(PreviewPlateButtonStyle(tone: copied ? .confirmed : .subtle, cornerRadius: ModaRadius.control))
+        .buttonStyle(PreviewAccentPillStyle(confirmed: copied))
         .accessibilityLabel(copied ? tr("已复制") : tr("复制"))
         .help(tr("复制"))
     }
@@ -811,72 +885,60 @@ private struct PreviewDockIconButton: View {
     let title: String
     var confirmed = false
     let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @ViewState private var hovered = false
 
     var body: some View {
+        let confirmedInk = previewConfirmedGreen(isDark: colorScheme == .dark)
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 13.5, weight: confirmed ? .semibold : .medium))
-                .foregroundStyle(confirmed ? previewConfirmedGreen : Color.white.opacity(0.92))
-                .frame(width: 26, height: 26)
+                .font(.system(size: 12.5, weight: confirmed ? .semibold : .regular))
+                .foregroundStyle(confirmed ? confirmedInk : Theme.ink.opacity(hovered ? 1.0 : 0.76))
+                .frame(width: 24, height: 24)
         }
-        .buttonStyle(PreviewPlateButtonStyle(tone: confirmed ? .confirmed : .ghost, cornerRadius: ModaRadius.control))
+        .buttonStyle(PreviewGhostCircleStyle(confirmed: confirmed))
+        .onHover { hovered = $0 }
         .accessibilityLabel(title)
         .help(title)
     }
 }
 
-private struct PreviewAnnotateButton: View {
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: "square.and.pencil")
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 26, height: 26)
-        }
-        .buttonStyle(PreviewPlateButtonStyle(tone: .primary, cornerRadius: ModaRadius.control))
-        .accessibilityLabel(tr("标注"))
-        .help(tr("标注"))
-    }
-}
-
 private struct PreviewCornerCloseButton: View {
-    let shape: RoundedRectangle
     let action: () -> Void
+    @ViewState private var hovered = false
 
     var body: some View {
         Button(action: action) {
             Image(systemName: "xmark")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(Color.white.opacity(0.95))
-                .frame(width: 26, height: 26)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(Theme.ink.opacity(hovered ? 1.0 : 0.78))
+                .frame(width: 22, height: 22)
         }
-        .buttonStyle(PreviewPlateButtonStyle(tone: .ghost, cornerRadius: ModaRadius.control))
-        .darkHUDSurface(shape, shadow: false)
+        .buttonStyle(PreviewGhostCircleStyle(confirmed: false))
+        .previewGlassSurface(Circle())
+        .onHover { hovered = $0 }
         .accessibilityLabel(tr("关闭预览"))
         .help(tr("关闭预览"))
     }
 }
 
 private struct PreviewMoreButton<MenuContent: View>: View {
-    let shape: RoundedRectangle
     @ViewBuilder let menuContent: () -> MenuContent
     @ViewState private var hovered = false
 
     var body: some View {
         Menu(content: menuContent) {
             Image(systemName: "ellipsis")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.95))
-                .frame(width: 26, height: 26)
-                .background(Color.white.opacity(hovered ? 0.14 : 0), in: shape)
-                .contentShape(shape)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.ink.opacity(hovered ? 1.0 : 0.78))
+                .frame(width: 22, height: 22)
+                .background(Color.primary.opacity(hovered ? 0.08 : 0), in: Circle())
+                .contentShape(Circle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .frame(width: 26, height: 26)
-        .darkHUDSurface(shape, shadow: false)
+        .frame(width: 22, height: 22)
+        .previewGlassSurface(Circle())
         .onHover { hovered = $0 }
         .accessibilityLabel(tr("更多操作"))
         .help(tr("更多操作"))

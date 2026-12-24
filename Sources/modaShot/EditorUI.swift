@@ -67,14 +67,12 @@ extension View {
     func darkHUDSurface<S: InsettableShape>(_ shape: S, shadow: Bool = true) -> some View {
         background {
             ZStack {
-                ModaVisualEffectView(material: .hudWindow, blendingMode: .behindWindow, state: .active, cornerRadius: 0)
-                    .clipShape(shape)
+                shape.fill(.ultraThinMaterial)
                 shape.fill(Theme.hudBackground)
             }
         }
-        .overlay(shape.strokeBorder(Theme.hudInnerStroke, lineWidth: 1).allowsHitTesting(false))
-        .overlay(shape.stroke(Theme.hudOuterStroke, lineWidth: 1).allowsHitTesting(false))
-        .shadow(color: .black.opacity(shadow ? 0.32 : 0), radius: 14, y: 6)
+        .overlay(shape.strokeBorder(Theme.hudInnerStroke, lineWidth: 0.5).allowsHitTesting(false))
+        .shadow(color: .black.opacity(shadow ? 0.28 : 0), radius: 14, y: 5)
     }
 
     func solidFloatingSurface<S: InsettableShape>(_ shape: S) -> some View {
@@ -94,17 +92,28 @@ private struct FloatingActionStyle: ButtonStyle {
     @ViewState private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = Capsule()
+        let shape = Capsule(style: .circular)
         // 固定为文字的自然宽度，避免按钮换行，或撑到上限后挤掉同一行的其他文字。
         configuration.label
-            .font(.system(size: 12.5, weight: .semibold))
+            .font(.system(size: 12, weight: .medium))
             .lineLimit(1)
             .fixedSize()
-            .padding(.horizontal, 12)
-            .frame(height: 30)
+            .padding(.horizontal, 11)
+            .frame(height: 26)
             .foregroundStyle(.white)
-            .background(color, in: shape)
-            .overlay(shape.strokeBorder(Color.white.opacity(0.20), lineWidth: 0.75))
+            .background {
+                ZStack {
+                    shape.fill(color)
+                    shape.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.10), .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+            }
+            .overlay(shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5))
             .overlay(
                 shape.fill(
                     configuration.isPressed
