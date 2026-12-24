@@ -704,7 +704,7 @@ struct PreviewView: View {
                     .padding(.horizontal, 3)
             }
             PreviewDockIconButton(
-                symbol: card.notice == .saved ? "checkmark" : "square.and.arrow.down",
+                glyph: card.notice == .saved ? .check : .save,
                 title: card.notice == .saved ? tr("已保存") : tr("保存…"),
                 confirmed: card.notice == .saved
             ) {
@@ -712,14 +712,14 @@ struct PreviewView: View {
             }
             .disabled(card.working)
             if full {
-                PreviewDockIconButton(symbol: "text.viewfinder", title: tr("识别并复制文字")) {
+                PreviewDockIconButton(glyph: .ocr, title: tr("识别并复制文字")) {
                     card.scan(qr: false)
                 }
                 .disabled(card.working)
-                PreviewDockIconButton(symbol: "pin", title: tr("置顶图片"), action: card.pin)
+                PreviewDockIconButton(glyph: .pin, title: tr("置顶图片"), action: card.pin)
                     .disabled(card.working)
             }
-            PreviewDockIconButton(symbol: "square.and.pencil", title: tr("标注"), action: card.edit)
+            PreviewDockIconButton(glyph: .edit, title: tr("标注"), action: card.edit)
         }
         .padding(.horizontal, vertical ? 3 : 4)
         .padding(.vertical, vertical ? 4 : 3)
@@ -861,8 +861,11 @@ private struct PreviewCopyButton: View {
         let confirmedInk = previewConfirmedGreen(isDark: colorScheme == .dark)
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: copied ? "checkmark" : "square.on.square")
-                    .font(.system(size: 11.5, weight: copied ? .semibold : .medium))
+                ActionGlyphView(
+                    glyph: copied ? .check : .copy,
+                    size: 14,
+                    strokeWidthRatio: copied ? 2.25 / 24.0 : 2.0 / 24.0
+                )
                 if showsLabel {
                     Text(copied ? tr("已复制") : tr("复制"))
                         .font(.system(size: 12, weight: .medium))
@@ -881,7 +884,7 @@ private struct PreviewCopyButton: View {
 }
 
 private struct PreviewDockIconButton: View {
-    let symbol: String
+    let glyph: ActionGlyph
     let title: String
     var confirmed = false
     let action: () -> Void
@@ -891,10 +894,13 @@ private struct PreviewDockIconButton: View {
     var body: some View {
         let confirmedInk = previewConfirmedGreen(isDark: colorScheme == .dark)
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 12.5, weight: confirmed ? .semibold : .regular))
-                .foregroundStyle(confirmed ? confirmedInk : Theme.ink.opacity(hovered ? 1.0 : 0.76))
-                .frame(width: 24, height: 24)
+            ActionGlyphView(
+                glyph: glyph,
+                size: 15.5,
+                strokeWidthRatio: confirmed ? 2.2 / 24.0 : 1.9 / 24.0
+            )
+            .foregroundStyle(confirmed ? confirmedInk : Theme.ink.opacity(hovered ? 1.0 : 0.76))
+            .frame(width: 24, height: 24)
         }
         .buttonStyle(PreviewGhostCircleStyle(confirmed: confirmed))
         .onHover { hovered = $0 }

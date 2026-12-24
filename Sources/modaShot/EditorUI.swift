@@ -45,6 +45,141 @@ private struct MosaicIcon: View {
     }
 }
 
+enum ActionGlyph: CaseIterable, Equatable {
+    case copy, save, ocr, pin, edit, check
+
+    func path(in rect: CGRect) -> Path {
+        let sx = rect.width / 24
+        let sy = rect.height / 24
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * sx, y: rect.minY + y * sy)
+        }
+
+        var path = Path()
+        switch self {
+        case .copy:
+            let front = CGRect(
+                x: rect.minX + 8.5 * sx,
+                y: rect.minY + 8.5 * sy,
+                width: 11.5 * sx,
+                height: 11.5 * sy
+            )
+            path.addRoundedRect(in: front, cornerSize: CGSize(width: 2.0 * sx, height: 2.0 * sy))
+            path.move(to: pt(5.5, 15.5))
+            path.addQuadCurve(to: pt(4.0, 14.0), control: pt(4.0, 15.5))
+            path.addLine(to: pt(4.0, 6.0))
+            path.addQuadCurve(to: pt(6.0, 4.0), control: pt(4.0, 4.0))
+            path.addLine(to: pt(14.0, 4.0))
+            path.addQuadCurve(to: pt(15.5, 5.5), control: pt(15.5, 4.0))
+
+        case .save:
+            path.move(to: pt(20, 15))
+            path.addLine(to: pt(20, 18))
+            path.addQuadCurve(to: pt(18, 20), control: pt(20, 20))
+            path.addLine(to: pt(6, 20))
+            path.addQuadCurve(to: pt(4, 18), control: pt(4, 20))
+            path.addLine(to: pt(4, 15))
+            path.move(to: pt(12, 4))
+            path.addLine(to: pt(12, 15))
+            path.move(to: pt(7.5, 10.5))
+            path.addLine(to: pt(12, 15))
+            path.addLine(to: pt(16.5, 10.5))
+
+        case .ocr:
+            // 4 rounded viewfinder corners bounding 4...20
+            path.move(to: pt(4, 8))
+            path.addLine(to: pt(4, 6))
+            path.addQuadCurve(to: pt(6, 4), control: pt(4, 4))
+            path.addLine(to: pt(8, 4))
+
+            path.move(to: pt(16, 4))
+            path.addLine(to: pt(18, 4))
+            path.addQuadCurve(to: pt(20, 6), control: pt(20, 4))
+            path.addLine(to: pt(20, 8))
+
+            path.move(to: pt(20, 16))
+            path.addLine(to: pt(20, 18))
+            path.addQuadCurve(to: pt(18, 20), control: pt(20, 20))
+            path.addLine(to: pt(16, 20))
+
+            path.move(to: pt(8, 20))
+            path.addLine(to: pt(6, 20))
+            path.addQuadCurve(to: pt(4, 18), control: pt(4, 20))
+            path.addLine(to: pt(4, 16))
+
+            path.move(to: pt(8, 8.7))
+            path.addLine(to: pt(16, 8.7))
+            path.move(to: pt(8, 12.0))
+            path.addLine(to: pt(16, 12.0))
+            path.move(to: pt(8, 15.3))
+            path.addLine(to: pt(13, 15.3))
+
+        case .pin:
+            // 45-degree symmetric diagonal pushpin across x + y = 24
+            path.move(to: pt(14.5, 4.5))
+            path.addLine(to: pt(19.5, 9.5))
+            path.addLine(to: pt(15.5, 12.2))
+            path.addQuadCurve(to: pt(14.2, 16.6), control: pt(15.8, 14.8))
+            path.addLine(to: pt(7.4, 9.8))
+            path.addQuadCurve(to: pt(11.8, 8.5), control: pt(9.2, 8.2))
+            path.closeSubpath()
+            path.move(to: pt(4.5, 19.5))
+            path.addLine(to: pt(10.8, 13.2))
+
+        case .edit:
+            // Open rounded square (4...19, 5...20) + diagonal pen nib
+            path.move(to: pt(12, 5))
+            path.addLine(to: pt(6, 5))
+            path.addQuadCurve(to: pt(4, 7), control: pt(4, 5))
+            path.addLine(to: pt(4, 18))
+            path.addQuadCurve(to: pt(6, 20), control: pt(4, 20))
+            path.addLine(to: pt(17, 20))
+            path.addQuadCurve(to: pt(19, 18), control: pt(19, 20))
+            path.addLine(to: pt(19, 12))
+
+            path.move(to: pt(17.2, 4.4))
+            path.addQuadCurve(to: pt(19.6, 6.8), control: pt(19.6, 4.4))
+            path.addLine(to: pt(12.2, 14.2))
+            path.addLine(to: pt(9.2, 14.8))
+            path.addLine(to: pt(9.8, 11.8))
+            path.closeSubpath()
+
+        case .check:
+            path.move(to: pt(5.5, 12.5))
+            path.addLine(to: pt(10.0, 17.0))
+            path.addLine(to: pt(18.5, 7.5))
+        }
+        return path
+    }
+}
+
+private struct ActionGlyphShape: Shape {
+    let glyph: ActionGlyph
+
+    func path(in rect: CGRect) -> Path {
+        glyph.path(in: rect)
+    }
+}
+
+struct ActionGlyphView: View {
+    let glyph: ActionGlyph
+    var size: CGFloat = 16
+    var strokeWidthRatio: CGFloat = 1.9 / 24.0
+
+    var body: some View {
+        ActionGlyphShape(glyph: glyph)
+            .stroke(
+                style: StrokeStyle(
+                    lineWidth: size * strokeWidthRatio,
+                    lineCap: .round,
+                    lineJoin: .round
+                )
+            )
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
 extension Ink {
     // 顺序与 palette 一致。
     static var paletteNames: [String] {

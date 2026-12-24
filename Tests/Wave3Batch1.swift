@@ -284,10 +284,34 @@ struct Wave3Batch1Tests {
         #expect(CaptureBarTrailing.PrimaryKind.save.symbol == "square.and.arrow.down")
         #expect(CaptureBarTrailing.PrimaryKind.edit.symbol == "square.and.pencil")
         #expect(CaptureBarTrailing.PrimaryKind.done.symbol == "checkmark")
+        #expect(CaptureBarTrailing.PrimaryKind.copy.glyph == .copy)
+        #expect(CaptureBarTrailing.PrimaryKind.save.glyph == .save)
+        #expect(CaptureBarTrailing.PrimaryKind.edit.glyph == .edit)
+        #expect(CaptureBarTrailing.PrimaryKind.done.glyph == .check)
         #expect(PreviewView.showsCopyLabel(for: 264) == true)
         #expect(PreviewView.showsCopyLabel(for: 190) == true)
         #expect(PreviewView.showsCopyLabel(for: 189) == false)
         #expect(PreviewView.showsCopyLabel(for: 120) == false)
+    }
+
+    @Test("ActionGlyph vector paths share the normalized 4...20 optical grid")
+    func actionGlyphsShareNormalizedOpticalGrid() {
+        let grid = CGRect(x: 0, y: 0, width: 24, height: 24)
+        for glyph in [ActionGlyph.copy, .save, .ocr, .pin, .edit] {
+            let bounds = glyph.path(in: grid).boundingRect
+            #expect(!bounds.isEmpty, "Empty path for \(glyph)")
+            #expect(bounds.minX >= 3.8 && bounds.maxX <= 20.2, "X out of bounds for \(glyph): \(bounds)")
+            #expect(bounds.minY >= 3.8 && bounds.maxY <= 20.2, "Y out of bounds for \(glyph): \(bounds)")
+            #expect(bounds.width >= 14.5 && bounds.width <= 16.2, "Width drift for \(glyph): \(bounds.width)")
+            #expect(bounds.height >= 14.5 && bounds.height <= 16.2, "Height drift for \(glyph): \(bounds.height)")
+            #expect(abs(bounds.midX - 12.0) <= 0.5, "midX drift for \(glyph): \(bounds.midX)")
+            #expect(abs(bounds.midY - 12.0) <= 0.5, "midY drift for \(glyph): \(bounds.midY)")
+        }
+        let checkBounds = ActionGlyph.check.path(in: grid).boundingRect
+        #expect(!checkBounds.isEmpty)
+        #expect(checkBounds.minX >= 4.0 && checkBounds.maxX <= 20.0)
+        #expect(checkBounds.minY >= 4.0 && checkBounds.maxY <= 20.0)
+        #expect(abs(checkBounds.midX - 12.0) <= 0.5 && abs(checkBounds.midY - 12.0) <= 0.5)
     }
 
     @Test("Batch 1 localization strings exist and catalogs contain no duplicate keys")

@@ -456,10 +456,10 @@ struct PinBar: View {
             .darkHUDSurface(Capsule(style: .circular))
     }
     @ViewBuilder private var actions: some View {
-        button("square.on.square", tr("复制　⌘C")) { pin.copyImage() }
-        button("square.and.arrow.down", tr("保存　⌘S")) { pin.saveImage() }
-        button("text.viewfinder", tr("OCR 识别文字")) { pin.ocrText() }
-        button("square.and.pencil", tr("在编辑器中标注")) { pin.editInEditor() }
+        button(.copy, tr("复制　⌘C")) { pin.copyImage() }
+        button(.save, tr("保存　⌘S")) { pin.saveImage() }
+        button(.ocr, tr("OCR 识别文字")) { pin.ocrText() }
+        button(.edit, tr("在编辑器中标注")) { pin.editInEditor() }
     }
     @ViewBuilder private var zoom: some View {
         Divider().frame(height: 14).opacity(0.35)
@@ -474,21 +474,32 @@ struct PinBar: View {
     private func button(_ symbol: String, _ title: String, action: @escaping () -> Void) -> some View {
         PinBarButton(symbol: symbol, title: title, action: action)
     }
+
+    private func button(_ glyph: ActionGlyph, _ title: String, action: @escaping () -> Void) -> some View {
+        PinBarButton(symbol: "", glyph: glyph, title: title, action: action)
+    }
 }
 
 private struct PinBarButton: View {
     let symbol: String
+    var glyph: ActionGlyph? = nil
     let title: String
     let action: () -> Void
     @ViewState private var hovered = false
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 12, weight: .regular))
-                .foregroundStyle(Color.white.opacity(hovered ? 1.0 : 0.80))
-                .frame(width: 24, height: 24)
-                .background(Color.white.opacity(hovered ? 0.10 : 0), in: Circle())
-                .contentShape(Circle())
+            Group {
+                if let glyph {
+                    ActionGlyphView(glyph: glyph, size: 14.5, strokeWidthRatio: 1.9 / 24.0)
+                } else {
+                    Image(systemName: symbol).font(.system(size: 12, weight: .regular))
+                }
+            }
+            .foregroundStyle(Color.white.opacity(hovered ? 1.0 : 0.80))
+            .frame(width: 24, height: 24)
+            .background(Color.white.opacity(hovered ? 0.10 : 0), in: Circle())
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .help(title)

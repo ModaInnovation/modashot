@@ -1627,6 +1627,7 @@ final class SelectionView: NSView {
 
 struct BarPillButton: View {
     let symbol: String
+    let glyph: ActionGlyph?
     let label: String?
     let title: String
     var active = false
@@ -1634,10 +1635,48 @@ struct BarPillButton: View {
     let perform: () -> Void
     @ViewState private var hover = false
 
+    init(
+        symbol: String,
+        label: String?,
+        title: String,
+        active: Bool = false,
+        badge: Bool = false,
+        perform: @escaping () -> Void
+    ) {
+        self.symbol = symbol
+        self.glyph = nil
+        self.label = label
+        self.title = title
+        self.active = active
+        self.badge = badge
+        self.perform = perform
+    }
+
+    init(
+        glyph: ActionGlyph,
+        label: String?,
+        title: String,
+        active: Bool = false,
+        badge: Bool = false,
+        perform: @escaping () -> Void
+    ) {
+        self.symbol = ""
+        self.glyph = glyph
+        self.label = label
+        self.title = title
+        self.active = active
+        self.badge = badge
+        self.perform = perform
+    }
+
     var body: some View {
         Button(action: perform) {
             HStack(spacing: 4) {
-                Image(systemName: symbol).font(.system(size: 13, weight: .regular))
+                if let glyph {
+                    ActionGlyphView(glyph: glyph, size: 15.5, strokeWidthRatio: 1.9 / 24.0)
+                } else {
+                    Image(systemName: symbol).font(.system(size: 13, weight: .regular))
+                }
                 if let label {
                     Text(label).font(.system(size: 12, weight: active ? .semibold : .medium)).lineLimit(1).fixedSize()
                 }
@@ -1675,6 +1714,15 @@ struct CaptureBarTrailing: Equatable {
             case .save: "square.and.arrow.down"
             case .edit: "square.and.pencil"
             case .done: "checkmark"
+            }
+        }
+
+        var glyph: ActionGlyph {
+            switch self {
+            case .copy: .copy
+            case .save: .save
+            case .edit: .edit
+            case .done: .check
             }
         }
     }
@@ -1780,30 +1828,30 @@ struct CaptureBar: View {
                 directAnnotationStrip
                 postScrollControl
                 BarPillButton(
-                    symbol: SelectionCommand.text.symbol,
+                    glyph: .ocr,
                     label: compactBar ? nil : tr("OCR"),
                     title: SelectionCommand.text.title + "　" + SelectionCommand.text.key.uppercased()
                 ) { session.confirm(command: .text) }
                 BarPillButton(
-                    symbol: SelectionCommand.pin.symbol,
+                    glyph: .pin,
                     label: compactBar ? nil : tr("贴图"),
                     title: SelectionCommand.pin.title + "　" + SelectionCommand.pin.key.uppercased()
                 ) { session.confirm(command: .pin) }
                 overflowMenu
                 CaptureBarDivider()
                 if trailing.showSaveIcon {
-                    CaptureBarIconButton(symbol: "square.and.arrow.down", title: tr("保存图片　⌘S")) {
+                    CaptureBarIconButton(symbol: "", glyph: .save, title: tr("保存图片　⌘S")) {
                         session.confirm(action: .file)
                     }
                 }
                 if trailing.showCopyIcon {
-                    CaptureBarIconButton(symbol: "square.on.square", title: tr("复制图片　⌘C")) {
+                    CaptureBarIconButton(symbol: "", glyph: .copy, title: tr("复制图片　⌘C")) {
                         session.confirm(action: .clipboard)
                     }
                 }
                 if trailing.showEditButton {
                     BarPillButton(
-                        symbol: "square.and.pencil",
+                        glyph: .edit,
                         label: compactBar ? nil : tr("编辑"),
                         title: tr("在编辑器中打开")
                     ) { session.confirm(action: .annotate) }
@@ -1828,8 +1876,8 @@ struct CaptureBar: View {
             }
             Button { session.confirm() } label: {
                 HStack(spacing: 4.5) {
-                    if let symbol = confirmSymbol {
-                        Image(systemName: symbol).font(.system(size: 11.5, weight: .medium))
+                    if let glyph = confirmGlyph {
+                        ActionGlyphView(glyph: glyph, size: 14, strokeWidthRatio: 2.1 / 24.0)
                     }
                     Text(confirmTitle).lineLimit(1)
                 }
@@ -2102,11 +2150,11 @@ struct CaptureBar: View {
             .controlSize(.large)
     }
 
-    private var confirmSymbol: String? {
+    private var confirmGlyph: ActionGlyph? {
         guard session.reviewing, !session.multiArea, session.quickCommand == nil, !session.shot.isPrivate else {
             return nil
         }
-        return trailing.primaryKind.symbol
+        return trailing.primaryKind.glyph
     }
 
     private var confirmTitle: String {
@@ -2138,6 +2186,7 @@ private struct CaptureBarDivider: View {
 
 private struct CaptureBarIconButton: View {
     let symbol: String
+    var glyph: ActionGlyph? = nil
     let title: String
     var active = false
     var size: CGFloat = 13
@@ -2148,9 +2197,15 @@ private struct CaptureBarIconButton: View {
 
     var body: some View {
         Button(action: perform) {
-            Image(systemName: symbol)
-                .font(.system(size: size, weight: weight))
-                .frame(width: 26, height: 26)
+            Group {
+                if let glyph {
+                    ActionGlyphView(glyph: glyph, size: 15.5, strokeWidthRatio: 1.9 / 24.0)
+                } else {
+                    Image(systemName: symbol)
+                        .font(.system(size: size, weight: weight))
+                }
+            }
+            .frame(width: 26, height: 26)
                 .foregroundStyle(active ? Color.white : Color.white.opacity(hovered && enabled ? 1.0 : 0.84))
                 .background(
                     active ? Theme.accentFill : Color.white.opacity(hovered && enabled ? 0.10 : 0),
