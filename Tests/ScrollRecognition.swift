@@ -78,11 +78,11 @@ struct ScrollRecognitionTests {
             let first = try StripSamples(scene.frame(base), horizontal: false)
             for step in [1, 2, 7, 60, 150, 260, 380] {
                 let ahead = first.shift(to: try StripSamples(scene.frame(base + step), horizontal: false))
-                #expect(ahead == step, "位置 \(base)")
+                #expect(ahead == .moved(step), "位置 \(base)")
                 let behind = first.shift(to: try StripSamples(scene.frame(base - step), horizontal: false))
-                #expect(behind == -step, "位置 \(base)")
+                #expect(behind == .moved(-step), "位置 \(base)")
             }
-            #expect(first.shift(to: try StripSamples(scene.frame(base), horizontal: false)) == 0)
+            #expect(first.shift(to: try StripSamples(scene.frame(base), horizontal: false)) == .still)
         }
     }
 
@@ -141,13 +141,15 @@ struct ScrollRecognitionTests {
         }
         for y in [0, 1200] { #expect(pixels(part(image, y, 300)) == pixels(part(scene.page, y, 300))) }
         let middle = try StripSamples(part(scene.page, 450, 600), horizontal: false)
-        #expect(middle.shift(to: try StripSamples(part(image, 450, 600), horizontal: false)) == 0)
+        #expect(middle.shift(to: try StripSamples(part(image, 450, 600), horizontal: false)) == .still)
     }
 
-    @Test("Capture pacing keeps overlap and never waits while speeding up")
+    @Test("Capture pacing keeps overlap and never waits while speeding up or scrolling fast")
     @MainActor func pacing() {
         #expect(ScrollCapture.pause(extent: 1000, speed: 500, before: 500) == 0.1)
-        #expect(ScrollCapture.pause(extent: 1000, speed: 5000, before: 5000) == 0.05)
+        #expect(ScrollCapture.pause(extent: 1000, speed: 600, before: 600) == 0.1)
+        #expect(ScrollCapture.pause(extent: 1000, speed: 650, before: 650) == 0)
+        #expect(ScrollCapture.pause(extent: 1000, speed: 5000, before: 5000) == 0)
         #expect(ScrollCapture.pause(extent: 1000, speed: 2000, before: 500) == 0)
         #expect(ScrollCapture.pause(extent: 1000, speed: 0, before: 0) == 0.1)
     }
@@ -385,6 +387,213 @@ struct ScrollRecognitionTests {
         #expect(end == 1000 && image.width == 1200 && image.height == 1900)
         let body = CGRect(x: 0, y: height, width: 1200, height: 1900 - height)
         #expect(pixels(image.cropping(to: body)!) == pixels(page.cropping(to: body)!))
+    }
+
+    @Test("Translucent sticky headers and moving scrollbars stay aligned without losing overlap")
+    func translucentHeaderAndScrollbar() async throws {
+        let scene = ScrollScene()
+        func renderFrame(offset: Int, view: Int, head: Int, foot: Int, drift: CGFloat) -> CGImage {
+            let part = scene.page.cropping(to: CGRect(x: 0, y: offset, width: 600, height: view))!
+            let g = Artwork.bitmap(600, view)!
+            g.draw(part, in: CGRect(x: 0, y: 0, width: 600, height: view))
+            func fill(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ gray: CGFloat) {
+                g.setFillColor(gray: gray, alpha: 1)
+                g.fill(CGRect(x: x, y: view - y - h, width: w, height: h))
+            }
+            fill(0, 0, 600, head, min(1, 0.84 + drift))
+            fill(24, max(4, head / 3), 180, max(6, head / 4), min(1, 0.22 + drift))
+            if foot > 0 {
+                fill(0, view - foot, 600, foot, min(1, 0.84 + drift))
+                fill(24, view - foot + max(4, foot / 3), 160, max(6, foot / 4), min(1, 0.24 + drift))
+            }
+            let thumbY = min(view - 70, 20 + offset / 3)
+            fill(584, thumbY, 12, 60, 0.35)
+            return g.makeImage()!
+        }
+        let mosaic = ScrollMosaic(.down)
+        let offsets = [0, 180, 360, 540]
+        for (index, offset) in offsets.enumerated() {
+            let drift: CGFloat = index.isMultiple(of: 2) ? 0 : 0.016
+            #expect(try await mosaic.track(renderFrame(offset: offset, view: 600, head: 70, foot: 0, drift: drift)) == .aligned)
+        }
+        let stitched = try await mosaic.takeImage()
+        #expect(stitched.height == 1140)
+        let body = CGRect(x: 0, y: 70, width: 560, height: 1070)
+        #expect(pixels(stitched.cropping(to: body)!) == pixels(scene.page.cropping(to: body)!))
+
+        // 短选区同时含固定顶栏与底栏（占比超过 55%）时仍继续拼接。
+        let short = ScrollMosaic(.down)
+        for (index, offset) in [0, 50, 100].enumerated() {
+            let drift: CGFloat = index.isMultiple(of: 2) ? 0 : 0.016
+            #expect(try await short.track(renderFrame(offset: offset, view: 320, head: 100, foot: 80, drift: drift)) == .aligned)
+        }
+        #expect(await short.progress.length == 420)
+    }
+
+    @Test("Repeating chat rows and whitespace hold calmly without backward jumps or false warnings")
+    func repeatingChatAndWhitespace() async throws {
+        let chat = drawPage(600, 1800) {
+            for row in 0..<36 {
+                fillBox(20, row * 50 + 6, 360, 36, 0.90)
+                drawText("OK message bubble", 34, row * 50 + 14, 18)
+            }
+        }
+        let chat0 = try StripSamples(chat.cropping(to: CGRect(x: 0, y: 0, width: 600, height: 600))!, horizontal: false)
+        // 半行位移确保帧内容不同（不走 bytes == next.bytes），但多个周期偏移得分相同。
+        let chat25 = try StripSamples(chat.cropping(to: CGRect(x: 0, y: 25, width: 600, height: 600))!, horizontal: false)
+        #expect(chat0.shift(to: chat25) == .ambiguous)
+        #expect(chat0.shift(to: chat25, preferred: .ahead) == .ambiguous)
+
+        let scene = ScrollScene()
+        let mosaic = ScrollMosaic(.down)
+        #expect(try await mosaic.track(scene.frame(0)) == .aligned)
+        #expect(try await mosaic.track(scene.frame(200)) == .aligned)
+        let positionBefore = await mosaic.progress.position
+        let blank = drawPage(600, 600) {}
+        let blankResult = try await mosaic.track(blank)
+        #expect(blankResult == .hold)
+        #expect(await mosaic.progress.position == positionBefore)
+
+        // 非周期对称窗口 [U, V] 与 [V, U]（顶/底带各不匹配），无先验时判为模糊，有先验时稳定偏向指定方向。
+        func bandFrame(top: Int, upper: Int, lower: Int, bottom: Int) -> CGImage {
+            let g = Artwork.bitmap(600, 600)!
+            let slices: [(Int, Int, Int)] = [(top, 50, 550), (upper, 250, 300), (lower, 250, 50), (bottom, 50, 0)]
+            for (srcY, h, dstY) in slices {
+                let slice = scene.page.cropping(to: CGRect(x: 0, y: srcY, width: 600, height: h))!
+                g.draw(slice, in: CGRect(x: 0, y: dstY, width: 600, height: h))
+            }
+            return g.makeImage()!
+        }
+        let a = try StripSamples(bandFrame(top: 1000, upper: 0, lower: 500, bottom: 1100), horizontal: false)
+        let b = try StripSamples(bandFrame(top: 1200, upper: 500, lower: 0, bottom: 1300), horizontal: false)
+        #expect(a.shift(to: b, preferred: nil) == .ambiguous)
+        #expect(a.shift(to: b, preferred: .ahead) == .moved(250))
+        #expect(a.shift(to: b, preferred: .behind) == .moved(-250))
+    }
+
+    @Test("Mostly-white pages with narrow muted content and fixed sidebars with narrow tokens do not stall")
+    func narrowMutedAndSidebarTokensDoNotFalseMask() async throws {
+        // (a) 大面积留白 + 窄浅灰时间戳/柔和气泡（宽度约 3~6%，相邻列对比度低于 6）。
+        let muted = drawPage(600, 2400) {
+            for row in 0..<60 {
+                let y = row * 40 + 10
+                let x = 30 + (row * 97) % 480
+                let w = 22 + (row * 13) % 14
+                for step in 0..<3 {
+                    let gray: CGFloat = 0.99 - CGFloat(step + 1) * 0.015
+                    fillBox(x - (2 - step) * 2, y, w + (2 - step) * 4, 14, gray)
+                }
+            }
+        }
+        let mutedMosaic = ScrollMosaic(.down)
+        for offset in [0, 120, 240, 360, 480] {
+            #expect(try await mutedMosaic.track(muted.cropping(to: CGRect(x: 0, y: offset, width: 600, height: 600))!) == .aligned)
+        }
+        #expect(await mutedMosaic.progress.length == 1080)
+
+        // (b) 左侧固定竖向侧栏（提供稳定边缘）+ 右侧窄高对比度滚动字符（10~14px，约 2~3 列）。
+        let body = drawPage(600, 2400) {
+            for row in 0..<60 {
+                let x = 180 + (row * 137) % 320
+                fillBox(x, row * 40 + 10, 12, 16, 0.08)
+            }
+        }
+        func withSidebar(_ offset: Int) -> CGImage {
+            let part = body.cropping(to: CGRect(x: 0, y: offset, width: 600, height: 600))!
+            let g = Artwork.bitmap(600, 600)!
+            g.draw(part, in: CGRect(x: 0, y: 0, width: 600, height: 600))
+            g.setFillColor(gray: 0.92, alpha: 1)
+            g.fill(CGRect(x: 0, y: 0, width: 140, height: 600))
+            for i in 0..<24 {
+                g.setFillColor(gray: 0.25, alpha: 1)
+                g.fill(CGRect(x: 16, y: i * 25 + 6, width: 40 + (i * 19) % 70, height: 8))
+            }
+            return g.makeImage()!
+        }
+        let sidebarMosaic = ScrollMosaic(.down)
+        for offset in [0, 150, 300, 450, 600] {
+            #expect(try await sidebarMosaic.track(withSidebar(offset)) == .aligned)
+        }
+        let sidebarProgress = await sidebarMosaic.progress
+        #expect(sidebarProgress.length == 1200)
+        let stitched = try await sidebarMosaic.takeImage()
+        let contentBox = CGRect(x: 140, y: 0, width: stitched.width - 140, height: 1200)
+        let sourceBox = CGRect(x: 140, y: 0, width: stitched.width - 140, height: 1200)
+        #expect(pixels(stitched.cropping(to: contentBox)!) == pixels(body.cropping(to: sourceBox)!))
+    }
+
+    @Test("Deep bridge recovers longer jumps and rolls back atomically when alignment fails")
+    func deepBridgeAndAtomicRollback() async throws {
+        #expect(ScrollFeed.kept == 14)
+        let scene = ScrollScene()
+        var mosaic = ScrollMosaic(.down)
+        #expect(try await mosaic.track(scene.frame(0)) == .aligned)
+        let frames = (1...9).map { try! streamed(scene.frame($0 * 240)) }
+        #expect(try await mosaic.track(scene.frame(2400), through: frames) == .aligned)
+        #expect(await mosaic.progress.length == 3000)
+
+        // 桥接链无法接回目标精确帧时（含跨提交阈值和反向改轴），不污染任何状态。
+        mosaic = ScrollMosaic(.down)
+        #expect(try await mosaic.track(scene.frame(0)) == .aligned)
+        let commitCrossingBridge = [try streamed(scene.frame(300)), try streamed(scene.frame(600))]
+        #expect(try await mosaic.track(scene.frame(1800), through: commitCrossingBridge) == .lost(nil))
+        let afterFail = await mosaic.progress
+        #expect(afterFail.axis == .down && afterFail.committed == 0 && afterFail.position == 0 && afterFail.length == 600 && !afterFail.canUndo)
+        #expect(try await mosaic.track(scene.frame(200)) == .aligned)
+        let clean = try await mosaic.takeImage()
+        #expect(pixels(clean) == pixels(scene.page.cropping(to: CGRect(x: 0, y: 0, width: 600, height: 800))!))
+
+        mosaic = ScrollMosaic(.down)
+        #expect(try await mosaic.track(scene.frame(1000)) == .aligned)
+        let flippingBridge = [try streamed(scene.frame(700)), try streamed(scene.frame(400))]
+        #expect(try await mosaic.track(scene.frame(3000), through: flippingBridge) == .lost(nil))
+        let afterFlipFail = await mosaic.progress
+        #expect(afterFlipFail.axis == .down && afterFlipFail.committed == 0 && afterFlipFail.position == 0 && afterFlipFail.length == 600 && !afterFlipFail.canUndo)
+        #expect(try await mosaic.track(scene.frame(1200)) == .aligned)
+        let cleanAfterFlip = try await mosaic.takeImage()
+        #expect(pixels(cleanAfterFlip) == pixels(scene.page.cropping(to: CGRect(x: 0, y: 1000, width: 600, height: 800))!))
+    }
+
+    @Test("Recovery relocks against earlier committed steps when scrolling back past previous")
+    func multiStepRecoveryRelock() async throws {
+        let scene = ScrollScene()
+        let mosaic = ScrollMosaic(.down)
+        for offset in [0, 200, 400, 600, 800] {
+            #expect(try await mosaic.track(scene.frame(offset)) == .aligned)
+        }
+        #expect(try await mosaic.track(scene.frame(1600)) == .lost(.up))
+        // 往回滚越过 previous (800)，直接落回较早锚点 (200) 附近。
+        #expect(try await mosaic.track(scene.frame(200)) == .aligned)
+        #expect(await mosaic.progress.position == 200)
+        for offset in [400, 600, 800, 1000] {
+            #expect(try await mosaic.track(scene.frame(offset)) == .aligned)
+        }
+        let image = try await mosaic.takeImage()
+        #expect(pixels(image) == pixels(scene.page.cropping(to: CGRect(x: 0, y: 0, width: 600, height: 1600))!))
+    }
+
+    @Test("Short overscroll bounces inside grace period do not trigger matchFailed warnings")
+    @MainActor func overscrollBounceDoesNotFalseWarn() {
+        let start = ContinuousClock.now
+        let capture = ScrollCapture(.down)
+        capture.recordAligned(now: start)
+        // 先停留 >= 500ms 再出现短时回弹：宽限期必须从 firstLostAt 而非 lastAlignedAt 起算。
+        capture.recordLost(.up, now: start + .milliseconds(600))
+        capture.recordLost(.up, now: start + .milliseconds(700))
+        capture.recordLost(.up, now: start + .milliseconds(820))
+        #expect(!capture.matchFailed && !capture.recovery && capture.recoveryAxis == nil)
+        capture.recordAligned(now: start + .milliseconds(860))
+        #expect(!capture.matchFailed)
+
+        capture.recordLost(.up, now: start + .milliseconds(1000))
+        capture.recordLost(.up, now: start + .milliseconds(1250))
+        capture.recordLost(.up, now: start + .milliseconds(1450))
+        #expect(capture.matchFailed && capture.recovery && capture.recoveryAxis == .up)
+
+        #expect(ScrollCapture.shouldSettleOnFinish(lastTracking: .aligned, hasCommitted: false))
+        #expect(ScrollCapture.shouldSettleOnFinish(lastTracking: .hold, hasCommitted: false))
+        #expect(ScrollCapture.shouldSettleOnFinish(lastTracking: .lost(.up), hasCommitted: true))
+        #expect(!ScrollCapture.shouldSettleOnFinish(lastTracking: .lost(.up), hasCommitted: false))
     }
 }
 

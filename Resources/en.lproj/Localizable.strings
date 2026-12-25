@@ -749,3 +749,13 @@
 "正在恢复录制缓存，请稍后再安装更新。" = "Restoring recording storage. Try updating again in a moment.";
 "清空" = "Discard";
 "缓存文件夹" = "Storage folder";
+"点按开启自动滚动" = "Click to Enable Auto-Scroll";
+"需要辅助功能权限" = "Accessibility required";
+"上慢下快 · 移出即停" = "Slow top · fast bottom";
+"自动滚动中" = "Auto-scrolling";
+"隐藏自动滚动区" = "Hide Auto-Scroll Zone";
+"显示自动滚动区" = "Show Auto-Scroll Zone";
+"自动滚动速度控制区" = "Auto-scroll speed control zone";
+"已滚到头" = "Reached end";
+"请手动滚动" = "Scroll manually";
+"已暂停" = "Paused";
