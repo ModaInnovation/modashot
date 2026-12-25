@@ -15,34 +15,103 @@ struct RecognizedLine {
 }
 
 enum TextScan {
-    static func content(_ image: CGImage, qr: Bool) throws -> String {
-        if !qr { return try read(image).map(\.text).joined(separator: "\n") }
+    static func makeRequest(codeMode: Bool = false) -> VNRecognizeTextRequest {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = codeMode ? ["en-US", "zh-Hans", "zh-Hant"] : ["zh-Hans", "zh-Hant", "en-US"]
+        request.usesLanguageCorrection = !codeMode
+        return request
+    }
+
+    static func groupRows(_ lines: [RecognizedLine]) -> [[RecognizedLine]] {
+        let sorted = lines.filter { !$0.text.isEmpty }.sorted { lhs, rhs in
+            if abs(lhs.box.midY - rhs.box.midY) > 0.5 { return lhs.box.midY < rhs.box.midY }
+            return lhs.box.minX < rhs.box.minX
+        }
+        var buckets: [(items: [RecognizedLine], midY: CGFloat, height: CGFloat)] = []
+        for line in sorted {
+            var bestIndex: Int?
+            var bestDiff = CGFloat.greatestFiniteMagnitude
+            for index in buckets.indices {
+                let bucket = buckets[index]
+                let hRef = max(1, min(bucket.height, line.box.height))
+                let midDiff = abs(line.box.midY - bucket.midY)
+                let rowMinY = bucket.midY - bucket.height / 2
+                let rowMaxY = bucket.midY + bucket.height / 2
+                let overlap = min(rowMaxY, line.box.maxY) - max(rowMinY, line.box.minY)
+                let matches = midDiff <= hRef * 0.5
+                    || (overlap >= hRef * 0.5 && midDiff <= max(bucket.height, line.box.height) * 0.6)
+                if matches && midDiff < bestDiff {
+                    bestDiff = midDiff
+                    bestIndex = index
+                }
+            }
+            if let index = bestIndex {
+                buckets[index].items.append(line)
+                let count = CGFloat(buckets[index].items.count)
+                buckets[index].midY = buckets[index].items.reduce(0) { $0 + $1.box.midY } / count
+                buckets[index].height = buckets[index].items.reduce(0) { $0 + $1.box.height } / count
+            } else {
+                buckets.append((items: [line], midY: line.box.midY, height: max(1, line.box.height)))
+            }
+        }
+        return buckets
+            .sorted { $0.midY < $1.midY }
+            .map { bucket in
+                bucket.items.sorted { lhs, rhs in
+                    if abs(lhs.box.minX - rhs.box.minX) > 0.5 { return lhs.box.minX < rhs.box.minX }
+                    return lhs.box.midY < rhs.box.midY
+                }
+            }
+    }
+
+    static func formatRows(_ rows: [[RecognizedLine]]) -> String {
+        rows.compactMap { row -> String? in
+            guard let first = row.first else { return nil }
+            var output = first.text
+            var prev = first
+            for current in row.dropFirst() {
+                let gap = current.box.minX - prev.box.maxX
+                let refHeight = max(1, (prev.box.height + current.box.height) / 2)
+                output += gap >= max(8, refHeight * 1.2) ? "\t" : " "
+                output += current.text
+                prev = current
+            }
+            return output
+        }.joined(separator: "\n")
+    }
+
+    static func content(_ image: CGImage, qr: Bool, codeMode: Bool = false) throws -> String {
+        if !qr {
+            let lines = try read(image, codeMode: codeMode)
+            return formatRows(groupRows(lines))
+        }
         let request = VNDetectBarcodesRequest()
         request.symbologies = [.qr]
         try VNImageRequestHandler(cgImage: image).perform([request])
         return (request.results ?? []).compactMap(\.payloadStringValue).joined(separator: "\n")
     }
-    static func read(_ image: CGImage) throws -> [RecognizedLine] {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-        request.usesLanguageCorrection = true
+
+    static func read(_ image: CGImage, codeMode: Bool = false) throws -> [RecognizedLine] {
+        let request = makeRequest(codeMode: codeMode)
         try VNImageRequestHandler(cgImage: image).perform([request])
-        return (request.results ?? []).compactMap { observation in
+        let raw = (request.results ?? []).compactMap { observation -> RecognizedLine? in
             guard let text = observation.topCandidates(1).first?.string else { return nil }
             let box = VNImageRectForNormalizedRect(observation.boundingBox, image.width, image.height)
             return RecognizedLine(
                 text: text,
                 box: CGRect(x: box.minX, y: CGFloat(image.height) - box.maxY, width: box.width, height: box.height))
         }
+        return groupRows(raw).flatMap { $0 }
     }
 }
 
 extension EditorModel {
-    func scan(redact: Bool) {
+    func scan(redact: Bool, codeMode: Bool? = nil) {
         guard !busy else { return }
         canvas?.finishEditing()
         let snapshot = artwork
+        let useCodeMode = !redact && (codeMode ?? settings?.ocrCodeMode ?? Studio.shared.settings.ocrCodeMode)
         busy = true
         let request = redact ? nil : ClipboardRequest()
         notify(tr("正在识别文字…"))
@@ -50,7 +119,7 @@ extension EditorModel {
             defer { busy = false }
             do {
                 let lines = try await Task.detached(priority: .userInitiated) {
-                    try TextScan.read(snapshot.render())
+                    try TextScan.read(snapshot.render(), codeMode: useCodeMode)
                 }.value
                 guard snapshot.edits == edits, canvas?.window != nil else {
                     notify(tr("画布已更新，请重新识别"))
@@ -59,13 +128,14 @@ extension EditorModel {
                 if redact {
                     applyMasks(lines)
                 } else {
-                    guard !lines.isEmpty else {
+                    let rows = TextScan.groupRows(lines)
+                    guard !rows.isEmpty else {
                         notify(tr("未识别到文字"))
                         return
                     }
-                    let text = lines.map(\.text).joined(separator: "\n")
+                    let text = TextScan.formatRows(rows)
                     do { try request?.write([text as NSString]) } catch is CancellationError { return }
-                    notify(tr("已复制 %ld 行文字", lines.count))
+                    notify(useCodeMode ? tr("已复制 %ld 行（代码模式）", rows.count) : tr("已复制 %ld 行文字", rows.count))
                 }
             } catch { Studio.shared.error(error) }
         }
@@ -79,7 +149,7 @@ extension EditorModel {
                 .intersection(edits.crop)
             guard !box.isEmpty else { continue }
             var ink = Ink(.mosaic)
-            ink.fill = true
+            ink.redact = .solid
             next.marks.append(Mark(tool: .mosaic, a: box.origin, b: CGPoint(x: box.maxX, y: box.maxY), ink: ink))
         }
         let count = next.marks.count - edits.marks.count
@@ -132,6 +202,7 @@ final class PinnedImage: ObservableObject {
     var pasteboard: NSPasteboard = .general
     var chooseDestination: (String, UTType) -> ExportDestination? = ExportDestination.choose
     var onClose: (() -> Void)?
+    private var persistedFile: URL?
     @Published private(set) var notice = ""
     @Published private(set) var working = false
     @Published var zoom: CGFloat = 1 {
@@ -209,6 +280,25 @@ final class PinnedImage: ObservableObject {
             catch { Studio.shared.error(error) }
         }
     }
+    func copyFilePath(pasteboard: NSPasteboard? = nil, directory: URL? = nil) {
+        guard !working else { return }
+        working = true
+        let art = Artwork(image)
+        let request = ClipboardRequest(pasteboard ?? self.pasteboard)
+        let existing = persistedFile.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+        let targetDir = directory ?? Studio.shared.sessionURL
+        Task {
+            defer { working = false }
+            do {
+                if let file = try await ImageActions.deliver(art, name: tr("置顶图片"), format: .path, scale: 1,
+                    request: request, directory: targetDir, existingFile: existing) {
+                    persistedFile = file
+                }
+                notify(tr("已复制文件路径"))
+            } catch is CancellationError { return }
+            catch { Studio.shared.error(error) }
+        }
+    }
     func saveImage() {
         guard !working else { return }
         let type = Studio.shared.settings.format.type
@@ -241,6 +331,10 @@ final class PinnedImage: ObservableObject {
             }
             return true
         }
+        if mods == [.command, .option], code == kVK_ANSI_C {
+            copyFilePath()
+            return true
+        }
         if mods == [.command, .shift] || mods == .shift {
             guard code == kVK_ANSI_Equal || key == "+" else { return false }
             zoomIn(); return true
@@ -252,16 +346,17 @@ final class PinnedImage: ObservableObject {
         if code == kVK_ANSI_0 || code == kVK_ANSI_Keypad0 || key == "0" { resetZoom(); return true }
         return false
     }
-    func ocrText(pasteboard: NSPasteboard? = nil) {
+    func ocrText(codeMode: Bool? = nil, pasteboard: NSPasteboard? = nil) {
         guard !working else { return }
         working = true
         let image = image
+        let useCodeMode = codeMode ?? Studio.shared.settings.ocrCodeMode
         let request = ClipboardRequest(pasteboard ?? self.pasteboard)
         Task {
             defer { working = false }
             do {
                 let text = try await Task.detached(priority: .userInitiated) {
-                    try TextScan.content(image, qr: false)
+                    try TextScan.content(image, qr: false, codeMode: useCodeMode)
                 }.value
                 guard !text.isEmpty else {
                     notify(tr("未识别到内容"))
@@ -389,6 +484,7 @@ private struct PinGestures: NSViewRepresentable {
 
 struct PinView: View {
     @ObservedObject var pin: PinnedImage
+    @ObservedObject private var settings = Studio.shared.settings
     @ViewState private var hover = false
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -427,6 +523,7 @@ struct PinView: View {
         Button(tr("复制　⌘C")) { pin.copyImage() }
         Button(tr("保存　⌘S")) { pin.saveImage() }
         Button(tr("OCR 识别文字")) { pin.ocrText() }
+        Toggle(tr("代码模式"), isOn: $settings.ocrCodeMode)
         Button(tr("在编辑器中标注")) { pin.editInEditor() }
         Divider()
         Button(tr("恢复 100% 尺寸")) { pin.resetZoom() }

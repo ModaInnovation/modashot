@@ -531,7 +531,33 @@ struct EditorView: View {
                 }
                 Divider().frame(height: 14)
             }
-            if ![.select, .crop].contains(tool) {
+            if tool == .mosaic {
+                HStack(spacing: 2) {
+                    ForEach(RedactStyle.allCases, id: \.self) { style in
+                        let selected = model.ink.redact == style
+                        Button {
+                            var ink = model.ink
+                            ink.redact = style
+                            model.updateInk(ink)
+                        } label: {
+                            Text(tr(style.rawValue))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .padding(.horizontal, 8)
+                                .frame(height: 24)
+                                .foregroundStyle(selected ? Theme.accent : .primary)
+                                .background(selected ? Theme.accent.opacity(0.15) : .clear, in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(tr(style.rawValue))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                if model.ink.redact != .solid {
+                    Divider().frame(height: 14)
+                }
+            }
+            if ![.select, .crop].contains(tool) && !(tool == .mosaic && model.ink.redact == .solid) {
                 HStack(spacing: 2) {
                     ForEach(Array(model.sizePresets.enumerated()), id: \.offset) { idx, val in
                         let dot: CGFloat = idx == 0 ? 5 : (idx == 1 ? 8 : 11)
@@ -727,7 +753,19 @@ struct Inspector: View {
             Text(tr("拖动选择保留的区域，按回车键完成裁剪。")).foregroundStyle(Theme.secondary).lineSpacing(4)
             if let box = model.cropping { Text("\(Int(box.width)) × \(Int(box.height)) px").monospacedDigit() }
         } else if tool == .mosaic {
-            numberField(tr("马赛克大小"), model.ink.width, 3...40) { change(\.width, $0, slider: true) }
+            VStack(alignment: .leading, spacing: 8) {
+                Text(tr("遮挡方式"))
+                ModaSegmentedPicker(
+                    tr("遮挡方式"),
+                    selection: Binding(get: { model.ink.redact }, set: { change(\.redact, $0) }),
+                    options: RedactStyle.allCases
+                ) { tr($0.rawValue) }
+            }
+            if model.ink.redact != .solid {
+                numberField(model.ink.redact == .blur ? tr("模糊强度") : tr("马赛克大小"), model.ink.width, 3...40) {
+                    change(\.width, $0, slider: true)
+                }
+            }
         } else {
             if tool == .arrow { arrowPicker }
             if tool == .magnify {

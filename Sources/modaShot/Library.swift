@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import ModaDesign
 import SwiftUI
 import UniformTypeIdentifiers
@@ -30,6 +31,7 @@ final class PhotoEntry {
     deinit { cache.removeObject(forKey: thumbnailKey) }
     private var loaded: CGImage?
     var scale: CGFloat = 1
+    var savedFile: URL?
     init(saved: SavedShot, url: URL, preview: URL? = nil, capture: Bool = false) {
         archived = true
         storedPreview = preview
@@ -211,8 +213,9 @@ enum ImageActions {
             try ExportSize.writeImage(art, to: temp, type: type, scale: scale, limit: destination.byteLimit)
         }
     }
+    @discardableResult
     static func autoSave(_ image: CGImage, name: String, folder: URL, type: UTType, scale: CGFloat = 1,
-        png: Task<Data, Error>? = nil) async throws
+        png: Task<Data, Error>? = nil) async throws -> URL
     {
         try await Task.detached(priority: .utility) {
             let manager = FileManager.default
@@ -232,7 +235,7 @@ enum ImageActions {
                 let file = folder.appendingPathComponent(path).appendingPathExtension(ext)
                 // 由文件系统在同一次操作中判重和改名，避免并发保存覆盖同名文件。
                 let result = renamex_np(staging.path, file.path, UInt32(RENAME_EXCL))
-                if result == 0 { return }
+                if result == 0 { return file }
                 let code = errno
                 guard code == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
                 number += 1
@@ -285,19 +288,45 @@ extension EditorModel {
             } catch { Studio.shared.error(error) }
         }
     }
+    func copyFilePath(pasteboard: NSPasteboard? = nil, directory: URL? = nil) {
+        guard !busy else { return }
+        canvas?.finishEditing()
+        busy = true
+        let snapshot = artwork
+        let request = ClipboardRequest(pasteboard ?? self.pasteboard)
+        let scale = settings?.output.copyAtOne == true ? sourceScale : 1
+        let existing = existingPersistedFile(for: snapshot.edits, scale: scale)
+        let targetDir = directory ?? Studio.shared.sessionURL
+        Task {
+            defer { busy = false }
+            do {
+                if let file = try await ImageActions.deliver(snapshot, name: name, format: .path, scale: scale,
+                    request: request, directory: targetDir, existingFile: existing) {
+                    recordPersistedFile(file, edits: snapshot.edits, scale: scale)
+                }
+                notify(tr("已复制文件路径"))
+            } catch is CancellationError {
+                return
+            } catch { Studio.shared.error(error) }
+        }
+    }
     func save() {
         guard !busy else { return }
         canvas?.finishEditing()
         guard let destination = ExportDestination.choose(name: name, type: format) else { return }
         let snapshot = artwork
         let type = format
+        let saveScale = settings?.output.saveAtOne == true ? sourceScale : 1
         busy = true
         Task {
             defer { busy = false }
             do {
                 try await ImageActions.save(
-                    snapshot, to: destination, type: type, scale: settings?.output.saveAtOne == true ? sourceScale : 1)
+                    snapshot, to: destination, type: type, scale: saveScale)
                 savedEdits = snapshot.edits
+                if type == .png {
+                    recordPersistedFile(destination.url, edits: snapshot.edits, scale: saveScale)
+                }
                 notify(tr("已保存 %@", destination.url.lastPathComponent))
             } catch { Studio.shared.error(error) }
         }
@@ -335,9 +364,23 @@ enum LongImage {
 }
 
 @MainActor
+final class PreviewPanel: NSPanel {
+    weak var card: PreviewCard?
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if let card, card.handleKeyEvent(event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+    override func keyDown(with event: NSEvent) {
+        if let card, card.handleKeyEvent(event) { return }
+        super.keyDown(with: event)
+    }
+}
+
+@MainActor
 final class PreviewCard: NSObject, ObservableObject {
     enum Result: String {
         case copied = "已复制"
+        case copiedPath = "已复制文件路径"
         case saved = "已保存"
         case empty = "未识别到内容"
     }
@@ -353,12 +396,14 @@ final class PreviewCard: NSObject, ObservableObject {
     let copyScale: CGFloat
     let saveScale: CGFloat
     var closeAll: (() -> Void)?
+    var pasteboard: NSPasteboard = .general
     @Published private(set) var hovering = false
     @Published private(set) var working = false
     @Published private(set) var notice: Result?
     let longAxis: Axis?
     @Published private(set) var tiles: [CGImage] = []
     private(set) var panel: NSPanel?
+    private(set) var persistedFile: URL?
     private var timer: Task<Void, Never>?
     private var feedback: Task<Void, Never>?
     private let dragFileCache = DragFileCache()
@@ -379,6 +424,11 @@ final class PreviewCard: NSObject, ObservableObject {
         longAxis = LongImage.axis(CGSize(width: width, height: height))
         copyScale = settings.output.copyAtOne ? entry.scale : 1
         saveScale = settings.output.saveAtOne ? entry.scale : 1
+        if let saved = entry.screenshot?.savedFile,
+           saved.pathExtension.lowercased() == "png",
+           FileManager.default.fileExists(atPath: saved.path) {
+            persistedFile = saved
+        }
         switch longAxis {
         case .vertical: size = CGSize(width: (200 * factor).rounded(), height: (300 * factor).rounded())
         case .horizontal: size = CGSize(width: (264 * factor).rounded(), height: (110 * factor).rounded())
@@ -446,10 +496,68 @@ final class PreviewCard: NSObject, ObservableObject {
         }
         return provider
     }
+    func setPersistedFile(_ url: URL) {
+        persistedFile = url
+    }
+    @discardableResult
+    func handleKeyEvent(_ event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        guard mods == [.command, .option], Int(event.keyCode) == kVK_ANSI_C else { return false }
+        copyFilePath()
+        return true
+    }
+    func copyFilePath(pasteboard: NSPasteboard? = nil, directory: URL? = nil) {
+        guard !working else { return }
+        working = true
+        notice = nil
+        timer?.cancel()
+        let art = Artwork(image)
+        let request = ClipboardRequest(pasteboard ?? self.pasteboard)
+        let existing = persistedFile.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+        let targetDir = directory ?? Studio.shared.sessionURL
+        Task {
+            defer {
+                working = false
+                schedule()
+            }
+            do {
+                if let file = try await ImageActions.deliver(art, name: entry.name, format: .path, scale: copyScale,
+                    request: request, directory: targetDir, existingFile: existing) {
+                    persistedFile = file
+                    if entry.screenshot?.savedFile == nil { entry.screenshot?.savedFile = file }
+                }
+                if dismissAfterAction {
+                    let screen = panel?.screen ?? NSScreen.main
+                    close()
+                    if let screen { Studio.shared.showScanNotice(tr("已复制文件路径"), on: screen) }
+                } else {
+                    confirm(.copiedPath)
+                }
+            } catch is CancellationError {
+                return
+            } catch { Studio.shared.error(error) }
+        }
+    }
     func show(_ screen: NSScreen) {
         let r = screen.visibleFrame
         let point = CGPoint(x: onLeft ? r.minX + 20 : r.maxX - size.width - 20, y: r.minY + 20)
-        let window = floatingPanel(PreviewView(card: self), size: size, origin: point)
+        let window = PreviewPanel(
+            contentRect: CGRect(origin: point, size: size), styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false)
+        window.card = self
+        window.hidesOnDeactivate = false
+        window.isReleasedWhenClosed = false
+        window.hasShadow = true
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.level = .floating
+        window.isMovableByWindowBackground = true
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        let view = NSHostingView(rootView: PreviewView(card: self).appLocale())
+        view.sizingOptions = []
+        window.contentView = view
+        window.setFrame(CGRect(origin: point, size: size), display: true)
+        window.orderFrontRegardless()
         panel = window
         // 截图后焦点会回到原应用。非激活浮窗也要收到指针进出事件。
         window.contentView?.addTrackingArea(
@@ -508,13 +616,14 @@ final class PreviewCard: NSObject, ObservableObject {
         Studio.shared.showPin(image, on: screen)
         close()
     }
-    func scan(qr: Bool, pasteboard: NSPasteboard = .general) {
+    func scan(qr: Bool, codeMode: Bool? = nil, pasteboard: NSPasteboard = .general) {
         guard !working else { return }
         working = true
         notice = nil
         timer?.cancel()
         let request = ClipboardRequest(pasteboard)
         let image = image
+        let useCodeMode = codeMode ?? Studio.shared.settings.ocrCodeMode
         Task {
             defer {
                 working = false
@@ -522,7 +631,7 @@ final class PreviewCard: NSObject, ObservableObject {
             }
             do {
                 let text = try await Task.detached(priority: .userInitiated) {
-                    try TextScan.content(image, qr: qr)
+                    try TextScan.content(image, qr: qr, codeMode: useCodeMode)
                 }.value
                 guard panel != nil else { return }
                 guard !text.isEmpty else {
@@ -570,6 +679,7 @@ struct PreviewView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @ObservedObject private var recall = Studio.shared.recall
+    @ObservedObject private var settings = Studio.shared.settings
     private var vertical: Bool { card.size.width < 150 }
     private var showingTools: Bool { card.alwaysShowTools || card.hovering || voiceOver }
 
@@ -612,7 +722,7 @@ struct PreviewView: View {
                 }
             }
             .overlay {
-                if let notice = card.notice, !showingTools || notice == .empty {
+                if let notice = card.notice, !showingTools || notice == .empty || notice == .copiedPath {
                     let green = previewConfirmedGreen(isDark: isDark)
                     HStack(spacing: 5) {
                         Image(systemName: notice == .empty ? "text.magnifyingglass" : "checkmark.circle.fill")
@@ -676,11 +786,12 @@ struct PreviewView: View {
                 Button(tr("调整截图范围")) { Studio.shared.reopen(card.entry, reframe: true) }
             }
             Button(tr("识别并复制文字")) { card.scan(qr: false) }
+            Toggle(tr("代码模式"), isOn: $settings.ocrCodeMode)
             Button(tr("复制二维码内容")) { card.scan(qr: true) }
             Button(tr("置顶图片")) { card.pin() }
             Divider()
             Button(tr("复制为文件")) { card.action(copy: true, format: .file) }
-            Button(tr("复制文件路径")) { card.action(copy: true, format: .path) }
+            Button(tr("复制文件路径　⌥⌘C")) { card.copyFilePath() }
             if Studio.shared.batchCandidates.count > 1 {
                 Button(tr("批量处理截图…")) { Studio.shared.showBatch() }
             }

@@ -50,31 +50,64 @@ enum SettingsPage: String, CaseIterable, Hashable {
 
 struct ScreenshotAction: Codable, Hashable {
     enum Destination: String, Codable { case preview, editor, stay }
+    enum CodingKeys: String, CodingKey { case destination, copies, saves, copyFormat }
     var destination: Destination
-    var copies = false
+    var copies = false {
+        didSet { if !copies { copyFormat = .image } }
+    }
     var saves = false
+    var copyFormat: CopyFormat = .image
+
+    init(destination: Destination, copies: Bool = false, saves: Bool = false, copyFormat: CopyFormat = .image) {
+        self.destination = destination
+        self.copies = copies
+        self.saves = saves
+        self.copyFormat = copies ? copyFormat : .image
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        destination = try container.decode(Destination.self, forKey: .destination)
+        copies = try container.decodeIfPresent(Bool.self, forKey: .copies) ?? false
+        saves = try container.decodeIfPresent(Bool.self, forKey: .saves) ?? false
+        let format = try container.decodeIfPresent(CopyFormat.self, forKey: .copyFormat) ?? .image
+        copyFormat = copies ? format : .image
+    }
+
     var showsPreview: Bool { destination == .preview }
     // 长图完成后停在浮窗里供检查，原有的自动复制和保存照常执行。
-    var landingInPreview: Self { destination == .stay ? Self(destination: .preview, copies: copies, saves: saves) : self }
+    var landingInPreview: Self {
+        destination == .stay ? Self(destination: .preview, copies: copies, saves: saves, copyFormat: copyFormat) : self
+    }
     var valid: Bool { destination != .stay || copies || saves }
 
     static let preview = Self(destination: .preview)
     static let clipboard = Self(destination: .stay, copies: true)
     static let copyAndPreview = Self(destination: .preview, copies: true)
+    static let copyPath = Self(destination: .stay, copies: true, copyFormat: .path)
+    static let copyPathAndPreview = Self(destination: .preview, copies: true, copyFormat: .path)
     static let annotate = Self(destination: .editor)
     static let file = Self(destination: .stay, saves: true)
-    static let presets: [Self] = [.preview, .clipboard, .copyAndPreview, .annotate, .file]
+    static let presets: [Self] = [.preview, .clipboard, .copyAndPreview, .copyPath, .copyPathAndPreview, .annotate, .file]
 
     var title: String {
         switch self {
         case .preview: return tr("仅显示浮窗")
         case .clipboard: return tr("仅复制到剪贴板")
         case .copyAndPreview: return tr("复制并显示浮窗")
+        case .copyPath: return tr("仅复制文件路径")
+        case .copyPathAndPreview: return tr("复制路径并显示浮窗")
         case .annotate: return tr("直接打开标注")
         case .file: return tr("仅保存到文件夹")
         default:
             var steps: [String] = []
-            if copies { steps.append(tr("复制")) }
+            if copies {
+                switch copyFormat {
+                case .image: steps.append(tr("复制"))
+                case .file: steps.append(tr("复制为文件"))
+                case .path: steps.append(tr("复制路径"))
+                }
+            }
             if saves { steps.append(tr("保存")) }
             if destination == .editor { steps.append(tr("标注")) }
             if showsPreview { steps.append(tr("浮窗")) }
@@ -184,6 +217,7 @@ final class ScreenshotSettings: ObservableObject {
     @Published var instantShot: Bool { didSet { defaults.set(instantShot, forKey: "instantShot") } }
     @Published var freezeScreen: Bool { didSet { defaults.set(freezeScreen, forKey: "freezeScreen") } }
     @Published var privateKeywords: String { didSet { defaults.set(privateKeywords, forKey: "privateKeywords") } }
+    @Published var ocrCodeMode: Bool { didSet { defaults.set(ocrCodeMode, forKey: "ocrCodeMode") } }
     @Published var allowReframe: Bool { didSet { defaults.set(allowReframe, forKey: "allowReframe") } }
     @Published var captureSound: Bool {
         didSet {
@@ -353,6 +387,7 @@ final class ScreenshotSettings: ObservableObject {
         instantShot = defaults.object(forKey: "instantShot") as? Bool ?? false
         freezeScreen = defaults.object(forKey: "freezeScreen") as? Bool ?? true
         privateKeywords = defaults.string(forKey: "privateKeywords") ?? ""
+        ocrCodeMode = defaults.bool(forKey: "ocrCodeMode")
         allowReframe = defaults.object(forKey: "allowReframe") as? Bool ?? true
         captureSound = defaults.object(forKey: "captureSound") as? Bool ?? true
         let name = defaults.string(forKey: "captureSoundName") ?? "Pop"
@@ -512,6 +547,12 @@ struct ScreenshotSettingsView: View {
                 ModaSettingRow(tr("完成截图后"), "arrow.right.to.line") {
                     ModaMenuPicker(tr("完成截图后"), selection: $settings.action, options: settings.choices) { $0.title }
                 }
+                if settings.action.copies {
+                    ModaSettingsDivider()
+                    ModaSettingRow(tr("复制格式"), "doc.on.clipboard") {
+                        ModaSegmentedPicker(tr("复制格式"), selection: $settings.action.copyFormat, options: CopyFormat.allCases) { $0.title }
+                    }
+                }
                 ModaSettingsDivider()
                 Button {
                     if reduceMotion { expanded.toggle() }
@@ -553,7 +594,7 @@ struct ScreenshotSettingsView: View {
                     ModaSettingRow(tr("复制原图到剪贴板"), "square.on.square") {
                         Toggle(tr("复制原图到剪贴板"), isOn: $settings.action.copies)
                             .labelsHidden()
-                            .disabled(settings.action == .clipboard)
+                            .disabled(settings.action.destination == .stay && settings.action.copies && !settings.action.saves)
                     }
                     ModaSettingsDivider()
                     ModaSettingRow(tr("保存原图到文件夹"), "folder") {

@@ -78,13 +78,13 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             return item
         }
         let item: NSToolbarItem
-        if [.newCapture, .shot, .recent, .copyImage, .saveImage, .photoTools].contains(id) {
+        if [.newCapture, .shot, .scanText, .recent, .copyImage, .saveImage, .photoTools].contains(id) {
             let button = NSMenuToolbarItem(itemIdentifier: id)
             button.menu = NSMenu()
             button.menu.identifier = NSUserInterfaceItemIdentifier(id.rawValue)
             button.menu.delegate = self
             menuNeedsUpdate(button.menu)
-            button.showsIndicator = id == .newCapture || id == .shot || id == .saveImage || id == .copyImage
+            button.showsIndicator = id == .newCapture || id == .shot || id == .scanText || id == .saveImage || id == .copyImage
             item = button
         } else {
             item = NSToolbarItem(itemIdentifier: id)
@@ -124,6 +124,12 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
                 item?.label = title
             }.store(in: &toolbarUpdates)
         default: return nil
+        }
+        if id == .scanText {
+            Studio.shared.settings.$ocrCodeMode
+                .sink { [weak item] codeMode in
+                    item?.toolTip = codeMode ? tr("识别并复制文字（代码模式）") : tr("识别并复制文字")
+                }.store(in: &toolbarUpdates)
         }
         let captureKeys: [NSToolbarItem.Identifier: Shortcut] = [.shot: .screenshot, .gif: .gif, .movie: .movie]
         if let key = captureKeys[id] {
@@ -190,11 +196,19 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             for axis in ScrollAxis.allCases {
                 menu.addItem(MenuAction(tr(axis.rawValue + "截图"), axis.symbol) { studio.begin(.shot, scroll: axis) })
             }
+        case .scanText:
+            guard let editor else { return }
+            menu.addItem(MenuAction(tr("识别并复制文字"), "text.viewfinder") { editor.scan(redact: false) })
+            let codeItem = MenuAction(tr("代码模式"), "chevron.left.forwardslash.chevron.right") {
+                studio.settings.ocrCodeMode.toggle()
+            }
+            codeItem.state = studio.settings.ocrCodeMode ? .on : .off
+            menu.addItem(codeItem)
         case .copyImage:
             guard let editor else { return }
             menu.addItem(MenuAction(tr("复制并关闭　⇧⌘C"), "checkmark.circle") { editor.copyImage(close: true) })
             menu.addItem(MenuAction(tr("复制为文件"), "doc") { editor.copyImage(as: .file) })
-            menu.addItem(MenuAction(tr("复制文件路径"), "link") { editor.copyImage(as: .path) })
+            menu.addItem(MenuAction(tr("复制文件路径　⌥⌘C"), "link") { editor.copyFilePath() })
         case .saveImage:
             menu.addItem(.sectionHeader(title: tr("保存格式")))
             for format in [UTType.png, .jpeg, .heic] {

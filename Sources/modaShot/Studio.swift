@@ -33,6 +33,10 @@ final class MainWindow: NSWindow {
             editor.copyImage(close: true)
             return true
         }
+        if mods == [.command, .option], event.keyCode == kVK_ANSI_C, let editor {
+            editor.copyFilePath()
+            return true
+        }
         if mods == [.command, .shift], event.keyCode == kVK_ANSI_Z, let editor {
             editor.undo(true)
             return true
@@ -145,6 +149,14 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     let sessionURL = FileManager.default.temporaryDirectory.appendingPathComponent(
         "modaShot-" + UUID().uuidString, isDirectory: true)
     private var didOpen = false
+    private var didFinishLaunching = false
+    private var pendingOpenURLs: [URL] = []
+    private struct PendingIntent {
+        let expectText: Bool
+        let codeMode: Bool?
+        let continuation: CheckedContinuation<String, Error>
+    }
+    private var pendingIntent: PendingIntent?
     private var previousApp: NSRunningApplication?
     @Published private var unsaved = Set<URL>()
     var hasUnsavedRecordings: Bool { !unsaved.isEmpty }
@@ -247,6 +259,12 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification,
             object: nil)
         ModaAppearancePreference.shared.applyToApplication()
+        didFinishLaunching = true
+        if !pendingOpenURLs.isEmpty {
+            let queued = pendingOpenURLs
+            pendingOpenURLs.removeAll()
+            openURLs(queued)
+        }
         if !didOpen && launch == .interactive {
             if !settings.hasCompletedOnboarding || !ScreenCaptureAccess.preflight() {
                 showOnboarding()
@@ -652,6 +670,48 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         startWindow?.close()
         handle(key)
     }
+    func resolvePendingIntent(_ result: Result<String, Error>) {
+        guard let pending = pendingIntent else { return }
+        pendingIntent = nil
+        pending.continuation.resume(with: result)
+    }
+    private func finishPendingIntent(_ value: String) {
+        resolvePendingIntent(.success(value))
+    }
+    private func failPendingIntent(_ error: Error) {
+        resolvePendingIntent(.failure(error))
+    }
+    func awaitIntentOutput(
+        expectText: Bool,
+        codeMode: Bool? = nil,
+        start: @MainActor () throws -> Void
+    ) async throws -> String {
+        guard pendingIntent == nil else {
+            throw ShotError(tr("请先完成当前操作。"))
+        }
+        try? FileManager.default.createDirectory(
+            at: sessionURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                pendingIntent = PendingIntent(expectText: expectText, codeMode: codeMode, continuation: continuation)
+                do {
+                    try start()
+                } catch {
+                    failPendingIntent(error)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelCapture()
+                self?.failPendingIntent(CancellationError())
+            }
+        }
+    }
+    func runIntent(_ key: Shortcut, codeMode: Bool? = nil) async throws -> String {
+        try await awaitIntentOutput(expectText: key == .captureText, codeMode: codeMode) {
+            try startIntent(key)
+        }
+    }
     func handle(_ key: Shortcut, pasteboard: NSPasteboard = .general) {
         if privacyWindow != nil { showPrivacyWindow(); return }
         if NSApp.modalWindow != nil { return }
@@ -770,6 +830,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             window.contentViewController = nil
             privacyWindow = nil
             privacy = nil
+            failPendingIntent(CancellationError())
             return
         }
         if let window = notification.object as? NSWindow, window === libraryWindow {
@@ -874,9 +935,16 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                 recall.clear()
                 loading = nil
                 showBatch(group: entries)
+                if pendingIntent != nil {
+                    finishPendingIntent(items.map { directory.appendingPathComponent($0.id.uuidString + ".png").path }.joined(separator: "\n"))
+                }
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled else {
+                    failPendingIntent(CancellationError())
+                    return
+                }
                 loading = nil
+                failPendingIntent(error)
                 reportError(error, category: "capture", event: "multi_area_failed")
             }
         }
@@ -946,6 +1014,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                         }
                     }
                     editor.sourceScale = photo.scale
+                    editor.seedPersistedFile(photo.savedFile, edits: art.edits,
+                        scale: settings.output.copyAtOne ? photo.scale : 1)
                     editor.tool = settings.firstTool
                     editor.format = settings.format.type
                     show(
@@ -1041,21 +1111,27 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     ) {
         if !settings.output.stack { closeCards() }
         let output = settings.output
+        let saveTask: Task<URL?, Never>?
         if action.saves {
             let folder = folder ?? settings.folder
             let type = settings.format.type
             savingScreenshots += 1
-            Task {
+            saveTask = Task {
                 defer { savingScreenshots -= 1 }
                 do {
-                    try await ImageActions.autoSave(
+                    let savedURL = try await ImageActions.autoSave(
                         image, name: entry.name, folder: folder, type: type,
                         scale: output.saveAtOne ? entry.scale : 1, png: png)
+                    if type == .png { entry.screenshot?.savedFile = savedURL }
+                    return savedURL
                 } catch {
                     diagnostics.recordError(error, category: "capture", event: "autosave_failed")
                     showErrorAlert(ShotError(tr("自动保存失败，截图可从「最近捕捉」重新打开。\n") + error.localizedDescription))
+                    return nil
                 }
             }
+        } else {
+            saveTask = nil
         }
         if action.destination == .editor { reopen(entry) }
         if action.showsPreview {
@@ -1072,12 +1148,32 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }
         if action.copies {
             let card = action.showsPreview ? preview : nil
+            let copyFormat = action.copyFormat
             let request = ClipboardRequest(pasteboard ?? .general)
+            let copyScale = output.copyAtOne ? entry.scale : 1
+            let directory = sessionURL
+            let savedIsPNG = settings.format.type == .png && output.saveAtOne == output.copyAtOne
             Task {
                 do {
-                    try await ImageActions.copy(
-                        Artwork(image), scale: output.copyAtOne ? entry.scale : 1, request: request, png: png)
-                    card?.confirm(.copied)
+                    if copyFormat == .image {
+                        try await ImageActions.copy(
+                            Artwork(image), scale: copyScale, request: request, png: png)
+                        card?.confirm(.copied)
+                    } else {
+                        let saved = savedIsPNG ? await saveTask?.value : nil
+                        let file = try await ImageActions.deliver(
+                            Artwork(image), name: entry.name, format: copyFormat, scale: copyScale,
+                            request: request, directory: directory, existingFile: saved, png: png)
+                        if let file {
+                            if entry.screenshot?.savedFile == nil { entry.screenshot?.savedFile = file }
+                            card?.setPersistedFile(file)
+                        }
+                        if let card {
+                            card.confirm(copyFormat == .path ? .copiedPath : .copied)
+                        } else if copyFormat == .path {
+                            showScanNotice(tr("已复制文件路径"), on: screen)
+                        }
+                    }
                 } catch is CancellationError {
                     return
                 } catch { reportError(error, category: "capture", event: "copy_failed") }
@@ -1134,7 +1230,40 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     func application(_ sender: NSApplication, open urls: [URL]) {
         didOpen = true
-        for url in urls { load(url) }
+        if !didFinishLaunching {
+            pendingOpenURLs.append(contentsOf: urls)
+            return
+        }
+        openURLs(urls)
+    }
+    private func openURLs(_ urls: [URL]) {
+        for url in urls {
+            if url.scheme?.lowercased() == URLRouter.scheme {
+                _ = handleDeepLink(url)
+            } else if url.isFileURL {
+                load(url)
+            }
+        }
+    }
+    @discardableResult
+    func handleDeepLink(_ url: URL) -> Bool {
+        try? FileManager.default.createDirectory(
+            at: sessionURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        do {
+            switch try URLRouter.parse(url) {
+            case .capture(let shortcut):
+                handle(shortcut)
+            case .annotate(let fileURL):
+                load(fileURL)
+            }
+            return true
+        } catch {
+            diagnostics.recordError(error, category: "url", event: "deep_link_rejected")
+            if let screen = NSScreen.pointerDisplay ?? NSScreen.main {
+                showScanNotice(error.localizedDescription, on: screen)
+            }
+            return false
+        }
     }
     private func load(_ url: URL, example: Bool = false) {
         Task {
@@ -1371,6 +1500,8 @@ extension Studio {
                                 self.selection = picker
                                 picker.resume()
                             } drop: { picker.abandon() }
+                        } else {
+                            self.failPendingIntent(CancellationError())
                         }
                         return
                     }
@@ -1415,6 +1546,7 @@ extension Studio {
                     displayCache.clear()
                     loading = nil
                     restoreWindows()
+                    failPendingIntent(error)
                     guard DisplayCaptureCache.checkAccess(again: true) else {
                         permission(mic: false)
                         return
@@ -1501,6 +1633,7 @@ extension Studio {
         endCountdown()
         selection?.cancel()
         restoreWindows()
+        failPendingIntent(CancellationError())
     }
     private func endCountdown() {
         countdown?.close()
@@ -1548,20 +1681,51 @@ extension Studio {
             return
         case .pin:
             _ = showPin(output, on: screen, screenRect: source?.screenRect)
+            if pendingIntent != nil {
+                let name = settings.fileName(tr("置顶图片"))
+                let directory = sessionURL
+                do {
+                    let file = try await Task.detached(priority: .userInitiated) {
+                        try ImageActions.transferFile(Artwork(output), name: name, in: directory, scale: 1)
+                    }.value
+                    finishPendingIntent(file.path)
+                } catch { failPendingIntent(error) }
+            }
             return
         case .text, .qr:
+            let useCodeMode = pendingIntent?.codeMode ?? settings.ocrCodeMode
             let text = try await Task.detached(priority: .userInitiated) {
-                try TextScan.content(output, qr: command == .qr)
+                try TextScan.content(output, qr: command == .qr, codeMode: useCodeMode)
             }.value
             try Task.checkCancellation()
             if !text.isEmpty { try request?.write([text as NSString]) }
             showScanNotice(text.isEmpty ? tr("未识别到内容") : tr("已复制到剪贴板"), on: screen)
+            if pendingIntent != nil { finishPendingIntent(text) }
             return
         case nil: break
         }
         if let region = source?.region, let id = screen.displayID { lastRegion = (id, region) }
+        let shouldNotifyIntent = pendingIntent != nil
         addImage(image, name: settings.fileName(tr("截屏")), capture: (screen, shot), scale: scale,
             edits: shot.annotations, source: source, rendered: rendered)
+        if shouldNotifyIntent {
+            let name = settings.fileName(tr("截屏"))
+            let directory = sessionURL
+            do {
+                let file: URL
+                if let existing = lastScreenshot?.screenshot?.savedFile,
+                   FileManager.default.fileExists(atPath: existing.path) {
+                    file = existing
+                } else {
+                    let copyScale = settings.output.copyAtOne ? scale : 1
+                    file = try await Task.detached(priority: .userInitiated) {
+                        try ImageActions.transferFile(Artwork(output), name: name, in: directory, scale: copyScale)
+                    }.value
+                    lastScreenshot?.screenshot?.savedFile = file
+                }
+                finishPendingIntent(file.path)
+            } catch { failPendingIntent(error) }
+        }
     }
 
     func dismissScanNotice() {
@@ -1676,6 +1840,7 @@ extension Studio {
                     loading = nil
                     restoreWindows()
                     if !(error is CancellationError) {
+                        failPendingIntent(error)
                         let category = mode == .shot ? "capture" : "recording"
                         let event = mode == .shot
                             ? (shot.scroll != nil ? "scroll_capture_failed" : "screenshot_failed")
@@ -1685,6 +1850,9 @@ extension Studio {
                         offerRestore(on: screen) { [self] in
                             capture(mode, source: source, screen: screen, delay: 0, shot: shot, resuming: scrolling)
                         }
+                        failPendingIntent(CancellationError())
+                    } else {
+                        failPendingIntent(CancellationError())
                     }
                 }
             }
@@ -1713,6 +1881,7 @@ extension Studio {
         if !cancelled, let error { reportError(error, category: "recording", event: "recording_failed") }
     }
     private func permission(mic: Bool) {
+        failPendingIntent(CancellationError())
         diagnostics.warning(category: "permissions", event: mic ? "microphone_denied" : "screen_capture_denied")
         let a = NSAlert()
         a.messageText = mic ? tr("允许 modaShot 访问麦克风") : tr("允许 modaShot 捕捉屏幕")

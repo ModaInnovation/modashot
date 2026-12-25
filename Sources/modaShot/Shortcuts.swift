@@ -567,6 +567,7 @@ enum ShortcutGuide {
                 item("copyClose", tr("复制并关闭（裁剪时应用）"), ["↩", "⌘↩"]),
                 item("crop", tr("裁剪工具"), ["C"]),
                 item("copySave", tr("复制 / 保存"), ["⌘C", "⌘S"]),
+                item("copyPath", tr("复制文件路径"), ["⌥⌘C"]),
                 item("editorUndo", tr("撤销 / 重做"), ["⌘Z", "⇧⌘Z"]),
                 item("editorZoom", tr("缩放与适应窗口"), ["⌘+", "⌘-", "⌘0"]),
             ]),

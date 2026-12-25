@@ -1401,6 +1401,7 @@ final class SelectionView: NSView {
         guard let model = session.inlineEditor else { return false }
         switch (flags, key) {
         case (.command, "c"): session.confirm(action: .clipboard)
+        case ([.command, .option], "c"): session.confirm(action: .copyPath)
         case (.command, "s"): session.confirm(action: .file)
         case (.command, "z"): model.undo()
         case ([.command, .shift], "z"): model.undo(true)
@@ -1748,6 +1749,12 @@ struct CaptureBarTrailing: Equatable {
         case .file:
             return Self(showSaveIcon: false, showCopyIcon: true, showEditButton: true,
                         primaryKind: .save, primaryTitle: tr("保存"))
+        case .copyPath:
+            return Self(showSaveIcon: true, showCopyIcon: false, showEditButton: true,
+                        primaryKind: .copy, primaryTitle: tr("复制路径"))
+        case .copyPathAndPreview:
+            return Self(showSaveIcon: true, showCopyIcon: false, showEditButton: true,
+                        primaryKind: .done, primaryTitle: tr("完成"))
         case .annotate:
             return Self(showSaveIcon: true, showCopyIcon: true, showEditButton: false,
                         primaryKind: .edit, primaryTitle: tr("编辑"))
@@ -1759,14 +1766,14 @@ struct CaptureBarTrailing: Equatable {
                         primaryKind: .done, primaryTitle: tr("完成"))
         default:
             let editPrimary = action.destination == .editor
-            let onlyCopy = !editPrimary && action.copies && !action.saves
-            let onlySave = !editPrimary && action.saves && !action.copies
+            let onlyCopy = action.destination == .stay && action.copies && !action.saves
+            let onlySave = action.destination == .stay && action.saves && !action.copies
             let kind: PrimaryKind = editPrimary ? .edit : (onlySave ? .save : (onlyCopy ? .copy : .done))
             let title: String
             switch kind {
             case .edit: title = tr("编辑")
             case .save: title = tr("保存")
-            case .copy: title = tr("复制")
+            case .copy: title = action.copyFormat == .path ? tr("复制路径") : tr("复制")
             case .done: title = compact ? tr("完成") : action.title
             }
             return Self(
@@ -1839,8 +1846,12 @@ struct CaptureBar: View {
                 BarPillButton(
                     glyph: .ocr,
                     label: compactBar ? nil : tr("OCR"),
-                    title: SelectionCommand.text.title + "　" + SelectionCommand.text.key.uppercased()
+                    title: SelectionCommand.text.title + "　" + SelectionCommand.text.key.uppercased(),
+                    badge: settings.ocrCodeMode
                 ) { session.confirm(command: .text) }
+                .contextMenu {
+                    Toggle(tr("代码模式"), isOn: $settings.ocrCodeMode)
+                }
                 BarPillButton(
                     glyph: .pin,
                     label: compactBar ? nil : tr("贴图"),
@@ -2093,6 +2104,7 @@ struct CaptureBar: View {
                 }
             }
             if session.reviewing {
+                Toggle(tr("OCR 代码模式"), isOn: $settings.ocrCodeMode)
                 ForEach([SelectionCommand.qr, .privacy], id: \.self) { command in
                     Button { session.confirm(command: command) } label: {
                         Label(command.title + "　" + command.key.uppercased(), systemImage: command.symbol)
