@@ -23,7 +23,7 @@ struct PrivacyMask: Identifiable {
     }
 
     static func flattened(_ source: CGImage, masks: [Self]) throws -> CGImage {
-        guard let g = Artwork.bitmap(source.width, source.height) else { throw ShotError(tr("无法生成图片。")) }
+        guard let g = Artwork.bitmap(source.width, source.height, colorSpace: source.colorSpace) else { throw ShotError(tr("无法生成图片。")) }
         g.translateBy(x: 0, y: CGFloat(source.height))
         g.scaleBy(x: 1, y: -1)
         g.drawUpright(source, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))

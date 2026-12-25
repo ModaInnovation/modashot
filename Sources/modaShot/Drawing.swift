@@ -375,7 +375,7 @@ struct Artwork {
         if frame.index != 0 {
             let colors = BorderStyle.themes[frame.index].map { NSColor(hex: $0).cgColor }
             if let gradient = CGGradient(
-                colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors as CFArray, locations: nil)
+                colorsSpace: context.colorSpace ?? Self.defaultColorSpace, colors: colors as CFArray, locations: nil)
             {
                 context.drawLinearGradient(
                     gradient, start: .zero, end: CGPoint(x: box.maxX, y: box.maxY), options: [])
@@ -479,7 +479,7 @@ struct Artwork {
                 g.drawUpright(cached, in: r)
                 return
             }
-            guard let fragment = source.cropping(to: r), let small = Self.bitmap(w, h)
+            guard let fragment = source.cropping(to: r), let small = Self.bitmap(w, h, colorSpace: source.colorSpace)
             else { return }
             small.interpolationQuality = .low
             small.draw(fragment, in: CGRect(x: 0, y: 0, width: small.width, height: small.height))
@@ -513,11 +513,30 @@ struct Artwork {
         }
     }
 
-    static func bitmap(_ width: Int, _ height: Int) -> CGContext? {
-        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    static let defaultColorSpace: CGColorSpace =
+        CGColorSpace(name: CGColorSpace.displayP3)
+        ?? CGColorSpace(name: CGColorSpace.sRGB)
+        ?? CGColorSpaceCreateDeviceRGB()
+
+    static func outputColorSpace(for space: CGColorSpace?) -> CGColorSpace {
+        guard let space, space.model == .rgb, space.supportsOutput, !CGColorSpaceUsesExtendedRange(space) else {
+            return defaultColorSpace
+        }
+        return space
+    }
+
+    static func outputColorSpace(for image: CGImage) -> CGColorSpace {
+        outputColorSpace(for: image.colorSpace)
+    }
+
+    static func bitmap(_ width: Int, _ height: Int, colorSpace: CGColorSpace? = nil) -> CGContext? {
+        let space = outputColorSpace(for: colorSpace)
         return CGContext(
             data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            ?? CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                space: defaultColorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     }
 
     func render(scale: CGFloat = 1) throws -> CGImage {
@@ -525,7 +544,7 @@ struct Artwork {
             let size = edits.output.size
             let width = max(1, Int((size.width / scale).rounded()))
             let height = max(1, Int((size.height / scale).rounded()))
-            guard let g = Self.bitmap(width, height) else { throw ShotError(tr("无法缩放图片。")) }
+            guard let g = Self.bitmap(width, height, colorSpace: source.colorSpace) else { throw ShotError(tr("无法缩放图片。")) }
             g.interpolationQuality = .high
             g.translateBy(x: 0, y: CGFloat(height))
             g.scaleBy(x: CGFloat(width) / size.width, y: -CGFloat(height) / size.height)
@@ -540,7 +559,7 @@ struct Artwork {
         if edits.marks.isEmpty && edits.border.index == 0, let cropped = source.cropping(to: edits.crop) {
             return cropped
         }
-        guard let g = Self.bitmap(Int(rect.width), Int(rect.height)) else { throw ShotError(tr("没有足够的内存来处理这张图片。")) }
+        guard let g = Self.bitmap(Int(rect.width), Int(rect.height), colorSpace: source.colorSpace) else { throw ShotError(tr("没有足够的内存来处理这张图片。")) }
         g.translateBy(x: 0, y: rect.height)
         g.scaleBy(x: 1, y: -1)
         NSGraphicsContext.saveGraphicsState()

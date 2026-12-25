@@ -1387,7 +1387,7 @@ extension Studio {
                     else {
                         throw ShotError(tr("请先在当前显示器上框选一次截图区域。"))
                     }
-                    let source = CaptureSource(filter: picker.displayFilter(display), region: box)
+                    let source = CaptureSource(filter: picker.displayFilter(display), region: box, displayID: display.displayID)
                     capture(.shot, source: source, screen: screen, delay: 0, shot: picker.shot)
                     return
                 }

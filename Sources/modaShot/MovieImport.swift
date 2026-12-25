@@ -92,7 +92,7 @@ enum MovieImport {
                     defer { CVPixelBufferUnlockBaseAddress(pixel, []) }
                     guard let context = CGContext(data: CVPixelBufferGetBaseAddress(pixel), width: width, height: height,
                         bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pixel),
-                        space: CGColorSpaceCreateDeviceRGB(),
+                        space: Artwork.outputColorSpace(for: frame),
                         bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
                     else { throw failure }
                     let rect = CGRect(x: 0, y: 0, width: width, height: height)

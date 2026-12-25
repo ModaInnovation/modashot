@@ -324,7 +324,8 @@ enum LongImage {
                 let box = vertical ? CGRect(x: 0, y: start, width: image.width, height: count)
                     : CGRect(x: start, y: 0, width: count, height: image.height)
                 guard let part = image.cropping(to: box), let g = Artwork.bitmap(
-                    max(1, Int((box.width * scale).rounded())), max(1, Int((box.height * scale).rounded()))) else { return nil }
+                    max(1, Int((box.width * scale).rounded())), max(1, Int((box.height * scale).rounded())),
+                    colorSpace: image.colorSpace) else { return nil }
                 g.interpolationQuality = .high
                 g.draw(part, in: CGRect(x: 0, y: 0, width: g.width, height: g.height))
                 return g.makeImage()
@@ -398,18 +399,43 @@ final class PreviewCard: NSObject, ObservableObject {
         }
     }
 
-    func dragProvider() -> NSItemProvider {
+    private final class DragFileCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var url: URL?
+        func resolve(_ create: () throws -> URL) throws -> URL {
+            try lock.withLock {
+                if let url, FileManager.default.fileExists(atPath: url.path) { return url }
+                let created = try create()
+                url = created
+                return created
+            }
+        }
+    }
+
+    func dragProvider(in directory: URL? = nil) -> NSItemProvider {
+        let targetDirectory = directory ?? Studio.shared.sessionURL
         let provider = NSItemProvider()
-        provider.suggestedName = entry.name
+        let name = CaptureName.sanitized(entry.name, fallback: "modaShot")
+        provider.suggestedName = name
         let image = image
         let scale = saveScale
-        provider.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { done in
+        let cache = DragFileCache()
+        let resolveFile: @Sendable () throws -> URL = {
+            try cache.resolve {
+                try ImageActions.transferFile(Artwork(image), name: name, in: targetDirectory, scale: scale)
+            }
+        }
+        provider.registerFileRepresentation(forTypeIdentifier: UTType.png.identifier, fileOptions: [], visibility: .all) { done in
             DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let output = try Artwork(image).render(scale: scale)
-                    let data = NSBitmapImageRep(cgImage: output).representation(using: .png, properties: [:])
-                    done(data, data == nil ? ShotError(tr("无法生成拖出的图片。")) : nil)
-                } catch { done(nil, error) }
+                do { done(try resolveFile(), false, nil) }
+                catch { done(nil, false, error) }
+            }
+            return nil
+        }
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do { done(try resolveFile().dataRepresentation, nil) }
+                catch { done(nil, error) }
             }
             return nil
         }

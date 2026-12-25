@@ -43,7 +43,7 @@ extension Smoke {
         var masks = PrivacyMask.detect(lines, rules: rules, bounds: area)
         try check(masks.count == samples.count - 1, "敏感字段或自定义规则失效。")
         masks[1].enabled = false
-        let bitmap = Artwork.bitmap(280, 400)!
+        let bitmap = Artwork.bitmap(280, 400, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))!
         bitmap.setFillColor(NSColor.white.cgColor)
         bitmap.fill(area)
         let original = bitmap.makeImage()!

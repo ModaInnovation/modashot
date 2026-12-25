@@ -120,7 +120,7 @@ enum ImageRange {
         }
         let shift = gap - length
         let end = tail.offsetBy(dx: columns ? shift : 0, dy: columns ? 0 : shift)
-        guard let g = Artwork.bitmap(Int(end.maxX), Int(end.maxY)) else { throw ShotError(tr("无法生成图片。")) }
+        guard let g = Artwork.bitmap(Int(end.maxX), Int(end.maxY), colorSpace: image.colorSpace) else { throw ShotError(tr("无法生成图片。")) }
         g.translateBy(x: 0, y: end.maxY)
         g.scaleBy(x: 1, y: -1)
         g.drawUpright(first, in: head)

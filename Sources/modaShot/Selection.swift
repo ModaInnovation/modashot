@@ -66,7 +66,7 @@ final class SelectionPanel: NSPanel {
         preview.wantsLayer = true
         preview.layer?.contentsGravity = .resize
         preview.layer?.isGeometryFlipped = true
-        preview.layer?.contentsScale = NSScreen.main?.backingScaleFactor ?? 1
+        preview.layer?.contentsScale = selectionView.screen.backingScaleFactor
         preview.isHidden = true
         root.addSubview(preview)
         selectionView.frame = root.bounds
@@ -562,7 +562,8 @@ final class SelectionSession: ObservableObject {
             windowFrames.removeValue(forKey: otherID)
         }
         let shot = shot
-        windowFrames[id] = Self.freezeWindow(window, shot: shot)
+        let displayID = content.displays.first { $0.frame.intersects(window.frame) }?.displayID
+        windowFrames[id] = Self.freezeWindow(window, shot: shot, displayID: displayID)
     }
 
     private func queueInitialWindowFrame() {
@@ -578,7 +579,7 @@ final class SelectionSession: ObservableObject {
         var jobs: [(id: CGDirectDisplayID, source: CaptureSource, size: CGSize)] = []
         for display in content.displays where frames[display.displayID] == nil {
             guard let screen = NSScreen.screens.first(where: { $0.displayID == display.displayID }) else { continue }
-            let source = CaptureSource(filter: displayFilter(display), region: nil)
+            let source = CaptureSource(filter: displayFilter(display), region: nil, displayID: display.displayID)
             jobs.insert((display.displayID, source, screen.frame.size), at: screen.frame.contains(mouse) ? 0 : jobs.count)
         }
         guard let first = jobs.first else { return }
@@ -617,8 +618,8 @@ final class SelectionSession: ObservableObject {
         view.updateLoupe()
         inlineEditor?.canvas?.refreshCapture()
     }
-    static func freezeWindow(_ window: SCWindow, shot: ShotOptions) -> Task<CGImage?, Never> {
-        let source = CaptureSource(filter: SCContentFilter(desktopIndependentWindow: window), region: nil)
+    static func freezeWindow(_ window: SCWindow, shot: ShotOptions, displayID: CGDirectDisplayID? = nil) -> Task<CGImage?, Never> {
+        let source = CaptureSource(filter: SCContentFilter(desktopIndependentWindow: window), region: nil, displayID: displayID)
         return Task { @MainActor in
             guard !Task.isCancelled else { return nil }
             return try? await source.screenshot(
@@ -964,7 +965,8 @@ final class SelectionSession: ObservableObject {
             let globalRect = cocoaRect(for: window.frame, on: view.screen, display: view.display)
             let source = CaptureSource(
                 filter: filter, region: nil, frozen: frozen, windowFrame: triggerWindowFrame,
-                windowBounds: view.selection, window: window, screenRect: globalRect)
+                windowBounds: view.selection, window: window, screenRect: globalRect,
+                displayID: view.display.displayID)
             close(source: source)
         } else {
             if scope == .area && (view.selection.width < 4 || view.selection.height < 4) {
@@ -1001,7 +1003,7 @@ final class SelectionSession: ObservableObject {
                 shot.command = command ?? quickCommand
                 if shot.command == .privacy { shot.isPrivate = true }
             }
-            close(source: CaptureSource(filter: filter, region: box, frozen: frame(for: view.display), screenRect: globalRect))
+            close(source: CaptureSource(filter: filter, region: box, frozen: frame(for: view.display), screenRect: globalRect, displayID: view.display.displayID))
         }
     }
     private func close(source: CaptureSource?) {
