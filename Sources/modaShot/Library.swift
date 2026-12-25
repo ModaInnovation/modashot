@@ -404,6 +404,7 @@ final class PreviewCard: NSObject, ObservableObject {
     let saveScale: CGFloat
     var closeAll: (() -> Void)?
     var pasteboard: NSPasteboard = .general
+    var transferDirectory: URL = Studio.shared.sessionURL
     @Published private(set) var hovering = false
     @Published private(set) var working = false
     @Published private(set) var notice: Result?
@@ -533,7 +534,7 @@ final class PreviewCard: NSObject, ObservableObject {
         let art = Artwork(image)
         let request = ClipboardRequest(pasteboard ?? self.pasteboard)
         let existing = persistedFile.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
-        let targetDir = directory ?? Studio.shared.sessionURL
+        let targetDir = directory ?? transferDirectory
         Task {
             defer {
                 working = false

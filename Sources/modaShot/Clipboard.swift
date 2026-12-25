@@ -16,7 +16,7 @@ enum CopyFormat: String, Codable, CaseIterable, Hashable {
 // 在读取历史文件或开始识别前登记。慢任务不能覆盖后续的复制，包括其他 App 的写入。
 @MainActor
 struct ClipboardRequest {
-    private static var latest: UUID?
+    private static var latest: [NSPasteboard.Name: UUID] = [:]
     private let id = UUID()
     private let board: NSPasteboard
     private let changeCount: Int
@@ -24,15 +24,16 @@ struct ClipboardRequest {
     init(_ board: NSPasteboard = .general) {
         self.board = board
         changeCount = board.changeCount
-        Self.latest = id
+        Self.latest[board.name] = id
     }
 
     func write(_ objects: [NSPasteboardWriting]) throws {
         try Task.checkCancellation()
-        guard Self.latest == id, board.changeCount == changeCount else { throw CancellationError() }
+        guard Self.latest[board.name] == id, board.changeCount == changeCount else { throw CancellationError() }
         guard !objects.isEmpty else { throw ShotError(tr("没有可用的截图。")) }
         board.clearContents()
         guard board.writeObjects(objects) else { throw ShotError(tr("剪贴板不可用，请重试。")) }
+        Self.latest.removeValue(forKey: board.name)
     }
 }
 

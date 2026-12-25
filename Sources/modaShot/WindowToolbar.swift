@@ -78,13 +78,13 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             return item
         }
         let item: NSToolbarItem
-        if [.newCapture, .shot, .scanText, .recent, .copyImage, .saveImage, .photoTools].contains(id) {
+        if [.newCapture, .shot, .recent, .copyImage, .saveImage, .photoTools].contains(id) {
             let button = NSMenuToolbarItem(itemIdentifier: id)
             button.menu = NSMenu()
             button.menu.identifier = NSUserInterfaceItemIdentifier(id.rawValue)
             button.menu.delegate = self
             menuNeedsUpdate(button.menu)
-            button.showsIndicator = id == .newCapture || id == .shot || id == .scanText || id == .saveImage || id == .copyImage
+            button.showsIndicator = id == .newCapture || id == .shot || id == .saveImage || id == .copyImage
             item = button
         } else {
             item = NSToolbarItem(itemIdentifier: id)
@@ -196,14 +196,6 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             for axis in ScrollAxis.allCases {
                 menu.addItem(MenuAction(tr(axis.rawValue + "截图"), axis.symbol) { studio.begin(.shot, scroll: axis) })
             }
-        case .scanText:
-            guard let editor else { return }
-            menu.addItem(MenuAction(tr("识别并复制文字"), "text.viewfinder") { editor.scan(redact: false) })
-            let codeItem = MenuAction(tr("代码模式"), "chevron.left.forwardslash.chevron.right") {
-                studio.settings.ocrCodeMode.toggle()
-            }
-            codeItem.state = studio.settings.ocrCodeMode ? .on : .off
-            menu.addItem(codeItem)
         case .copyImage:
             guard let editor else { return }
             menu.addItem(MenuAction(tr("复制并关闭　⇧⌘C"), "checkmark.circle") { editor.copyImage(close: true) })
@@ -219,6 +211,11 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             }
         case .photoTools:
             guard let editor else { return }
+            let codeItem = MenuAction(tr("OCR 代码模式"), "chevron.left.forwardslash.chevron.right") {
+                studio.settings.ocrCodeMode.toggle()
+            }
+            codeItem.state = studio.settings.ocrCodeMode ? .on : .off
+            menu.addItem(codeItem)
             menu.addItem(MenuAction(tr("遮挡手机号与邮箱"), "eye.slash") { editor.scan(redact: true) })
             menu.addItem(.separator())
             if let recentID, studio.recall.id == recentID {

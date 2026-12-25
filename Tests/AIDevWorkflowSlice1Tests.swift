@@ -87,6 +87,7 @@ struct AIDevWorkflowSlice1Tests {
         let entry = PhotoEntry(name: "Preview Spaced Shot", source: image, url: dir.appendingPathComponent("src.png"), capture: true)
         let card = PreviewCard(Recent(media: .image(entry)), image: image, settings: settings)
         card.pasteboard = board
+        card.transferDirectory = dir
         let previewScreen = try #require(NSScreen.main)
         card.show(previewScreen)
         defer { card.close() }
@@ -104,6 +105,7 @@ struct AIDevWorkflowSlice1Tests {
         #expect(board.string(forType: .string) == previewPath1)
 
         let studio = Studio(defaults: defaults)
+        defer { try? FileManager.default.removeItem(at: studio.sessionURL) }
         studio.presentScreenshot(
             Recent(media: .image(entry)), image: image, screen: previewScreen, action: .copyPath, pasteboard: board)
         for _ in 0..<80 where board.string(forType: .string) == previewPath1 {
@@ -112,6 +114,20 @@ struct AIDevWorkflowSlice1Tests {
         let delivered = try #require(board.string(forType: .string))
         defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: delivered).deletingLastPathComponent()) }
         #expect(FileManager.default.fileExists(atPath: delivered))
+
+        let otherBoard = NSPasteboard.withUniqueName()
+        defer { otherBoard.releaseGlobally() }
+        let reqA = ClipboardRequest(board)
+        let reqB = ClipboardRequest(otherBoard)
+        try reqA.write(["board-a" as NSString])
+        try reqB.write(["board-b" as NSString])
+        #expect(board.string(forType: .string) == "board-a")
+        #expect(otherBoard.string(forType: .string) == "board-b")
+        let staleA = ClipboardRequest(board)
+        let newerA = ClipboardRequest(board)
+        #expect(throws: CancellationError.self) { try staleA.write(["stale" as NSString]) }
+        try newerA.write(["newer" as NSString])
+        #expect(board.string(forType: .string) == "newer")
     }
 
     @Test("OCR groups observations into rows/columns and toggles language correction in Code Mode")
@@ -453,11 +469,23 @@ struct AIDevWorkflowSlice1Tests {
         #expect(oneXCard.persistedFile == scale1x)
         studio.settings.output.copyAtOne = false
         let editorModel = EditorModel(Artwork(img), name: "Scale Ed", settings: studio.settings) { _ in }
+        let toolbarWin = MainWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 960, height: 640),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        toolbarWin.isReleasedWhenClosed = false
+        toolbarWin.editor = editorModel
+        toolbarWin.configureToolbar()
+        let toolbar = try #require(toolbarWin.toolbar)
+        let scanItem = try #require(toolbar.items.first { $0.itemIdentifier == .scanText })
+        let moreItem = try #require(toolbar.items.first { $0.itemIdentifier == .photoTools } as? NSMenuToolbarItem)
+        #expect(!(scanItem is NSMenuToolbarItem) && scanItem.action != nil && scanItem.label == tr("识别文字"))
+        #expect(moreItem.action == nil && moreItem.menu.items.contains { $0.title == tr("OCR 代码模式") })
         editorModel.seedPersistedFile(scaledEntry.savedFile, edits: editorModel.edits)
         #expect(editorModel.existingPersistedFile(for: editorModel.edits, scale: 1) == nil)
         #expect(editorModel.existingPersistedFile(for: editorModel.edits, scale: 2) == scale1x)
 
         fullCard.pasteboard = board
+        fullCard.transferDirectory = dir
         fullCard.show(screen)
         defer { fullCard.close() }
         let panel = try #require(fullCard.panel)
