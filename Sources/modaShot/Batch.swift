@@ -31,6 +31,25 @@ struct FrozenRegion {
             throw error
         }
     }
+
+    static func intentPaths(for items: [SavedShot], regions: [FrozenRegion], in directory: URL) async throws -> [String] {
+        var paths: [String] = []
+        paths.reserveCapacity(items.count)
+        for (item, region) in zip(items, regions) {
+            let rawFile = directory.appendingPathComponent(item.id.uuidString + ".png")
+            if let edits = region.edits, !edits.marks.isEmpty {
+                let rendered = try await Task.detached(priority: .userInitiated) {
+                    var art = Artwork(try Artwork.load(rawFile))
+                    art.edits = edits
+                    return try ImageActions.transferFile(art, name: item.name, in: directory, scale: 1)
+                }.value
+                paths.append(rendered.path)
+            } else {
+                paths.append(rawFile.path)
+            }
+        }
+        return paths
+    }
 }
 
 enum JoinLayout: String, CaseIterable {

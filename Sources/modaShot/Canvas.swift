@@ -216,6 +216,7 @@ final class EditorModel: ObservableObject {
     private var sliding = false
     private var slidingTool: DrawingTool?
     private var messageTask: Task<Void, Never>?
+    private var persistedPath: (url: URL, edits: Edits, scale: CGFloat)?
     weak var canvas: DrawingView?
 
     init(
@@ -349,6 +350,20 @@ final class EditorModel: ObservableObject {
         replace(state)
     }
     // 选区工具条与编辑器底栏共用一组粗细档位，只高亮最接近当前值的一档。
+    func seedPersistedFile(_ saved: (url: URL, scale: CGFloat)?, edits: Edits) {
+        guard let saved, saved.url.pathExtension.lowercased() == "png",
+              FileManager.default.fileExists(atPath: saved.url.path) else { return }
+        persistedPath = (saved.url, edits, saved.scale)
+    }
+    func existingPersistedFile(for edits: Edits, scale: CGFloat) -> URL? {
+        guard let persistedPath, persistedPath.edits == edits, persistedPath.scale == scale,
+              FileManager.default.fileExists(atPath: persistedPath.url.path) else { return nil }
+        return persistedPath.url
+    }
+    func recordPersistedFile(_ url: URL, edits: Edits, scale: CGFloat) {
+        guard url.pathExtension.lowercased() == "png" else { return }
+        persistedPath = (url, edits, scale)
+    }
     var sizePresets: [CGFloat] {
         switch activeTool {
         case .mosaic: [6, 12, 20]
@@ -361,7 +376,7 @@ final class EditorModel: ObservableObject {
         switch activeTool {
         case .number: tr("直径")
         case .text: tr("字号")
-        case .mosaic: tr("马赛克大小")
+        case .mosaic: ink.redact == .blur ? tr("模糊强度") : tr("马赛克大小")
         default: tr("粗细")
         }
     }
@@ -378,7 +393,7 @@ final class EditorModel: ObservableObject {
     @discardableResult
     func adjustStyleSize(by direction: CGFloat) -> Bool {
         let tool = activeTool
-        guard tool != .select, tool != .crop else { return false }
+        guard tool != .select, tool != .crop, !(tool == .mosaic && ink.redact == .solid) else { return false }
         let sign: CGFloat = direction < 0 ? -1 : 1
         var updated = ink
         let value: CGFloat

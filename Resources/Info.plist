@@ -32,4 +32,9 @@
         <key>LSHandlerRank</key><string>Alternate</string>
         <key>LSItemContentTypes</key><array><string>public.image</string></array>
     </dict></array>
+    <key>CFBundleURLTypes</key><array><dict>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>CFBundleURLName</key><string>com.modashot.capture.url</string>
+        <key>CFBundleURLSchemes</key><array><string>modashot</string></array>
+    </dict></array>
 </dict></plist>

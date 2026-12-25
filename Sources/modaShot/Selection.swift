@@ -257,6 +257,7 @@ final class SelectionSession: ObservableObject {
     let choices: [ScreenshotAction]
     let instantShot: Bool
     let quickCommand: SelectionCommand?
+    let allowsRecording: Bool
     @Published private(set) var multiArea: Bool
     @Published private(set) var collected: [FrozenRegion] = []
     var canCollect: Bool { canInspect && quickCommand == nil && collected.count < FrozenRegion.limit }
@@ -380,6 +381,7 @@ final class SelectionSession: ObservableObject {
     }
 
     func selectCaptureMode(_ newMode: Mode, scroll: ScrollAxis? = nil) {
+        guard allowsRecording || !newMode.isMovie else { return }
         if annotating { setAnnotating(false) }
         if scroll != nil && scope != .area {
             select(.area)
@@ -472,12 +474,14 @@ final class SelectionSession: ObservableObject {
 
     init(
         mode: Mode, scope: Scope, content: SCShareableContent, settings: ScreenshotSettings,
-        quickCommand: SelectionCommand? = nil, multiArea: Bool = false, plan: CapturePlan? = nil,
+        quickCommand: SelectionCommand? = nil, multiArea: Bool = false, allowsRecording: Bool = true,
+        plan: CapturePlan? = nil,
         completion: @escaping (CaptureSource?, Mode, NSScreen?, Int, ShotOptions) -> Void
     ) {
         self.mode = mode
         self.settings = settings
         self.quickCommand = quickCommand
+        self.allowsRecording = allowsRecording
         instantShot = (plan?.instant ?? settings.instantShot) || quickCommand != nil
         self.multiArea = multiArea
         freezeScreen = (plan?.freeze ?? settings.freezeScreen) || multiArea
@@ -1389,16 +1393,27 @@ final class SelectionView: NSView {
     func handleCommand(_ event: NSEvent) -> Bool {
         guard let session, session.inlineEditor?.canvas?.isEditingText != true else { return false }
         let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        let code = Int(event.keyCode)
         let key = event.charactersIgnoringModifiers?.lowercased()
         if session.multiArea && !session.hasArea && flags == .command && key == "z" {
             session.removeLastRegion()
             return true
         }
-        if session.canQuickWindowAction, hovered != nil, !event.isARepeat, flags == .command, key == "c" {
-            session.confirm(action: .clipboard)
-            return true
+        if session.canQuickWindowAction, hovered != nil, !event.isARepeat {
+            if flags == .command && (code == kVK_ANSI_C || key == "c") {
+                session.confirm(action: .clipboard)
+                return true
+            }
+            if flags == [.command, .option] && code == kVK_ANSI_C {
+                session.confirm(action: .copyPath)
+                return true
+            }
         }
         guard let model = session.inlineEditor else { return false }
+        if flags == [.command, .option] && code == kVK_ANSI_C {
+            session.confirm(action: .copyPath)
+            return true
+        }
         switch (flags, key) {
         case (.command, "c"): session.confirm(action: .clipboard)
         case (.command, "s"): session.confirm(action: .file)
@@ -1748,6 +1763,12 @@ struct CaptureBarTrailing: Equatable {
         case .file:
             return Self(showSaveIcon: false, showCopyIcon: true, showEditButton: true,
                         primaryKind: .save, primaryTitle: tr("保存"))
+        case .copyPath:
+            return Self(showSaveIcon: true, showCopyIcon: false, showEditButton: true,
+                        primaryKind: .copy, primaryTitle: tr("复制路径"))
+        case .copyPathAndPreview:
+            return Self(showSaveIcon: true, showCopyIcon: false, showEditButton: true,
+                        primaryKind: .done, primaryTitle: tr("完成"))
         case .annotate:
             return Self(showSaveIcon: true, showCopyIcon: true, showEditButton: false,
                         primaryKind: .edit, primaryTitle: tr("编辑"))
@@ -1759,14 +1780,14 @@ struct CaptureBarTrailing: Equatable {
                         primaryKind: .done, primaryTitle: tr("完成"))
         default:
             let editPrimary = action.destination == .editor
-            let onlyCopy = !editPrimary && action.copies && !action.saves
-            let onlySave = !editPrimary && action.saves && !action.copies
+            let onlyCopy = action.destination == .stay && action.copies && !action.saves
+            let onlySave = action.destination == .stay && action.saves && !action.copies
             let kind: PrimaryKind = editPrimary ? .edit : (onlySave ? .save : (onlyCopy ? .copy : .done))
             let title: String
             switch kind {
             case .edit: title = tr("编辑")
             case .save: title = tr("保存")
-            case .copy: title = tr("复制")
+            case .copy: title = action.copyFormat == .path ? tr("复制路径") : tr("复制")
             case .done: title = compact ? tr("完成") : action.title
             }
             return Self(
@@ -1839,8 +1860,12 @@ struct CaptureBar: View {
                 BarPillButton(
                     glyph: .ocr,
                     label: compactBar ? nil : tr("OCR"),
-                    title: SelectionCommand.text.title + "　" + SelectionCommand.text.key.uppercased()
+                    title: SelectionCommand.text.title + "　" + SelectionCommand.text.key.uppercased(),
+                    badge: settings.ocrCodeMode
                 ) { session.confirm(command: .text) }
+                .contextMenu {
+                    Toggle(tr("代码模式"), isOn: $settings.ocrCodeMode)
+                }
                 BarPillButton(
                     glyph: .pin,
                     label: compactBar ? nil : tr("贴图"),
@@ -2018,11 +2043,13 @@ struct CaptureBar: View {
                     .help(tr("选择滚动方向")).accessibilityLabel(tr("选择滚动方向"))
                 }
             }
-            modeSegment(title: tr("GIF"), symbol: Mode.gif.symbol, active: session.mode == .gif) {
-                session.selectCaptureMode(.gif)
-            }
-            modeSegment(title: tr("视频"), symbol: Mode.video.symbol, active: session.mode == .video) {
-                session.selectCaptureMode(.video)
+            if session.allowsRecording {
+                modeSegment(title: tr("GIF"), symbol: Mode.gif.symbol, active: session.mode == .gif) {
+                    session.selectCaptureMode(.gif)
+                }
+                modeSegment(title: tr("视频"), symbol: Mode.video.symbol, active: session.mode == .video) {
+                    session.selectCaptureMode(.video)
+                }
             }
         }
         .padding(2)
@@ -2093,6 +2120,7 @@ struct CaptureBar: View {
                 }
             }
             if session.reviewing {
+                Toggle(tr("OCR 代码模式"), isOn: $settings.ocrCodeMode)
                 ForEach([SelectionCommand.qr, .privacy], id: \.self) { command in
                     Button { session.confirm(command: command) } label: {
                         Label(command.title + "　" + command.key.uppercased(), systemImage: command.symbol)
@@ -2137,7 +2165,9 @@ struct CaptureBar: View {
 
     @ViewBuilder private var captureOptions: some View {
         if session.reviewing {
-            Menu(tr("选择捕捉方式")) { modes }
+            if session.allowsRecording {
+                Menu(tr("选择捕捉方式")) { modes }
+            }
             scopes
             Divider()
         }
@@ -2174,7 +2204,7 @@ struct CaptureBar: View {
     }
 
     private var modes: some View {
-        ForEach(Mode.allCases, id: \.self) { mode in
+        ForEach(Mode.allCases.filter { session.allowsRecording || !$0.isMovie }, id: \.self) { mode in
             Button {
                 session.selectCaptureMode(mode, scroll: nil)
             } label: {

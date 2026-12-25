@@ -99,7 +99,54 @@ struct SelectionTools: View {
                 }
                 Divider().frame(height: 16).opacity(0.35)
             }
-            if model.activeTool != .select {
+            if model.activeTool == .mosaic {
+                if compact {
+                    Menu {
+                        ForEach(RedactStyle.allCases, id: \.self) { style in
+                            Button {
+                                var ink = model.ink
+                                ink.redact = style
+                                model.updateInk(ink)
+                            } label: {
+                                Text(tr(style.rawValue))
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(tr(model.ink.redact.rawValue)).font(.system(size: 11.5, weight: .medium)).lineLimit(1)
+                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).opacity(0.75)
+                        }
+                        .padding(.horizontal, 6)
+                        .frame(minHeight: 24)
+                        .contentShape(Capsule())
+                    }.menuStyle(.borderlessButton).fixedSize().help(tr("遮挡方式"))
+                } else {
+                    HStack(spacing: 2) {
+                        ForEach(RedactStyle.allCases, id: \.self) { style in
+                            let isSelected = model.ink.redact == style
+                            Button {
+                                var ink = model.ink
+                                ink.redact = style
+                                model.updateInk(ink)
+                            } label: {
+                                Text(tr(style.rawValue))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 7)
+                                    .frame(height: 22)
+                                    .foregroundStyle(isSelected ? Theme.accent : Color.white.opacity(0.86))
+                                    .background(isSelected ? Theme.accent.opacity(0.22) : .clear, in: Capsule())
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(tr(style.rawValue))
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
+                    }
+                }
+                Divider().frame(height: 16).opacity(0.35)
+            }
+            if model.activeTool != .select && !(model.activeTool == .mosaic && model.ink.redact == .solid) {
                 HStack(spacing: 2) {
                     ForEach(Array(model.sizePresets.enumerated()), id: \.offset) { index, value in
                         let dotSize: CGFloat = index == 0 ? 5 : (index == 1 ? 8 : 11)

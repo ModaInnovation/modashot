@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -50,6 +51,12 @@ enum DrawingTool: String, CaseIterable, Codable {
         case .crop: "crop"
         }
     }
+}
+
+enum RedactStyle: String, CaseIterable, Codable {
+    case pixelate = "马赛克"
+    case blur = "高斯模糊"
+    case solid = "纯色遮挡"
 }
 
 enum ArrowShape: String, CaseIterable, Codable {
@@ -118,6 +125,14 @@ struct Ink: Equatable, Codable {
     var fontSize: CGFloat = 21
     var arrow: ArrowShape = .curved
     var fill = false
+    var redactStyle: RedactStyle?
+    var redact: RedactStyle {
+        get { fill ? .solid : (redactStyle ?? .pixelate) }
+        set {
+            redactStyle = newValue
+            fill = (newValue == .solid)
+        }
+    }
     var bold = true
     var shadow = true
     var outline = false
@@ -464,29 +479,47 @@ struct Artwork {
         case .mosaic:
             let r = CGRect(mark.a, mark.b).integral.intersection(
                 CGRect(x: 0, y: 0, width: source.width, height: source.height))
-            if ink.fill {
+            guard !r.isEmpty else { return }
+            switch ink.redact {
+            case .solid:
                 g.setFillColor(NSColor(hex: 0x252830).cgColor)
                 g.fill(r)
-                return
-            }
-            guard !r.isEmpty else { return }
-            let w = max(1, Int(r.width / width))
-            let h = max(1, Int(r.height / width))
-            // 缓存限定在同一原图画布中，原图像素、位置和采样尺寸共同决定马赛克。
-            let key = "\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height)),\(w),\(h)" as NSString
-            if let cached = mosaicCache?.object(forKey: key) {
-                g.interpolationQuality = .none
-                g.drawUpright(cached, in: r)
-                return
-            }
-            guard let fragment = source.cropping(to: r), let small = Self.bitmap(w, h, colorSpace: source.colorSpace)
-            else { return }
-            small.interpolationQuality = .low
-            small.draw(fragment, in: CGRect(x: 0, y: 0, width: small.width, height: small.height))
-            if let image = small.makeImage() {
-                mosaicCache?.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
-                g.interpolationQuality = .none
-                g.drawUpright(image, in: r)
+            case .blur:
+                let radius = max(2, width * 0.85)
+                let key = "blur:\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height)),\(Int((radius * 10).rounded()))" as NSString
+                if let cached = mosaicCache?.object(forKey: key) {
+                    g.drawUpright(cached, in: r)
+                    return
+                }
+                guard let fragment = source.cropping(to: r) else { return }
+                let ci = CIImage(cgImage: fragment)
+                let blurred = ci.clampedToExtent()
+                    .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+                    .cropped(to: ci.extent)
+                let targetSpace = Self.outputColorSpace(for: source.colorSpace)
+                if let image = Self.blurCIContext.createCGImage(blurred, from: ci.extent, format: .RGBA8, colorSpace: targetSpace) {
+                    mosaicCache?.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+                    g.drawUpright(image, in: r)
+                }
+            case .pixelate:
+                let w = max(1, Int(r.width / width))
+                let h = max(1, Int(r.height / width))
+                // 缓存限定在同一原图画布中，原图像素、位置和采样尺寸共同决定马赛克。
+                let key = "pixel:\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height)),\(w),\(h)" as NSString
+                if let cached = mosaicCache?.object(forKey: key) {
+                    g.interpolationQuality = .none
+                    g.drawUpright(cached, in: r)
+                    return
+                }
+                guard let fragment = source.cropping(to: r), let small = Self.bitmap(w, h, colorSpace: source.colorSpace)
+                else { return }
+                small.interpolationQuality = .low
+                small.draw(fragment, in: CGRect(x: 0, y: 0, width: small.width, height: small.height))
+                if let image = small.makeImage() {
+                    mosaicCache?.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+                    g.interpolationQuality = .none
+                    g.drawUpright(image, in: r)
+                }
             }
         default:
             let path = mark.path(unit)
@@ -512,6 +545,11 @@ struct Artwork {
             g.drawPath(using: solid ? .fill : .stroke)
         }
     }
+
+    private static let blurCIContext: CIContext = CIContext(options: [
+        .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? defaultColorSpace,
+        .cacheIntermediates: false,
+    ])
 
     static let defaultColorSpace: CGColorSpace =
         CGColorSpace(name: CGColorSpace.displayP3)

@@ -46,6 +46,8 @@ final class PrivacyReview: ObservableObject {
     @Published var exporting = false
     @Published var message = ""
     weak var window: NSWindow?
+    var onComplete: ((Result<String, Error>) -> Void)?
+    var transferDirectory: URL = Studio.shared.sessionURL
 
     init(image: CGImage, scale: CGFloat, settings: ScreenshotSettings) {
         self.image = image
@@ -89,8 +91,21 @@ final class PrivacyReview: ObservableObject {
                 }.value
                 if let destination {
                     try await ImageActions.save(Artwork(safe), to: destination, type: target, scale: factor)
+                    let callback = onComplete
+                    onComplete = nil
+                    callback?(.success(destination.url.path))
                 } else if let request {
                     try await ImageActions.copy(Artwork(safe), scale: factor, request: request)
+                    if onComplete != nil {
+                        let name = settings.fileName(tr("隐私截图"))
+                        let directory = transferDirectory
+                        let file = try await Task.detached(priority: .userInitiated) {
+                            try ImageActions.transferFile(Artwork(safe), name: name, in: directory, scale: factor)
+                        }.value
+                        let callback = onComplete
+                        onComplete = nil
+                        callback?(.success(file.path))
+                    }
                 }
                 exporting = false
                 window?.close()
@@ -172,6 +187,9 @@ extension Studio {
     func showPrivacy(_ image: CGImage, scale: CGFloat) {
         recall.clear()
         let review = PrivacyReview(image: image, scale: scale, settings: settings)
+        review.onComplete = { [weak self] result in
+            self?.resolvePendingIntent(result)
+        }
         let window = NSWindow(contentViewController: NSHostingController(rootView: PrivacyView(review: review).appLocale()))
         window.title = tr("核对遮挡")
         window.isReleasedWhenClosed = false

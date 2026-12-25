@@ -35,8 +35,21 @@ struct StartCaptureIntent: AppIntent {
     @Parameter(title: "Capture Mode", default: .area)
     var mode: CaptureTask
 
-    @MainActor func perform() async throws -> some IntentResult {
-        try Studio.shared.startIntent(mode.shortcut)
-        return .result()
+    @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        let output = try await Studio.shared.runIntent(mode.shortcut)
+        return .result(value: output)
+    }
+}
+
+struct CaptureOCRIntent: AppIntent {
+    static var title: LocalizedStringResource = "Capture Text with modaShot"
+    static var openAppWhenRun: Bool { true }
+
+    @Parameter(title: "Code Mode", default: false)
+    var codeMode: Bool
+
+    @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        let text = try await Studio.shared.runIntent(.captureText, codeMode: codeMode)
+        return .result(value: text)
     }
 }

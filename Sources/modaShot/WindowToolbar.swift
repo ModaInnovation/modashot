@@ -125,6 +125,12 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             }.store(in: &toolbarUpdates)
         default: return nil
         }
+        if id == .scanText {
+            Studio.shared.settings.$ocrCodeMode
+                .sink { [weak item] codeMode in
+                    item?.toolTip = codeMode ? tr("识别并复制文字（代码模式）") : tr("识别并复制文字")
+                }.store(in: &toolbarUpdates)
+        }
         let captureKeys: [NSToolbarItem.Identifier: Shortcut] = [.shot: .screenshot, .gif: .gif, .movie: .movie]
         if let key = captureKeys[id] {
             Studio.shared.keys.center.$bindings.combineLatest(Studio.shared.keys.center.$failed)
@@ -194,7 +200,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             guard let editor else { return }
             menu.addItem(MenuAction(tr("复制并关闭　⇧⌘C"), "checkmark.circle") { editor.copyImage(close: true) })
             menu.addItem(MenuAction(tr("复制为文件"), "doc") { editor.copyImage(as: .file) })
-            menu.addItem(MenuAction(tr("复制文件路径"), "link") { editor.copyImage(as: .path) })
+            menu.addItem(MenuAction(tr("复制文件路径　⌥⌘C"), "link") { editor.copyFilePath() })
         case .saveImage:
             menu.addItem(.sectionHeader(title: tr("保存格式")))
             for format in [UTType.png, .jpeg, .heic] {
@@ -205,6 +211,11 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             }
         case .photoTools:
             guard let editor else { return }
+            let codeItem = MenuAction(tr("OCR 代码模式"), "chevron.left.forwardslash.chevron.right") {
+                studio.settings.ocrCodeMode.toggle()
+            }
+            codeItem.state = studio.settings.ocrCodeMode ? .on : .off
+            menu.addItem(codeItem)
             menu.addItem(MenuAction(tr("遮挡手机号与邮箱"), "eye.slash") { editor.scan(redact: true) })
             menu.addItem(.separator())
             if let recentID, studio.recall.id == recentID {
