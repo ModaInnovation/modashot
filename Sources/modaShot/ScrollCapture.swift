@@ -93,9 +93,11 @@ struct StripSamples {
     }
 
     // 两帧间原样不动、且带内容的首尾行数，即固定的顶栏和底栏。
-    // 跳过右侧滚动条列，并对半透明毛玻璃顶栏的轻微亮度漂移留出容差。
+    // 跳过右侧滚动条列，并对半透明毛玻璃顶栏的统一亮度微漂留出容差；
+    // 任何内列高对比变化、内列边缘变化或纯平滑行的局部改动都会终止固定栏判定。
     private func fixedBars(_ next: StripSamples) -> (head: Int, tail: Int) {
         let innerCount = Self.inner.count
+        let innerEdgeEnd = Self.inner.upperBound - 1
         func count(_ line: (Int) -> Int) -> Int {
             var count = 0
             var detailed = false
@@ -103,18 +105,18 @@ struct StripSamples {
                 let row = line(count)
                 var same = 0
                 var edgeCount = 0
-                var sameEdge = 0
+                var valid = true
                 for lane in Self.inner {
-                    let unchanged = abs(value(row, lane) - next.value(row, lane)) < 6
-                    if unchanged { same += 1 }
-                    if abs(edge(row, lane)) >= 6 || abs(next.edge(row, lane)) >= 6 {
-                        edgeCount += 1
-                        if unchanged { sameEdge += 1 }
+                    let diff = abs(value(row, lane) - next.value(row, lane))
+                    if diff >= 16 { valid = false; break }
+                    if diff < 6 { same += 1 }
+                    if lane < innerEdgeEnd {
+                        let e1 = edge(row, lane), e2 = next.edge(row, lane)
+                        if abs(e1) >= 6 || abs(e2) >= 6 { edgeCount += 1 }
+                        if abs(e1 - e2) >= 6 { valid = false; break }
                     }
                 }
-                guard same * 100 >= innerCount * 94,
-                    edgeCount == 0 || sameEdge * 100 >= edgeCount * 85
-                else { break }
+                guard valid, same * 100 >= innerCount * 94, edgeCount > 0 || same == innerCount else { break }
                 if count > 0, !detailed {
                     detailed = Self.inner.contains { abs(value(row, $0) - value(line(count - 1), $0)) >= 6 }
                 }
@@ -384,7 +386,6 @@ actor ScrollMosaic {
     private struct Step {
         let frame: ScrollPixels
         let sample: StripSamples
-        let offset: Int
         let start: Int
         var shift: Int
         // 沿拼接方向，前端与末端固定栏的长度。
@@ -495,20 +496,28 @@ actor ScrollMosaic {
         small = (pixels, g, scale)
         place(frame, 0..<extent(frame), at: 0)
     }
-    private func seam(_ step: Step, extent: Int) throws -> Int {
+    private func seamCut(start: Int, shift: Int, lead: Int, trail: Int, extent: Int) throws -> Int {
         // 接缝取重叠区中间，同时避开两帧里固定的顶栏和底栏，否则它们会印进正文。
-        let low = max(step.lead + step.shift, step.start + 1)
-        let high = extent - step.trail
-        let middle = (extent + step.shift) / 2
+        let low = max(lead + shift, start + 1)
+        let high = extent - trail
+        let middle = (extent + shift) / 2
         let cut = low <= high ? min(max(middle, low), high) : middle
-        guard cut > step.start else { throw ShotError(tr("无法拼接图片。")) }
+        guard cut > start else { throw ShotError(tr("无法拼接图片。")) }
         return cut
     }
-    private func shift(from first: StripSamples, to second: StripSamples, preferForward: Bool) -> StripSamples.ShiftResult {
-        let preferred: StripSamples.PreferredDirection? = preferForward ? (axis.backward ? .behind : .ahead) : nil
+    private func seam(_ step: Step, extent: Int) throws -> Int {
+        try seamCut(start: step.start, shift: step.shift, lead: step.lead, trail: step.trail, extent: extent)
+    }
+    private func shift(
+        from first: StripSamples, to second: StripSamples, axis targetAxis: ScrollAxis, preferForward: Bool
+    ) -> StripSamples.ShiftResult {
+        let preferred: StripSamples.PreferredDirection? = preferForward ? (targetAxis.backward ? .behind : .ahead) : nil
         let result = first.shift(to: second, preferred: preferred)
-        if case .moved(let delta) = result { return .moved(axis.backward ? -delta : delta) }
+        if case .moved(let delta) = result { return .moved(targetAxis.backward ? -delta : delta) }
         return result
+    }
+    private func shift(from first: StripSamples, to second: StripSamples, preferForward: Bool) -> StripSamples.ShiftResult {
+        shift(from: first, to: second, axis: axis, preferForward: preferForward)
     }
     private func begin(_ frame: ScrollPixels, _ sample: StripSamples) throws {
         try open(frame)
@@ -519,14 +528,11 @@ actor ScrollMosaic {
         anchors = []
         movingCross = Array(repeating: false, count: cross(frame))
     }
-    private func commit(_ frame: ScrollPixels, _ sample: StripSamples, shift: Int) throws {
+    private func applyCommit(_ frame: ScrollPixels, _ sample: StripSamples, shift: Int, motion: StripSamples.Motion, cut: Int) {
         guard let last, let previous else { return }
-        try validate(length + shift)
-        let motion = previous.motion(to: sample, shift: axis.backward ? -shift : shift)
-        let step = Step(frame: last, sample: previous, offset: offset, start: start, shift: shift,
+        let step = Step(frame: last, sample: previous, start: start, shift: shift,
             lead: axis.backward ? motion.tail : motion.head, trail: axis.backward ? motion.head : motion.tail)
-        let cut = try seam(step, extent: sample.length)
-        try markMovement(from: last, to: frame)
+        markMovement(from: last, to: frame)
         steps.append(step)
         let bytes = max(1, last.rowBytes * last.height)
         let capacity = max(1, min(8, 32_000_000 / bytes))
@@ -545,46 +551,134 @@ actor ScrollMosaic {
         bars = (motion.head, motion.tail)
         for lane in fixedLanes.indices where motion.fixedLanes[lane] { fixedLanes[lane] = true }
     }
-    // 截图较慢，突然快速滚动时可能已失去重叠。先探测采集流链路是否真的能接回精确帧，再原子提交。
+    private func commit(_ frame: ScrollPixels, _ sample: StripSamples, shift: Int) throws {
+        guard let previous else { return }
+        try validate(length + shift)
+        let motion = previous.motion(to: sample, shift: axis.backward ? -shift : shift)
+        let lead = axis.backward ? motion.tail : motion.head
+        let trail = axis.backward ? motion.head : motion.tail
+        let cut = try seamCut(start: start, shift: shift, lead: lead, trail: trail, extent: sample.length)
+        applyCommit(frame, sample, shift: shift, motion: motion, cut: cut)
+    }
+    // 截图较慢，突然快速滚动时可能已失去重叠。两阶段执行：先只读模拟整条桥接链与最终精确帧，通过后再原子提交。
     func track(_ image: CGImage, through bridge: [CVPixelBuffer] = [], recovering: Bool = false) throws -> Tracking {
         guard let frame = ScrollPixels(image) else { throw ShotError(tr("无法分析截图。")) }
         let direct = try track(frame, recovering: recovering)
-        guard case .lost = direct, !bridge.isEmpty, let last, let initialCursor = cursor else { return direct }
+        guard case .lost = direct, !bridge.isEmpty, let last, let previous, let initialCursor = cursor else { return direct }
+        struct PlannedCommit {
+            let frame: ScrollPixels
+            let sample: StripSamples
+            let shift: Int
+            let motion: StripSamples.Motion
+            let cut: Int
+        }
+        struct BridgeState {
+            var axis: ScrollAxis
+            var flippedAxis: Bool
+            var offset: Int
+            var start: Int
+            var previous: StripSamples
+            var cursor: (frame: ScrollPixels, sample: StripSamples, position: Int, exact: Bool)
+            var movedForward: Bool?
+            var commits: [PlannedCommit]
+        }
+        func simulateSettle(_ state: inout BridgeState) throws {
+            guard state.cursor.position > state.offset else { return }
+            var amount = state.cursor.position - state.offset
+            if case .moved(let direct) = shift(
+                from: state.previous, to: state.cursor.sample, axis: state.axis, preferForward: false),
+                abs(direct - amount) <= 3, direct > 0 { amount = direct }
+            let extent = state.cursor.sample.length
+            try validate(state.offset + state.previous.length + amount)
+            let motion = state.previous.motion(to: state.cursor.sample, shift: state.axis.backward ? -amount : amount)
+            let lead = state.axis.backward ? motion.tail : motion.head
+            let trail = state.axis.backward ? motion.head : motion.tail
+            let cut = try seamCut(start: state.start, shift: amount, lead: lead, trail: trail, extent: extent)
+            state.commits.append(PlannedCommit(
+                frame: state.cursor.frame, sample: state.cursor.sample, shift: amount, motion: motion, cut: cut))
+            state.offset += amount
+            state.start = cut - amount
+            state.previous = state.cursor.sample
+            state.cursor = (state.cursor.frame, state.cursor.sample, state.offset, true)
+        }
+        func simulateStep(
+            _ state: inout BridgeState, frame: ScrollPixels, sample: StripSamples, exact: Bool
+        ) throws -> (aligned: Bool, matched: Bool) {
+            var position: Int
+            switch shift(
+                from: state.cursor.sample, to: sample, axis: state.axis,
+                preferForward: state.offset > 0 && state.movedForward == true)
+            {
+            case .moved(let moved):
+                position = state.cursor.position + moved
+                state.movedForward = moved > 0
+            case .still:
+                position = state.cursor.position
+            case .ambiguous, .unmatched:
+                return (false, false)
+            }
+            if state.offset == 0 && position < 0 {
+                state.axis = state.axis.opposite
+                state.flippedAxis = !state.flippedAxis
+                position = -position
+                state.movedForward = state.movedForward.map { !$0 }
+                state.cursor = (last, previous, 0, true)
+            }
+            let extent = sample.length
+            if state.cursor.position > state.offset,
+                position - state.offset > (state.cursor.exact ? extent / 2 : extent * 9 / 10)
+            {
+                try simulateSettle(&state)
+            }
+            state.cursor = (frame, sample, position, exact)
+            if exact, position - state.offset >= extent / 4 {
+                try simulateSettle(&state)
+            }
+            return (true, true)
+        }
         let frameSample = try StripSamples(frame, horizontal: horizontal)
-        var probeSample = initialCursor.sample
-        var probeForward = movedForward
-        var chain: [ScrollPixels] = []
-        var connected = false
+        var sim = BridgeState(
+            axis: axis, flippedAxis: false, offset: offset, start: start,
+            previous: previous, cursor: initialCursor, movedForward: movedForward, commits: [])
+        var validated: BridgeState?
         for buffer in bridge {
             guard let step = ScrollPixels(buffer), step.width == last.width, step.height == last.height else { continue }
             let sample = try StripSamples(step, horizontal: horizontal)
-            guard case .moved(let moved) = shift(
-                from: probeSample, to: sample, preferForward: offset > 0 && probeForward == true)
+            guard case .moved = shift(
+                from: sim.cursor.sample, to: sample, axis: sim.axis,
+                preferForward: sim.offset > 0 && sim.movedForward == true)
             else { continue }
-            probeSample = sample
-            probeForward = moved > 0
-            chain.append(step)
-            switch shift(from: probeSample, to: frameSample, preferForward: offset > 0 && probeForward == true) {
-            case .moved, .still:
-                connected = true
-            default:
-                continue
+            var nextSim = sim
+            guard (try? simulateStep(&nextSim, frame: step, sample: sample, exact: false).aligned) == true else { break }
+            sim = nextSim
+            var finalAttempt = sim
+            do {
+                if try simulateStep(&finalAttempt, frame: frame, sample: frameSample, exact: true).aligned {
+                    validated = finalAttempt
+                    break
+                }
+            } catch {
+                // 目标精确帧已匹配但超出画布限制：未改动任何状态，直接向上抛出。
+                throw error
             }
-            if connected { break }
         }
-        guard connected else { return direct }
-        let savedCursor = cursor
-        let savedForward = movedForward
-        let savedLost = isLost
-        for step in chain { _ = try track(step, exact: false) }
-        let finalResult = try track(frame, exact: true, recovering: recovering)
-        if finalResult != .aligned {
-            cursor = savedCursor
-            movedForward = savedForward
-            isLost = savedLost
-            return direct
+        guard let plan = validated else { return direct }
+        if plan.flippedAxis {
+            let oldAxis = axis
+            axis = plan.axis
+            do { try open(last) } catch {
+                axis = oldAxis
+                throw error
+            }
+            cursor = (last, previous, 0, true)
         }
-        return finalResult
+        for item in plan.commits {
+            applyCommit(item.frame, item.sample, shift: item.shift, motion: item.motion, cut: item.cut)
+        }
+        cursor = plan.cursor
+        movedForward = plan.movedForward
+        isLost = false
+        return .aligned
     }
     // 连续跟踪画面位置。往回看不会报错，超出末端四分之一屏才落一块，避免产生大量细碎接缝。
     func track(_ frame: ScrollPixels, exact: Bool = true, recovering: Bool = false) throws -> Tracking {
@@ -622,6 +716,7 @@ actor ScrollMosaic {
                     if let target = resolved, target != current.position { movedForward = target > current.position }
                 case .still:
                     resolved = anchor.offset
+                    if anchor.offset != current.position { movedForward = anchor.offset > current.position }
                 default:
                     continue
                 }
@@ -687,7 +782,7 @@ actor ScrollMosaic {
     private func profile(_ frame: ScrollPixels) -> [UInt8] {
         frame.brightness(horizontal: horizontal, lines: Self.profileLines, lanes: nil)
     }
-    private func markMovement(from first: ScrollPixels, to second: ScrollPixels) throws {
+    private func markMovement(from first: ScrollPixels, to second: ScrollPixels) {
         let a = lastProfile ?? profile(first)
         let b = profile(second)
         lastProfile = b
@@ -1078,6 +1173,7 @@ struct AutoScroll {
         guard rate > 0 else {
             residual = 0
             lastMove = nil
+            stalled = nil
             return .standby(normalizedY: t)
         }
         if let stalled { return .stalled(moved: stalled, normalizedY: t) }
@@ -1113,12 +1209,18 @@ struct AutoScroll {
 final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     static let framesPerSecond: CMTimeScale = 30
     static let kept = 14
+    static let minKept = 4
+    static let maxBridgeBytes = 128 * 1024 * 1024
+    static func bridgeLimit(frameBytes: Int) -> Int {
+        frameBytes > 0 ? min(kept, max(minKept, maxBridgeBytes / frameBytes)) : kept
+    }
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "modaShot.scroll", qos: .userInitiated)
     private let arrived: @Sendable () -> Void
     private var stream: SCStream?
     private var changed = false
-    private var recent: [(time: DispatchTime, buffer: CVPixelBuffer)] = []
+    private var recent: [(time: DispatchTime, buffer: CVPixelBuffer, bytes: Int)] = []
+    private var recentBytes = 0
     private var failure: Error?
     // 最早可以再次取图的时间。
     private var due = DispatchTime(uptimeNanoseconds: 0)
@@ -1136,7 +1238,7 @@ final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         config.minimumFrameInterval = CMTime(value: 1, timescale: Self.framesPerSecond)
         let next = SCStream(filter: source.filter, configuration: config, delegate: self)
         try next.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        lock.withLock { (stream, changed, failure, recent) = (next, false, nil, []) }
+        lock.withLock { (stream, changed, failure, recent, recentBytes) = (next, false, nil, [], 0) }
         do { try await next.startCapture() } catch {
             stop()
             throw error
@@ -1145,7 +1247,7 @@ final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
 
     func stop() {
         let old = lock.withLock {
-            defer { (stream, changed, failure, recent) = (nil, false, nil, []) }
+            defer { (stream, changed, failure, recent, recentBytes) = (nil, false, nil, [], 0) }
             return stream
         }
         old?.stopCapture { _ in }
@@ -1168,7 +1270,12 @@ final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     var bridge: [CVPixelBuffer] { lock.withLock { recent.map(\.buffer) } }
 
     // 截图已经接上，之前的画面不再需要。
-    func forget(before time: DispatchTime) { lock.withLock { recent.removeAll { $0.time < time } } }
+    func forget(before time: DispatchTime) {
+        lock.withLock {
+            recent.removeAll { $0.time < time }
+            recentBytes = recent.reduce(0) { $0 + $1.bytes }
+        }
+    }
 
     func rest(until time: DispatchTime) {
         let missed = lock.withLock {
@@ -1200,11 +1307,18 @@ final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
             let info = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]])?.first,
             let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete else { return }
-        let stored = Self.detach(buffer) ?? buffer
+        let stored = Self.detach(buffer)
+        let storedBytes = stored.map { CVPixelBufferGetBytesPerRow($0) * CVPixelBufferGetHeight($0) } ?? 0
         let time: DispatchTime? = lock.withLock {
             guard stream === self.stream else { return nil }
-            recent.append((.now(), stored))
-            if recent.count > Self.kept { recent.removeFirst() }
+            if let stored {
+                recent.append((.now(), stored, storedBytes))
+                recentBytes += storedBytes
+                let limit = Self.bridgeLimit(frameBytes: storedBytes)
+                while recent.count > limit {
+                    recentBytes -= recent.removeFirst().bytes
+                }
+            }
             guard !changed else { return nil }
             changed = true
             return due
@@ -1237,7 +1351,7 @@ final class ScrollCapture: ObservableObject {
     static let lostGracePeriod = Duration.milliseconds(450)
     static let lostCooldown: Double = 0.04
     static let inFlightBackpressure = Duration.milliseconds(120)
-    static func shouldFailMatch(lostFrames: Int, sinceAligned elapsed: Duration) -> Bool {
+    static func shouldFailMatch(lostFrames: Int, sinceFirstLost elapsed: Duration) -> Bool {
         lostFrames >= lostFrameLimit && elapsed >= lostGracePeriod
     }
     static func shouldSettleOnFinish(lastTracking: ScrollMosaic.Tracking?, hasCommitted: Bool) -> Bool {
@@ -1254,7 +1368,7 @@ final class ScrollCapture: ObservableObject {
     @Published var paused = false {
         didSet {
             (borderPanel?.contentView as? ScrollRegionBorderView)?.paused = paused
-            if paused { autoScrolling = false }
+            if paused { autoScrolling = false } else { pausedForPermission = false }
             wake()
         }
     }
@@ -1268,7 +1382,6 @@ final class ScrollCapture: ObservableObject {
     @Published var showAutoScrollZone = true { didSet { if showAutoScrollZone != oldValue { syncSpeedZonePanel() } } }
     @Published private(set) var hasAutoScrollAccess = false
     @Published private(set) var speedZoneNormalizedY: Double?
-    @Published private(set) var speedZoneSpeed: Double = 0
     @Published private(set) var speedZoneStalled: Bool?
     @Published private(set) var speedZoneCompact = false
     @Published private(set) var preview: ScrollMosaic.Glimpse?
@@ -1276,7 +1389,7 @@ final class ScrollCapture: ObservableObject {
     @Published private(set) var autoScrolling = false
     @Published private(set) var notice: String? { didSet { noticed = .now } }
     private var noticed = ContinuousClock.now
-    @Published var canAutoScroll = false
+    @Published private(set) var canAutoScroll = false
     @Published var canUndo = false
     @Published private(set) var edit: Edit?
     @Published private(set) var axis: ScrollAxis
@@ -1298,7 +1411,7 @@ final class ScrollCapture: ObservableObject {
     private var scrollTarget: (region: CGRect, bar: CGRect)?
     private var permissionWait: Task<Void, Never>?
     private var lostFrames = 0
-    private var lastAlignedAt = ContinuousClock.now
+    private var firstLostAt: ContinuousClock.Instant?
     private var processingStartedAt: ContinuousClock.Instant?
     private var delay: Task<Void, Never>?
     private var waiting: CheckedContinuation<Void, Never>?
@@ -1381,7 +1494,6 @@ final class ScrollCapture: ObservableObject {
     private func clearSpeedZoneState() {
         autoScrolling = false
         speedZoneNormalizedY = nil
-        speedZoneSpeed = 0
         speedZoneStalled = nil
         auto.reset(position: previewed?.progress.position ?? 0)
     }
@@ -1429,33 +1541,28 @@ final class ScrollCapture: ObservableObject {
         case .idle:
             if autoScrolling { autoScrolling = false }
             if speedZoneNormalizedY != nil { speedZoneNormalizedY = nil }
-            if speedZoneSpeed != 0 { speedZoneSpeed = 0 }
             if speedZoneStalled != nil { speedZoneStalled = nil }
         case .paused(let t):
             if autoScrolling { autoScrolling = false }
             if speedZoneNormalizedY.map({ abs($0 - t) > 0.008 }) ?? true { speedZoneNormalizedY = t }
-            if speedZoneSpeed != 0 { speedZoneSpeed = 0 }
         case .standby(let t):
             if autoScrolling { autoScrolling = false }
             if speedZoneNormalizedY.map({ abs($0 - t) > 0.008 }) ?? true { speedZoneNormalizedY = t }
-            if speedZoneSpeed != 0 { speedZoneSpeed = 0 }
             if speedZoneStalled != nil { speedZoneStalled = nil }
         case .stalled(let moved, let t):
             if autoScrolling { autoScrolling = false }
             if speedZoneNormalizedY.map({ abs($0 - t) > 0.008 }) ?? true { speedZoneNormalizedY = t }
-            if speedZoneSpeed != 0 { speedZoneSpeed = 0 }
             if speedZoneStalled != moved {
                 speedZoneStalled = moved
                 notice = moved ? tr("已滚到头 · ↩ 完成") : tr("这里无法自动滚动，请手动滚动")
             }
-        case .scroll(let points, let t, let rate):
+        case .scroll(let points, let t, _):
             if !autoScrolling {
                 autoScrolling = true
                 if speedZoneStalled != nil { speedZoneStalled = nil }
                 if notice == tr("已滚到头 · ↩ 完成") || notice == tr("这里无法自动滚动，请手动滚动") { notice = nil }
             }
             if speedZoneNormalizedY.map({ abs($0 - t) > 0.008 }) ?? true { speedZoneNormalizedY = t }
-            if abs(speedZoneSpeed - rate) > 1 { speedZoneSpeed = rate }
             guard points > 0 else { return }
             let wheel = AutoScroll.wheel(axis, points: CGFloat(points))
             guard let event = CGEvent(
@@ -1611,7 +1718,6 @@ final class ScrollCapture: ObservableObject {
         showAutoScrollZone = true
         auto.reset()
         speedZoneNormalizedY = nil
-        speedZoneSpeed = 0
         speedZoneStalled = nil
         recordAligned()
         let size = CGSize(width: 560, height: 72)
@@ -1713,7 +1819,7 @@ final class ScrollCapture: ObservableObject {
                         try await feed.start(captureSource)
                         let hasFrame = try feed.take()
                         let needsConfirm = !hasFrame && lostFrames > 0 && !matchFailed
-                            && lastAlignedAt.duration(to: .now) >= Self.lostGracePeriod
+                            && firstLostAt.map { $0.duration(to: .now) >= Self.lostGracePeriod } == true
                         if hasFrame || needsConfirm {
                             let time = DispatchTime.now()
                             processingStartedAt = .now
@@ -1721,9 +1827,8 @@ final class ScrollCapture: ObservableObject {
                             let frame = try await captureSource.screenshot()
                             // 取图期间按了暂停、撤销或完成，画面可能已被弹窗盖住，不能再拼进去。
                             if !paused && !done {
-                                let bridge = (lostFrames <= 2 || matchFailed) ? feed.bridge : []
                                 let result = try await mosaic.track(
-                                    frame, through: bridge, recovering: lostFrames > 0 || matchFailed)
+                                    frame, through: feed.bridge, recovering: lostFrames > 0 || matchFailed)
                                 switch result {
                                 case .aligned:
                                     feed.forget(before: time)
@@ -1778,8 +1883,10 @@ final class ScrollCapture: ObservableObject {
                 break
             }
             if case .lost(let direction) = lastTracking {
+                let anchor = firstLostAt ?? .now
+                firstLostAt = anchor
                 lostFrames = max(lostFrames, Self.lostFrameLimit)
-                recordLost(direction, now: lastAlignedAt + Self.lostGracePeriod)
+                recordLost(direction, now: anchor + Self.lostGracePeriod)
             }
             done = false
         }
@@ -1788,14 +1895,16 @@ final class ScrollCapture: ObservableObject {
     }
     func recordAligned(now: ContinuousClock.Instant = .now) {
         lostFrames = 0
-        lastAlignedAt = now
+        firstLostAt = nil
         if matchFailed { matchFailed = false }
         if recovery { recovery = false }
         if recoveryAxis != nil { recoveryAxis = nil }
     }
     func recordLost(_ direction: ScrollAxis?, now: ContinuousClock.Instant = .now) {
+        if lostFrames == 0 { firstLostAt = now }
         lostFrames += 1
-        guard Self.shouldFailMatch(lostFrames: lostFrames, sinceAligned: lastAlignedAt.duration(to: now)) else { return }
+        let elapsed = firstLostAt.map { $0.duration(to: now) } ?? .zero
+        guard Self.shouldFailMatch(lostFrames: lostFrames, sinceFirstLost: elapsed) else { return }
         let hint = direction.map { tr($0.recoveryHint) } ?? tr("请滚回刚才的位置")
         if status != hint { status = hint }
         if !recovery { recovery = true }
@@ -1918,7 +2027,6 @@ struct ScrollSpeedZoneState: Equatable {
     var axis: ScrollAxis = .down
     var hasAccess = true
     var normalizedY: Double?
-    var speed: Double = 0
     var stalled: Bool?
     var paused = false
     var matchFailed = false
@@ -2085,7 +2193,6 @@ struct ScrollSpeedZone: View {
                 axis: session.axis,
                 hasAccess: session.hasAutoScrollAccess,
                 normalizedY: session.speedZoneNormalizedY,
-                speed: session.speedZoneSpeed,
                 stalled: session.speedZoneStalled,
                 paused: session.paused,
                 matchFailed: session.matchFailed,

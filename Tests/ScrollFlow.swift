@@ -105,6 +105,13 @@ struct ScrollFlowTests {
         } else {
             Issue.record("Expected stalled(moved: true)")
         }
+        // 退回顶部待机区也会清除 stalled，再向下移入时应立刻恢复滚动。
+        if case .standby = auto.tick(pointer: standbyPoint, in: zone, extent: 600, position: 140, backpressured: false, now: at(6620)) {} else {
+            Issue.record("Expected standby to clear stall")
+        }
+        if case .scroll = auto.tick(pointer: slowPoint, in: zone, extent: 600, position: 140, backpressured: false, now: at(6640)) {} else {
+            Issue.record("Expected scroll after leaving standby")
+        }
         #expect(auto.tick(pointer: outside, in: zone, extent: 600, position: 140, backpressured: false, now: at(6650)) == .idle)
         _ = auto.tick(pointer: slowPoint, in: zone, extent: 600, position: 140, backpressured: false, now: at(6700))
         if case .stalled(let moved, _) = auto.tick(pointer: slowPoint, in: zone, extent: 600, position: 140, backpressured: false, now: at(8800)) {
@@ -112,6 +119,10 @@ struct ScrollFlowTests {
         } else {
             Issue.record("Expected stalled(moved: false)")
         }
+        #expect(ScrollFeed.maxBridgeBytes == 128 * 1024 * 1024)
+        #expect(ScrollFeed.minKept == 4)
+        #expect(ScrollFeed.bridgeLimit(frameBytes: 4_000_000) == 14)
+        #expect(ScrollFeed.bridgeLimit(frameBytes: 60_000_000) == 4)
     }
 
     @Test("Wheel deltas follow the capture direction")
