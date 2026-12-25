@@ -90,10 +90,15 @@ enum MovieImport {
                 guard CVPixelBufferLockBaseAddress(pixel, []) == kCVReturnSuccess else { throw failure }
                 do {
                     defer { CVPixelBufferUnlockBaseAddress(pixel, []) }
+                    let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
                     guard let context = CGContext(data: CVPixelBufferGetBaseAddress(pixel), width: width, height: height,
                         bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pixel),
-                        space: CGColorSpaceCreateDeviceRGB(),
-                        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+                        space: Artwork.outputColorSpace(for: frame),
+                        bitmapInfo: bitmapInfo)
+                        ?? CGContext(data: CVPixelBufferGetBaseAddress(pixel), width: width, height: height,
+                            bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pixel),
+                            space: Artwork.defaultColorSpace,
+                            bitmapInfo: bitmapInfo)
                     else { throw failure }
                     let rect = CGRect(x: 0, y: 0, width: width, height: height)
                     context.setFillColor(CGColor(gray: 1, alpha: 1))

@@ -293,7 +293,7 @@ struct Smoke {
         }
         key(view, kVK_ANSI_Z, character: "z")
         try check(review.inspecting, "未进入取色模式。")
-        if let bitmap = Artwork.bitmap(200, 200) {
+        if let bitmap = Artwork.bitmap(200, 200, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) {
             bitmap.setFillColor(NSColor(hex: 0x1a75d2).cgColor)
             bitmap.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
             review.setFrame(FrozenFrame(image: bitmap.makeImage()!, size: view.bounds.size), for: display.displayID)
@@ -719,7 +719,7 @@ struct Smoke {
         defaults.set(2.0, forKey: "captureSoundVolume")
         let fallback = ScreenshotSettings(defaults: defaults)
         try check(fallback.soundName == "Pop" && fallback.soundVolume == 1, "无效提示音设置未恢复。")
-        guard let bitmap = Artwork.bitmap(80, 60) else { throw ShotError("测试画布创建失败。") }
+        guard let bitmap = Artwork.bitmap(80, 60, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { throw ShotError("测试画布创建失败。") }
         bitmap.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
         bitmap.fill(CGRect(x: 8, y: 40, width: 20, height: 16))
         let frame = FrozenFrame(image: bitmap.makeImage()!, size: CGSize(width: 40, height: 30))

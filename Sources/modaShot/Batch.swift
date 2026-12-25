@@ -176,8 +176,10 @@ extension BatchImage {
         let frames = options.frames(for: images)
         let width = frames.map { max($0.maxX, $0.minX + (options.numbered ? 34 : 0)) }.max() ?? 0
         let height = frames.map(\.maxY).max() ?? 0
+        let colorSpace = images.lazy.compactMap { $0.thumbnail.colorSpace }.first(where: \.isWideGamutRGB)
+            ?? images.first?.thumbnail.colorSpace
         guard images.count >= 2, max(width, height) <= 60000, width * height <= 64_000_000,
-            let g = Artwork.bitmap(Int(width), Int(height)) else { throw ShotError(tr("拼接尺寸过大，请减少图片数量。")) }
+            let g = Artwork.bitmap(Int(width), Int(height), colorSpace: colorSpace) else { throw ShotError(tr("拼接尺寸过大，请减少图片数量。")) }
         g.setFillColor(NSColor.white.cgColor)
         g.fill(CGRect(x: 0, y: 0, width: width, height: height))
         g.translateBy(x: 0, y: height)

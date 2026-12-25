@@ -118,7 +118,9 @@ struct FrozenFrame {
 
     func copyPixels(_ pixels: CGRect) throws -> CGImage {
         // 独立拷贝选区，避免小截图在历史记录中一直持有整屏像素。
-        guard let part = image.cropping(to: pixels), let context = Artwork.bitmap(part.width, part.height) else {
+        guard let part = image.cropping(to: pixels),
+            let context = Artwork.bitmap(part.width, part.height, colorSpace: image.colorSpace)
+        else {
             throw ShotError(tr("无法裁切冻结画面。"))
         }
         context.draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
@@ -135,6 +137,7 @@ struct CaptureSource {
     var windowBounds: CGRect?
     var window: SCWindow?
     var screenRect: CGRect?
+    var displayID: CGDirectDisplayID? = nil
     var points: CGSize { region?.size ?? filter.contentRect.size }
 
     static func pixels(_ size: CGSize, scale: CGFloat, limit: Int?) -> (Int, Int) {
@@ -150,6 +153,27 @@ struct CaptureSource {
         (!shadow, !transparent)
     }
 
+    static func colorSpaceName(for displayID: CGDirectDisplayID?) -> CFString {
+        let resolvedID = displayID ?? CGMainDisplayID()
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        var active = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        if resolvedID != kCGNullDirectDisplay,
+           count > 0,
+           CGGetActiveDisplayList(count, &active, &count) == .success,
+           active.prefix(Int(count)).contains(resolvedID)
+        {
+            let space = CGDisplayCopyColorSpace(resolvedID)
+            if space.model == .rgb, space.supportsOutput, !CGColorSpaceUsesExtendedRange(space),
+               !Artwork.isLinearRGB(space),
+               let name = space.name
+            {
+                return name
+            }
+        }
+        return CGColorSpace.displayP3
+    }
+
     func configuration(
         _ options: RecordingOptions? = nil, shadow: Bool = false, transparent: Bool = true
     ) -> SCStreamConfiguration {
@@ -161,7 +185,7 @@ struct CaptureSource {
         c.ignoreShadowsSingleWindow = flags.ignoreShadowsSingleWindow
         c.shouldBeOpaque = flags.shouldBeOpaque
         c.captureResolution = .best
-        c.colorSpaceName = CGColorSpace.sRGB
+        c.colorSpaceName = Self.colorSpaceName(for: displayID)
         if let options {
             c.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(options.fps))
             c.queueDepth = 3
@@ -196,7 +220,7 @@ struct CaptureSource {
         }
         if let window {
             let source = CaptureSource(
-                filter: SCContentFilter(desktopIndependentWindow: window), region: nil)
+                filter: SCContentFilter(desktopIndependentWindow: window), region: nil, displayID: displayID)
             do {
                 // 没有冻结帧时才按当前选项采样窗口，保持录制和非冻结入口的既有语义。
                 return try await source.screenshot(includeCursor: includeCursor, shadow: shadow, transparent: transparent)
@@ -274,14 +298,13 @@ struct CaptureSource {
 
     static func flattenOpaque(_ image: CGImage) -> CGImage {
         let rect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
-        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        let space = image.colorSpace ?? srgb
+        let space = Artwork.outputColorSpace(for: image)
         let context = CGContext(
             data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
             space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
             ?? CGContext(
                 data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
-                space: srgb, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+                space: Artwork.defaultColorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
         guard let context else { return image }
         context.setFillColor(NSColor.white.cgColor)
         context.fill(rect)
@@ -295,10 +318,13 @@ struct CaptureSource {
         guard width > 0, height > 0 else { return image }
         let bytesPerRow = width * 4
         var buffer = [UInt8](repeating: 0, count: height * bytesPerRow)
-        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let space = Artwork.outputColorSpace(for: image)
         guard let context = CGContext(
             data: &buffer, width: width, height: height, bitsPerComponent: 8, bytesPerRow: bytesPerRow,
             space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            ?? CGContext(
+                data: &buffer, width: width, height: height, bitsPerComponent: 8, bytesPerRow: bytesPerRow,
+                space: Artwork.defaultColorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return image }
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         var minX = width

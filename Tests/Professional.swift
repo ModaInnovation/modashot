@@ -523,7 +523,7 @@ extension Smoke {
         var area = ruler
         area.b.y = 30
         try check(ruler.dimensions == "90 px" && area.dimensions == "90 × 40 px", "反向测量未按原图像素计算。")
-        guard let bitmap = Artwork.bitmap(160, 120) else { throw ShotError("无法准备测试图。") }
+        guard let bitmap = Artwork.bitmap(160, 120, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { throw ShotError("无法准备测试图。") }
         bitmap.setFillColor(NSColor.white.cgColor)
         bitmap.fill(CGRect(x: 0, y: 0, width: 160, height: 120))
         bitmap.setFillColor(NSColor(hex: 0xff0000).cgColor)
