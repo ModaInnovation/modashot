@@ -350,10 +350,10 @@ final class EditorModel: ObservableObject {
         replace(state)
     }
     // 选区工具条与编辑器底栏共用一组粗细档位，只高亮最接近当前值的一档。
-    func seedPersistedFile(_ url: URL?, edits: Edits, scale: CGFloat) {
-        guard let url, url.pathExtension.lowercased() == "png",
-              FileManager.default.fileExists(atPath: url.path) else { return }
-        persistedPath = (url, edits, scale)
+    func seedPersistedFile(_ saved: (url: URL, scale: CGFloat)?, edits: Edits) {
+        guard let saved, saved.url.pathExtension.lowercased() == "png",
+              FileManager.default.fileExists(atPath: saved.url.path) else { return }
+        persistedPath = (saved.url, edits, saved.scale)
     }
     func existingPersistedFile(for edits: Edits, scale: CGFloat) -> URL? {
         guard let persistedPath, persistedPath.edits == edits, persistedPath.scale == scale,

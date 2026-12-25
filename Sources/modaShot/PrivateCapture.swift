@@ -47,6 +47,7 @@ final class PrivacyReview: ObservableObject {
     @Published var message = ""
     weak var window: NSWindow?
     var onComplete: ((Result<String, Error>) -> Void)?
+    var transferDirectory: URL = Studio.shared.sessionURL
 
     init(image: CGImage, scale: CGFloat, settings: ScreenshotSettings) {
         self.image = image
@@ -95,14 +96,15 @@ final class PrivacyReview: ObservableObject {
                     callback?(.success(destination.url.path))
                 } else if let request {
                     try await ImageActions.copy(Artwork(safe), scale: factor, request: request)
-                    if let callback = onComplete {
-                        onComplete = nil
+                    if onComplete != nil {
                         let name = settings.fileName(tr("隐私截图"))
-                        let directory = Studio.shared.sessionURL
+                        let directory = transferDirectory
                         let file = try await Task.detached(priority: .userInitiated) {
                             try ImageActions.transferFile(Artwork(safe), name: name, in: directory, scale: factor)
                         }.value
-                        callback(.success(file.path))
+                        let callback = onComplete
+                        onComplete = nil
+                        callback?(.success(file.path))
                     }
                 }
                 exporting = false

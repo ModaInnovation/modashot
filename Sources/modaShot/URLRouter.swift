@@ -33,10 +33,18 @@ enum DeepLinkError: LocalizedError, Equatable {
     }
 }
 
+enum SyntacticRoute: Equatable {
+    case capture(Shortcut)
+    case annotateRawPath(String)
+}
+
 enum URLRouter {
     static let scheme = "modashot"
+    static let maxImageFileBytes = 100 * 1024 * 1024
+    static let maxImageDimension = 16_384
+    static let maxImagePixels: Int64 = 100_000_000
 
-    static func parse(_ url: URL) throws -> DeepLinkRoute {
+    static func parseSyntax(_ url: URL) throws -> SyntacticRoute {
         guard url.scheme?.lowercased() == scheme else {
             throw DeepLinkError.unsupportedScheme
         }
@@ -75,20 +83,25 @@ enum URLRouter {
         case "ocr":
             return .capture(.captureText)
         case "annotate":
-            if let encodedQuery = components?.percentEncodedQuery?.lowercased(),
-               encodedQuery.contains("%2e%2e") || encodedQuery.contains("%252e%252e") {
-                throw DeepLinkError.traversalRejected
-            }
             guard let rawPath = queryItems.first(where: { $0.name == "path" })?.value else {
                 throw DeepLinkError.missingPath
             }
-            return .annotate(try validateLocalImagePath(rawPath))
+            return .annotateRawPath(rawPath)
         default:
             throw DeepLinkError.unknownRoute(action)
         }
     }
 
-    static func validateLocalImagePath(_ raw: String) throws -> URL {
+    static func parse(_ url: URL) throws -> DeepLinkRoute {
+        switch try parseSyntax(url) {
+        case .capture(let shortcut):
+            return .capture(shortcut)
+        case .annotateRawPath(let rawPath):
+            return .annotate(try validateLocalImagePath(rawPath))
+        }
+    }
+
+    static func validateLocalImagePath(_ raw: String, checkLocalVolume: ((URL) throws -> Bool)? = nil) throws -> URL {
         guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DeepLinkError.missingPath
         }
@@ -98,8 +111,9 @@ enum URLRouter {
         if raw.contains("://") || (!raw.hasPrefix("/") && (URL(string: raw)?.scheme?.isEmpty == false)) {
             throw DeepLinkError.remoteURLRejected
         }
-        let lowered = raw.lowercased()
-        if raw.split(separator: "/").contains("..") || lowered.contains("%2e%2e") {
+        let rawSegments = raw.split(separator: "/")
+        let decodedSegments = (raw.removingPercentEncoding ?? raw).split(separator: "/")
+        if rawSegments.contains("..") || decodedSegments.contains("..") {
             throw DeepLinkError.traversalRejected
         }
         guard raw.hasPrefix("/") else {
@@ -114,11 +128,28 @@ enum URLRouter {
         }
         defer { free(resolved) }
         let canonical = URL(fileURLWithPath: String(cString: resolved)).standardizedFileURL
-        let values = try canonical.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isPackageKey, .isReadableKey])
+        let values: URLResourceValues
+        do {
+            values = try canonical.resourceValues(forKeys: [
+                .isRegularFileKey, .isDirectoryKey, .isPackageKey, .isReadableKey, .fileSizeKey, .volumeIsLocalKey,
+            ])
+        } catch {
+            throw DeepLinkError.unreadableImage
+        }
         guard values.isDirectory != true, values.isPackage != true, values.isRegularFile == true else {
             throw DeepLinkError.notRegularFile
         }
-        guard values.isReadable == true else {
+        let isLocal: Bool
+        if let checkLocalVolume {
+            do { isLocal = try checkLocalVolume(canonical) } catch { throw DeepLinkError.unreadableImage }
+        } else {
+            isLocal = values.volumeIsLocal == true
+        }
+        guard isLocal else {
+            throw DeepLinkError.remoteURLRejected
+        }
+        guard values.isReadable == true,
+              let fileSize = values.fileSize, fileSize > 0, fileSize <= maxImageFileBytes else {
             throw DeepLinkError.unreadableImage
         }
         guard let source = CGImageSourceCreateWithURL(canonical as CFURL, nil),
@@ -129,6 +160,8 @@ enum URLRouter {
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = props[kCGImagePropertyPixelWidth] as? Int, width > 0,
               let height = props[kCGImagePropertyPixelHeight] as? Int, height > 0,
+              max(width, height) <= maxImageDimension,
+              Int64(width) * Int64(height) <= maxImagePixels,
               CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
                   kCGImageSourceThumbnailMaxPixelSize: 64,

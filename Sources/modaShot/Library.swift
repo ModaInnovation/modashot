@@ -31,7 +31,13 @@ final class PhotoEntry {
     deinit { cache.removeObject(forKey: thumbnailKey) }
     private var loaded: CGImage?
     var scale: CGFloat = 1
-    var savedFile: URL?
+    var savedFile: (url: URL, scale: CGFloat)?
+    func persistedFile(for scale: CGFloat) -> URL? {
+        guard let savedFile, savedFile.scale == scale,
+              savedFile.url.pathExtension.lowercased() == "png",
+              FileManager.default.fileExists(atPath: savedFile.url.path) else { return nil }
+        return savedFile.url
+    }
     init(saved: SavedShot, url: URL, preview: URL? = nil, capture: Bool = false) {
         archived = true
         storedPreview = preview
@@ -324,7 +330,7 @@ extension EditorModel {
                 try await ImageActions.save(
                     snapshot, to: destination, type: type, scale: saveScale)
                 savedEdits = snapshot.edits
-                if type == .png {
+                if type == .png && destination.byteLimit == nil {
                     recordPersistedFile(destination.url, edits: snapshot.edits, scale: saveScale)
                 }
                 notify(tr("已保存 %@", destination.url.lastPathComponent))
@@ -366,6 +372,7 @@ enum LongImage {
 @MainActor
 final class PreviewPanel: NSPanel {
     weak var card: PreviewCard?
+    override var canBecomeKey: Bool { true }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if let card, card.handleKeyEvent(event) { return true }
         return super.performKeyEquivalent(with: event)
@@ -406,6 +413,8 @@ final class PreviewCard: NSObject, ObservableObject {
     private(set) var persistedFile: URL?
     private var timer: Task<Void, Never>?
     private var feedback: Task<Void, Never>?
+    private var localKeyMonitor: Any?
+    private var hoverHotKeys: [UInt32] = []
     private let dragFileCache = DragFileCache()
     var onClose: (() -> Void)?
 
@@ -424,11 +433,7 @@ final class PreviewCard: NSObject, ObservableObject {
         longAxis = LongImage.axis(CGSize(width: width, height: height))
         copyScale = settings.output.copyAtOne ? entry.scale : 1
         saveScale = settings.output.saveAtOne ? entry.scale : 1
-        if let saved = entry.screenshot?.savedFile,
-           saved.pathExtension.lowercased() == "png",
-           FileManager.default.fileExists(atPath: saved.path) {
-            persistedFile = saved
-        }
+        persistedFile = entry.screenshot?.persistedFile(for: copyScale)
         switch longAxis {
         case .vertical: size = CGSize(width: (200 * factor).rounded(), height: (300 * factor).rounded())
         case .horizontal: size = CGSize(width: (264 * factor).rounded(), height: (110 * factor).rounded())
@@ -496,8 +501,22 @@ final class PreviewCard: NSObject, ObservableObject {
         }
         return provider
     }
-    func setPersistedFile(_ url: URL) {
+    func setPersistedFile(_ url: URL, scale: CGFloat) {
+        guard scale == copyScale, url.pathExtension.lowercased() == "png" else { return }
         persistedFile = url
+    }
+    private func syncHoverHotKey() {
+        let shouldRegister = panel != nil && hovering
+        if shouldRegister && hoverHotKeys.isEmpty {
+            hoverHotKeys = Studio.shared.keys.registerTemporary([
+                .init(code: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey | optionKey)) { [weak self] in
+                    self?.copyFilePath()
+                },
+            ])
+        } else if !shouldRegister && !hoverHotKeys.isEmpty {
+            Studio.shared.keys.unregisterTemporary(hoverHotKeys)
+            hoverHotKeys = []
+        }
     }
     @discardableResult
     func handleKeyEvent(_ event: NSEvent) -> Bool {
@@ -524,7 +543,9 @@ final class PreviewCard: NSObject, ObservableObject {
                 if let file = try await ImageActions.deliver(art, name: entry.name, format: .path, scale: copyScale,
                     request: request, directory: targetDir, existingFile: existing) {
                     persistedFile = file
-                    if entry.screenshot?.savedFile == nil { entry.screenshot?.savedFile = file }
+                    if entry.screenshot?.persistedFile(for: copyScale) == nil {
+                        entry.screenshot?.savedFile = (file, copyScale)
+                    }
                 }
                 if dismissAfterAction {
                     let screen = panel?.screen ?? NSScreen.main
@@ -545,6 +566,7 @@ final class PreviewCard: NSObject, ObservableObject {
             contentRect: CGRect(origin: point, size: size), styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: false)
         window.card = self
+        window.becomesKeyOnlyIfNeeded = true
         window.hidesOnDeactivate = false
         window.isReleasedWhenClosed = false
         window.hasShadow = true
@@ -564,23 +586,37 @@ final class PreviewCard: NSObject, ObservableObject {
             NSTrackingArea(
                 rect: .zero,
                 options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak window] event in
+            guard let self, let window, window.isVisible, (window.isKeyWindow || self.hovering) else { return event }
+            return self.handleKeyEvent(event) ? nil : event
+        }
         hovering = window.frame.contains(NSEvent.mouseLocation)
+        syncHoverHotKey()
         schedule()
     }
 
     @objc func mouseEntered(_ event: NSEvent) {
         hovering = true
+        syncHoverHotKey()
         schedule()
     }
 
     @objc func mouseExited(_ event: NSEvent) {
         hovering = false
+        syncHoverHotKey()
         schedule()
     }
 
     func close() {
         timer?.cancel()
         feedback?.cancel()
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+        hovering = false
+        syncHoverHotKey()
+        (panel as? PreviewPanel)?.card = nil
         panel?.contentView = nil
         panel?.close()
         panel = nil

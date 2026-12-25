@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
+import ScreenCaptureKit
 import Testing
 @testable import modaShot
 
@@ -27,7 +28,15 @@ struct AIDevWorkflowSlice1Tests {
     private static func samplePixel(_ image: CGImage, x: Int, y: Int) throws -> (Int, Int, Int, Int) {
         let data = try #require(image.dataProvider?.data as Data?)
         let offset = y * image.bytesPerRow + x * 4
-        return (Int(data[offset]), Int(data[offset + 1]), Int(data[offset + 2]), Int(data[offset + 3]))
+        let isLittle = image.bitmapInfo.contains(.byteOrder32Little)
+        switch (isLittle, image.alphaInfo) {
+        case (true, .premultipliedFirst), (true, .first), (true, .noneSkipFirst):
+            return (Int(data[offset + 2]), Int(data[offset + 1]), Int(data[offset]), Int(data[offset + 3]))
+        case (false, .premultipliedFirst), (false, .first), (false, .noneSkipFirst):
+            return (Int(data[offset + 1]), Int(data[offset + 2]), Int(data[offset + 3]), Int(data[offset]))
+        default:
+            return (Int(data[offset]), Int(data[offset + 1]), Int(data[offset + 2]), Int(data[offset + 3]))
+        }
     }
 
     @Test("CopyFormat.path persists, preserves spaces, and reuses file on Option-Command-C")
@@ -276,7 +285,7 @@ struct AIDevWorkflowSlice1Tests {
         let studio = Studio(defaults: defaults)
         if let screen = NSScreen.main {
             let image = try Self.makeP3RedBlueImage(width: 32, height: 32)
-            let path = try await studio.awaitIntentOutput(expectText: false) {
+            let path = try await studio.awaitIntentOutput {
                 Task { @MainActor in
                     try? await studio.completeScreenshot(
                         image,
@@ -291,16 +300,278 @@ struct AIDevWorkflowSlice1Tests {
             studio.closePreviews()
         }
 
-        let ocrText = try await studio.awaitIntentOutput(expectText: true, codeMode: true) {
+        let ocrText = try await studio.awaitIntentOutput(codeMode: true) {
             Task { @MainActor in studio.resolvePendingIntent(.success("fn main() {}")) }
         }
         #expect(ocrText == "fn main() {}")
 
         let cancelledTask = Task { @MainActor in
-            try await studio.awaitIntentOutput(expectText: false) {}
+            try await studio.awaitIntentOutput {}
         }
         cancelledTask.cancel()
         await #expect(throws: CancellationError.self) { _ = try await cancelledTask.value }
+    }
+
+    private static func makeOversizedHeaderPNG(width: UInt32, height: UInt32) -> Data {
+        func chunk(_ type: String, _ payload: Data) -> Data {
+            var data = Data()
+            var length = UInt32(payload.count).bigEndian
+            data.append(Data(bytes: &length, count: 4))
+            let typeData = Data(type.utf8)
+            var crcInput = typeData
+            crcInput.append(payload)
+            data.append(crcInput)
+            var crc: UInt32 = 0xFFFF_FFFF
+            for byte in crcInput {
+                crc ^= UInt32(byte)
+                for _ in 0..<8 { crc = (crc & 1) != 0 ? (0xEDB8_8320 ^ (crc >> 1)) : (crc >> 1) }
+            }
+            var finalCRC = (crc ^ 0xFFFF_FFFF).bigEndian
+            data.append(Data(bytes: &finalCRC, count: 4))
+            return data
+        }
+        var png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        var ihdr = Data()
+        var w = width.bigEndian, h = height.bigEndian
+        ihdr.append(Data(bytes: &w, count: 4))
+        ihdr.append(Data(bytes: &h, count: 4))
+        ihdr.append(contentsOf: [8, 2, 0, 0, 0])
+        png.append(chunk("IHDR", ihdr))
+        png.append(chunk("IEND", Data()))
+        return png
+    }
+
+    @Test("Blind review P0/P1/P2 regressions")
+    @MainActor func blindReviewRegressions() async throws {
+        let suite = "com.modashot.slice1.review.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let dir = try Self.makeTempDir("review")
+        let board = NSPasteboard.withUniqueName()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+            board.releaseGlobally()
+        }
+
+        // P0: pre-cancelled task, timeout recovery, suspended dismiss, recording lock, completeRecording
+        let studio = Studio(defaults: defaults)
+        var preCancelledStarted = false
+        let preCancelled = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await studio.awaitIntentOutput { preCancelledStarted = true }
+        }
+        await #expect(throws: CancellationError.self) { _ = try await preCancelled.value }
+        #expect(!preCancelledStarted)
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await studio.awaitIntentOutput(timeout: .milliseconds(60)) {}
+        }
+        #expect(try await studio.awaitIntentOutput {
+            Task { @MainActor in studio.resolvePendingIntent(.success("recovered")) }
+        } == "recovered")
+
+        let content = try await SCShareableContent.currentProcess
+        let lockedSession = SelectionSession(
+            mode: .shot, scope: .area, content: content, settings: studio.settings, allowsRecording: false
+        ) { _, _, _, _, _ in }
+        lockedSession.selectCaptureMode(.video)
+        #expect(lockedSession.mode == .shot)
+        lockedSession.selectCaptureMode(.gif)
+        #expect(lockedSession.mode == .shot)
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await studio.awaitIntentOutput {
+                lockedSession.abandon()
+                studio.handleSelectionDismissed(picker: lockedSession, screen: nil)
+            }
+        }
+        let recPath = try await studio.awaitIntentOutput {
+            let folder = dir.appendingPathComponent("rec", isDirectory: true)
+            let clipFile = folder.appendingPathComponent("000000.mp4")
+            Task { @MainActor in
+                studio.completeRecording(
+                    folder: folder,
+                    clip: Clip(files: [clipFile], mode: .video, fps: 30, name: "test"),
+                    error: nil, cancelled: false, screen: nil)
+            }
+        }
+        #expect(recPath.hasSuffix("000000.mp4"))
+
+        // P1-2 & P2-9(4): byte/local/pixel caps + report..v2.png safety + double-encoded traversal
+        let hugeFile = dir.appendingPathComponent("huge.png")
+        FileManager.default.createFile(atPath: hugeFile.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: hugeFile)
+        try fh.truncate(atOffset: UInt64(URLRouter.maxImageFileBytes + 1))
+        try fh.close()
+        #expect(throws: DeepLinkError.unreadableImage) { _ = try URLRouter.validateLocalImagePath(hugeFile.path) }
+
+        let wideFile = dir.appendingPathComponent("wide.png")
+        try Self.makeOversizedHeaderPNG(width: 20_000, height: 1).write(to: wideFile)
+        #expect(throws: DeepLinkError.unreadableImage) { _ = try URLRouter.validateLocalImagePath(wideFile.path) }
+
+        let dottedName = dir.appendingPathComponent("report..v2.png")
+        try Artwork.write(try Self.makeP3RedBlueImage(width: 16, height: 16), to: dottedName)
+        #expect(throws: DeepLinkError.remoteURLRejected) {
+            _ = try URLRouter.validateLocalImagePath(dottedName.path, checkLocalVolume: { _ in false })
+        }
+        var dottedURL = URLComponents(string: "modashot://annotate")!
+        dottedURL.queryItems = [URLQueryItem(name: "path", value: dottedName.path)]
+        #expect(try URLRouter.parse(try #require(dottedURL.url)) == .annotate(dottedName.resolvingSymlinksInPath().standardizedFileURL))
+        let encodedDots = try #require(URL(string: "modashot://annotate?path=\(dir.path)/report%2e%2ev2.png"))
+        #expect(try URLRouter.parse(encodedDots) == .annotate(dottedName.resolvingSymlinksInPath().standardizedFileURL))
+        let doubleEncoded = try #require(URL(string: "modashot://annotate?path=/tmp/%252e%252e/etc/passwd"))
+        #expect(throws: DeepLinkError.traversalRejected) { _ = try URLRouter.parse(doubleEncoded) }
+
+        // P1-3 & P2-9(3): strict transitive comparator & prevMaxX tracking
+        let abc = TextScan.groupRows([
+            RecognizedLine(text: "A", box: CGRect(x: 100, y: 0, width: 20, height: 20)),
+            RecognizedLine(text: "B", box: CGRect(x: 50, y: 0.4, width: 20, height: 20)),
+            RecognizedLine(text: "C", box: CGRect(x: 10, y: 0.8, width: 20, height: 20)),
+        ])
+        #expect(abc.count == 1 && abc[0].map(\.text) == ["C", "B", "A"])
+        let overlapping = [
+            RecognizedLine(text: "wide", box: CGRect(x: 0, y: 0, width: 200, height: 16)),
+            RecognizedLine(text: "in", box: CGRect(x: 40, y: 0, width: 20, height: 16)),
+            RecognizedLine(text: "end", box: CGRect(x: 204, y: 0, width: 30, height: 16)),
+        ]
+        #expect(TextScan.formatRows([overlapping]) == "wide in end")
+
+        // P1-4, P1-5, P2-9(1): PreviewPanel window-level ⌥⌘C, scale match, single write, PinnedImage save
+        let screen = try #require(NSScreen.main)
+        let img = try Self.makeP3RedBlueImage(width: 64, height: 64)
+        let scale1x = dir.appendingPathComponent("scaled-1x.png")
+        try Artwork.write(try Self.makeP3RedBlueImage(width: 32, height: 32), to: scale1x)
+        let scaledEntry = PhotoEntry(name: "Scaled Shot", source: img, url: dir.appendingPathComponent("s.png"), capture: true)
+        scaledEntry.scale = 2
+        scaledEntry.savedFile = (scale1x, 2)
+        studio.settings.dismissAfterAction = false
+        studio.settings.output.copyAtOne = false
+        let fullCard = PreviewCard(Recent(media: .image(scaledEntry)), image: img, settings: studio.settings)
+        #expect(fullCard.persistedFile == nil)
+        studio.settings.output.copyAtOne = true
+        let oneXCard = PreviewCard(Recent(media: .image(scaledEntry)), image: img, settings: studio.settings)
+        #expect(oneXCard.persistedFile == scale1x)
+        studio.settings.output.copyAtOne = false
+        let editorModel = EditorModel(Artwork(img), name: "Scale Ed", settings: studio.settings) { _ in }
+        editorModel.seedPersistedFile(scaledEntry.savedFile, edits: editorModel.edits)
+        #expect(editorModel.existingPersistedFile(for: editorModel.edits, scale: 1) == nil)
+        #expect(editorModel.existingPersistedFile(for: editorModel.edits, scale: 2) == scale1x)
+
+        fullCard.pasteboard = board
+        fullCard.show(screen)
+        defer { fullCard.close() }
+        let panel = try #require(fullCard.panel)
+        #expect(panel.canBecomeKey && panel.styleMask.contains(.nonactivatingPanel))
+        let optCmdCCedilla = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command, .option],
+            timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "ç",
+            charactersIgnoringModifiers: "ç", isARepeat: false, keyCode: UInt16(kVK_ANSI_C)))
+        #expect(panel.performKeyEquivalent(with: optCmdCCedilla))
+        for _ in 0..<80 where fullCard.working { try await Task.sleep(for: .milliseconds(25)) }
+        let panelPath = try #require(board.string(forType: .string))
+        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: panelPath).deletingLastPathComponent()) }
+        #expect(panelPath != scale1x.path && fullCard.notice == .copiedPath)
+
+        let singleSuite = "com.modashot.slice1.singlewrite.\(UUID().uuidString)"
+        let singleDefaults = try #require(UserDefaults(suiteName: singleSuite))
+        defer { singleDefaults.removePersistentDomain(forName: singleSuite) }
+        let singleStudio = Studio(defaults: singleDefaults)
+        defer { try? FileManager.default.removeItem(at: singleStudio.sessionURL) }
+        singleStudio.settings.action = .copyPath
+        let singlePath = try await singleStudio.awaitIntentOutput {
+            Task { @MainActor in
+                try? await singleStudio.completeScreenshot(
+                    img, shot: ShotOptions(action: .copyPath, includeCursor: false, hideDesktopIcons: false),
+                    screen: screen, scale: 1, pasteboard: board)
+            }
+        }
+        let createdDirs = try FileManager.default.contentsOfDirectory(
+            at: singleStudio.sessionURL, includingPropertiesForKeys: [.isDirectoryKey]
+        ).filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+        #expect(createdDirs.count == 1)
+        #expect(FileManager.default.fileExists(atPath: singlePath))
+
+        let pin = PinnedImage(image: img)
+        pin.pasteboard = board
+        let pinSaved = dir.appendingPathComponent("pin-saved.png")
+        pin.chooseDestination = { _, _ in ExportDestination(url: pinSaved, byteLimit: nil) }
+        pin.saveImage()
+        for _ in 0..<80 where pin.working { try await Task.sleep(for: .milliseconds(25)) }
+        pin.copyFilePath(pasteboard: board, directory: dir)
+        for _ in 0..<80 where pin.working { try await Task.sleep(for: .milliseconds(25)) }
+        #expect(board.string(forType: .string) == pinSaved.path)
+
+        // P1-6: PrivacyReview preserves retry callback across transient transferFile failure
+        let blockerFile = dir.appendingPathComponent("not-a-dir")
+        try Data("block".utf8).write(to: blockerFile)
+        let review = PrivacyReview(image: img, scale: 1, settings: studio.settings)
+        review.scanning = false
+        var privacyResult: String?
+        review.onComplete = { if case .success(let value) = $0 { privacyResult = value } }
+        review.transferDirectory = blockerFile
+        review.confirm(save: false, pasteboard: board)
+        for _ in 0..<80 where review.exporting { try await Task.sleep(for: .milliseconds(25)) }
+        #expect(privacyResult == nil && review.onComplete != nil)
+        let goodPrivacyDir = dir.appendingPathComponent("privacy-ok", isDirectory: true)
+        try FileManager.default.createDirectory(at: goodPrivacyDir, withIntermediateDirectories: true)
+        review.transferDirectory = goodPrivacyDir
+        review.confirm(save: false, pasteboard: board)
+        for _ in 0..<80 where review.exporting { try await Task.sleep(for: .milliseconds(25)) }
+        #expect(privacyResult != nil && FileManager.default.fileExists(atPath: privacyResult!))
+
+        // P2-7: SelectionView handles kVK_ANSI_C even when Option produces "ç"
+        var confirmedActions: [ScreenshotAction] = []
+        let inlineSession = SelectionSession(
+            mode: .shot, scope: .area, content: content, settings: studio.settings
+        ) { _, _, _, _, shot in confirmedActions.append(shot.action) }
+        let inlineView = SelectionView(session: inlineSession, display: try #require(content.displays.first), screen: screen)
+        inlineSession.activate(inlineView)
+        inlineView.selection = CGRect(x: 20, y: 20, width: 100, height: 80)
+        inlineSession.updateArea(CGRect(x: 20, y: 20, width: 100, height: 80))
+        #expect(inlineView.handleCommand(optCmdCCedilla))
+        #expect(confirmedActions == [.copyPath])
+
+        let hoverWin = NSWindow(
+            contentRect: CGRect(x: 100, y: 100, width: 120, height: 80),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        hoverWin.isReleasedWhenClosed = false
+        hoverWin.orderFrontRegardless()
+        defer { hoverWin.close() }
+        try await Task.sleep(for: .milliseconds(120))
+        let liveContent = try await SCShareableContent.currentProcess
+        if let scWin = liveContent.windows.first(where: { $0.windowID == hoverWin.windowNumber }) {
+            confirmedActions.removeAll()
+            let winSession = SelectionSession(
+                mode: .shot, scope: .window, content: liveContent, settings: studio.settings
+            ) { _, _, _, _, shot in confirmedActions.append(shot.action) }
+            let winView = SelectionView(session: winSession, display: try #require(liveContent.displays.first), screen: screen)
+            winSession.activate(winView)
+            winView.hovered = scWin
+            #expect(winView.handleCommand(optCmdCCedilla))
+            #expect(confirmedActions == [.copyPath])
+        }
+
+        // P2-8: multi-area intentPaths renders annotations while keeping raw file unredacted
+        let frame = FrozenFrame(image: img, size: CGSize(width: 64, height: 64))
+        var solidInk = Ink(.mosaic)
+        solidInk.redact = .solid
+        let edits = Edits(crop: CGRect(x: 0, y: 0, width: 64, height: 64), marks: [
+            Mark(tool: .mosaic, a: .zero, b: CGPoint(x: 64, y: 64), ink: solidInk),
+        ])
+        let regions = [
+            FrozenRegion(frame: frame, display: 1, box: CGRect(x: 0, y: 0, width: 64, height: 64), scale: 1, edits: edits, application: nil),
+            FrozenRegion(frame: frame, display: 1, box: CGRect(x: 0, y: 0, width: 64, height: 64), scale: 1, edits: nil, application: nil),
+        ]
+        let items = try await FrozenRegion.prepare(regions, name: "Multi", in: dir)
+        let intentPaths = try await FrozenRegion.intentPaths(for: items, regions: regions, in: dir)
+        let rawAnnotated = dir.appendingPathComponent(items[0].id.uuidString + ".png")
+        #expect(intentPaths[0] != rawAnnotated.path)
+        #expect(intentPaths[1] == dir.appendingPathComponent(items[1].id.uuidString + ".png").path)
+        let renderedPx = try Self.samplePixel(try Artwork.load(URL(fileURLWithPath: intentPaths[0])), x: 32, y: 32)
+        let rawPx = try Self.samplePixel(try Artwork.load(rawAnnotated), x: 32, y: 32)
+        #expect(abs(renderedPx.0 - 0x25) <= 12 && abs(renderedPx.1 - 0x28) <= 12 && abs(renderedPx.2 - 0x30) <= 12,
+                "Unexpected renderedPx=\(renderedPx)")
+        #expect(rawPx.2 > 200 || rawPx.0 > 200, "Unexpected rawPx=\(rawPx)")
     }
 
     @Test("EN and ZH catalogs contain all Slice 1 keys without duplicates")

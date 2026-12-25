@@ -25,7 +25,7 @@ enum TextScan {
 
     static func groupRows(_ lines: [RecognizedLine]) -> [[RecognizedLine]] {
         let sorted = lines.filter { !$0.text.isEmpty }.sorted { lhs, rhs in
-            if abs(lhs.box.midY - rhs.box.midY) > 0.5 { return lhs.box.midY < rhs.box.midY }
+            if lhs.box.midY != rhs.box.midY { return lhs.box.midY < rhs.box.midY }
             return lhs.box.minX < rhs.box.minX
         }
         var buckets: [(items: [RecognizedLine], midY: CGFloat, height: CGFloat)] = []
@@ -59,7 +59,7 @@ enum TextScan {
             .sorted { $0.midY < $1.midY }
             .map { bucket in
                 bucket.items.sorted { lhs, rhs in
-                    if abs(lhs.box.minX - rhs.box.minX) > 0.5 { return lhs.box.minX < rhs.box.minX }
+                    if lhs.box.minX != rhs.box.minX { return lhs.box.minX < rhs.box.minX }
                     return lhs.box.midY < rhs.box.midY
                 }
             }
@@ -69,30 +69,21 @@ enum TextScan {
         rows.compactMap { row -> String? in
             guard let first = row.first else { return nil }
             var output = first.text
-            var prev = first
+            var prevMaxX = first.box.maxX
+            var prevHeight = first.box.height
             for current in row.dropFirst() {
-                let gap = current.box.minX - prev.box.maxX
-                let refHeight = max(1, (prev.box.height + current.box.height) / 2)
+                let gap = current.box.minX - prevMaxX
+                let refHeight = max(1, (prevHeight + current.box.height) / 2)
                 output += gap >= max(8, refHeight * 1.2) ? "\t" : " "
                 output += current.text
-                prev = current
+                prevMaxX = max(prevMaxX, current.box.maxX)
+                prevHeight = current.box.height
             }
             return output
         }.joined(separator: "\n")
     }
 
-    static func content(_ image: CGImage, qr: Bool, codeMode: Bool = false) throws -> String {
-        if !qr {
-            let lines = try read(image, codeMode: codeMode)
-            return formatRows(groupRows(lines))
-        }
-        let request = VNDetectBarcodesRequest()
-        request.symbologies = [.qr]
-        try VNImageRequestHandler(cgImage: image).perform([request])
-        return (request.results ?? []).compactMap(\.payloadStringValue).joined(separator: "\n")
-    }
-
-    static func read(_ image: CGImage, codeMode: Bool = false) throws -> [RecognizedLine] {
+    static func readRows(_ image: CGImage, codeMode: Bool = false) throws -> [[RecognizedLine]] {
         let request = makeRequest(codeMode: codeMode)
         try VNImageRequestHandler(cgImage: image).perform([request])
         let raw = (request.results ?? []).compactMap { observation -> RecognizedLine? in
@@ -102,7 +93,21 @@ enum TextScan {
                 text: text,
                 box: CGRect(x: box.minX, y: CGFloat(image.height) - box.maxY, width: box.width, height: box.height))
         }
-        return groupRows(raw).flatMap { $0 }
+        return groupRows(raw)
+    }
+
+    static func content(_ image: CGImage, qr: Bool, codeMode: Bool = false) throws -> String {
+        if !qr {
+            return try formatRows(readRows(image, codeMode: codeMode))
+        }
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        try VNImageRequestHandler(cgImage: image).perform([request])
+        return (request.results ?? []).compactMap(\.payloadStringValue).joined(separator: "\n")
+    }
+
+    static func read(_ image: CGImage, codeMode: Bool = false) throws -> [RecognizedLine] {
+        try readRows(image, codeMode: codeMode).flatMap { $0 }
     }
 }
 
@@ -118,17 +123,16 @@ extension EditorModel {
         Task {
             defer { busy = false }
             do {
-                let lines = try await Task.detached(priority: .userInitiated) {
-                    try TextScan.read(snapshot.render(), codeMode: useCodeMode)
+                let rows = try await Task.detached(priority: .userInitiated) {
+                    try TextScan.readRows(snapshot.render(), codeMode: useCodeMode)
                 }.value
                 guard snapshot.edits == edits, canvas?.window != nil else {
                     notify(tr("画布已更新，请重新识别"))
                     return
                 }
                 if redact {
-                    applyMasks(lines)
+                    applyMasks(rows.flatMap { $0 })
                 } else {
-                    let rows = TextScan.groupRows(lines)
                     guard !rows.isEmpty else {
                         notify(tr("未识别到文字"))
                         return
@@ -310,6 +314,9 @@ final class PinnedImage: ObservableObject {
             defer { working = false }
             do {
                 try await ImageActions.save(art, to: destination, type: type, scale: 1)
+                if type == .png && destination.byteLimit == nil {
+                    persistedFile = destination.url
+                }
                 notify(tr("已保存 %@", destination.url.lastPathComponent))
             } catch { Studio.shared.error(error) }
         }
@@ -521,6 +528,7 @@ struct PinView: View {
 
     @ViewBuilder private var pinMenu: some View {
         Button(tr("复制　⌘C")) { pin.copyImage() }
+        Button(tr("复制文件路径　⌥⌘C")) { pin.copyFilePath() }
         Button(tr("保存　⌘S")) { pin.saveImage() }
         Button(tr("OCR 识别文字")) { pin.ocrText() }
         Toggle(tr("代码模式"), isOn: $settings.ocrCodeMode)

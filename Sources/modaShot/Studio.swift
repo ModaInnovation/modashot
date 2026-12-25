@@ -152,8 +152,9 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private var didFinishLaunching = false
     private var pendingOpenURLs: [URL] = []
     private struct PendingIntent {
-        let expectText: Bool
+        let id: UUID
         let codeMode: Bool?
+        let timeoutTask: Task<Void, Never>
         let continuation: CheckedContinuation<String, Error>
     }
     private var pendingIntent: PendingIntent?
@@ -673,6 +674,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     func resolvePendingIntent(_ result: Result<String, Error>) {
         guard let pending = pendingIntent else { return }
         pendingIntent = nil
+        pending.timeoutTask.cancel()
         pending.continuation.resume(with: result)
     }
     private func finishPendingIntent(_ value: String) {
@@ -682,18 +684,31 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         resolvePendingIntent(.failure(error))
     }
     func awaitIntentOutput(
-        expectText: Bool,
         codeMode: Bool? = nil,
+        timeout: Duration = .seconds(300),
         start: @MainActor () throws -> Void
     ) async throws -> String {
+        try Task.checkCancellation()
         guard pendingIntent == nil else {
             throw ShotError(tr("请先完成当前操作。"))
         }
         try? FileManager.default.createDirectory(
             at: sessionURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let intentID = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                pendingIntent = PendingIntent(expectText: expectText, codeMode: codeMode, continuation: continuation)
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let timeoutTask = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: timeout) } catch { return }
+                    guard let self, self.pendingIntent?.id == intentID else { return }
+                    self.cancelCapture()
+                    self.failPendingIntent(CancellationError())
+                }
+                pendingIntent = PendingIntent(
+                    id: intentID, codeMode: codeMode, timeoutTask: timeoutTask, continuation: continuation)
                 do {
                     try start()
                 } catch {
@@ -702,13 +717,14 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.cancelCapture()
-                self?.failPendingIntent(CancellationError())
+                guard let self, self.pendingIntent?.id == intentID else { return }
+                self.cancelCapture()
+                self.failPendingIntent(CancellationError())
             }
         }
     }
     func runIntent(_ key: Shortcut, codeMode: Bool? = nil) async throws -> String {
-        try await awaitIntentOutput(expectText: key == .captureText, codeMode: codeMode) {
+        try await awaitIntentOutput(codeMode: codeMode) {
             try startIntent(key)
         }
     }
@@ -936,7 +952,8 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                 loading = nil
                 showBatch(group: entries)
                 if pendingIntent != nil {
-                    finishPendingIntent(items.map { directory.appendingPathComponent($0.id.uuidString + ".png").path }.joined(separator: "\n"))
+                    let paths = try await FrozenRegion.intentPaths(for: items, regions: regions, in: directory)
+                    finishPendingIntent(paths.joined(separator: "\n"))
                 }
             } catch {
                 guard !Task.isCancelled else {
@@ -1014,8 +1031,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                         }
                     }
                     editor.sourceScale = photo.scale
-                    editor.seedPersistedFile(photo.savedFile, edits: art.edits,
-                        scale: settings.output.copyAtOne ? photo.scale : 1)
+                    editor.seedPersistedFile(photo.savedFile, edits: art.edits)
                     editor.tool = settings.firstTool
                     editor.format = settings.format.type
                     show(
@@ -1056,10 +1072,11 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         addImage(result.source, name: settings.fileName(tr("截屏")), scale: scale, edits: result.edits)
     }
 
+    @discardableResult
     func addImage(
         _ image: CGImage, name: String, exampleURL: URL? = nil, capture: (NSScreen, ShotOptions)? = nil,
         scale: CGFloat = 1, edits: Edits? = nil, source: CaptureSource? = nil, rendered: CGImage? = nil
-    ) {
+    ) -> Task<(url: URL, scale: CGFloat)?, Never>? {
         let file = exampleURL ?? sessionURL.appendingPathComponent(UUID().uuidString + ".png")
         let photo = PhotoEntry(name: name, source: image, example: exampleURL != nil, url: file,
             capture: capture != nil || edits != nil, sourceApp: capture?.1.sourceApp)
@@ -1074,6 +1091,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             }
         }
         var png: Task<Data, Error>?
+        var persistedTask: Task<(url: URL, scale: CGFloat)?, Never>?
         let keep = capture != nil && settings.output.days > 0
         if let (screen, shot) = capture {
             let output = rendered ?? image
@@ -1081,7 +1099,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             let nativeCopy = shot.action.copies && (!settings.output.copyAtOne || scale == 1)
             let nativeSave = shot.action.saves && settings.format.type == .png && (!settings.output.saveAtOne || scale == 1)
             if nativeCopy || nativeSave || (rendered != nil && keep) { png = ImageActions.encodePNG(Artwork(output)) }
-            presentScreenshot(entry, image: output, screen: screen, action: shot.action, folder: shot.folder, png: png)
+            persistedTask = presentScreenshot(entry, image: output, screen: screen, action: shot.action, folder: shot.folder, png: png)
         } else {
             reopen(entry)
         }
@@ -1104,26 +1122,45 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                     annotatedPNG: annotatedPNG)
             } catch { self.error(error) }
         }
+        return persistedTask
     }
+    private func propagateSavedFile(_ url: URL, scale: CGFloat, for entry: Recent, overwrite: Bool = false) {
+        guard url.pathExtension.lowercased() == "png" else { return }
+        if overwrite || entry.screenshot?.savedFile == nil {
+            entry.screenshot?.savedFile = (url, scale)
+        }
+        for card in previews where card.entry.id == entry.id {
+            card.setPersistedFile(url, scale: scale)
+        }
+        for win in windows where win.recentID == entry.id {
+            if let editor = win.editor, editor.edits == editor.savedEdits {
+                editor.seedPersistedFile((url, scale), edits: editor.savedEdits)
+            }
+        }
+    }
+    @discardableResult
     func presentScreenshot(
         _ entry: Recent, image: CGImage, screen: NSScreen, action: ScreenshotAction, folder: URL? = nil,
         pasteboard: NSPasteboard? = nil, png: Task<Data, Error>? = nil
-    ) {
+    ) -> Task<(url: URL, scale: CGFloat)?, Never>? {
         if !settings.output.stack { closeCards() }
         let output = settings.output
-        let saveTask: Task<URL?, Never>?
+        let saveScale = output.saveAtOne ? entry.scale : 1
+        let saveType = settings.format.type
+        let saveTask: Task<(url: URL, scale: CGFloat)?, Never>?
         if action.saves {
             let folder = folder ?? settings.folder
-            let type = settings.format.type
             savingScreenshots += 1
             saveTask = Task {
                 defer { savingScreenshots -= 1 }
                 do {
                     let savedURL = try await ImageActions.autoSave(
-                        image, name: entry.name, folder: folder, type: type,
-                        scale: output.saveAtOne ? entry.scale : 1, png: png)
-                    if type == .png { entry.screenshot?.savedFile = savedURL }
-                    return savedURL
+                        image, name: entry.name, folder: folder, type: saveType,
+                        scale: saveScale, png: png)
+                    if saveType == .png {
+                        propagateSavedFile(savedURL, scale: saveScale, for: entry, overwrite: true)
+                    }
+                    return (savedURL, saveScale)
                 } catch {
                     diagnostics.recordError(error, category: "capture", event: "autosave_failed")
                     showErrorAlert(ShotError(tr("自动保存失败，截图可从「最近捕捉」重新打开。\n") + error.localizedDescription))
@@ -1146,39 +1183,51 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             if previews.count > 6 { previews.first?.close() }
             arrangePreviews()
         }
+        var copyFileTask: Task<(url: URL, scale: CGFloat)?, Never>?
         if action.copies {
             let card = action.showsPreview ? preview : nil
             let copyFormat = action.copyFormat
             let request = ClipboardRequest(pasteboard ?? .general)
             let copyScale = output.copyAtOne ? entry.scale : 1
             let directory = sessionURL
-            let savedIsPNG = settings.format.type == .png && output.saveAtOne == output.copyAtOne
-            Task {
-                do {
-                    if copyFormat == .image {
+            let savedIsPNG = saveType == .png && saveScale == copyScale
+            if copyFormat == .image {
+                Task {
+                    do {
                         try await ImageActions.copy(
                             Artwork(image), scale: copyScale, request: request, png: png)
                         card?.confirm(.copied)
-                    } else {
+                    } catch is CancellationError {
+                        return
+                    } catch { reportError(error, category: "capture", event: "copy_failed") }
+                }
+            } else {
+                copyFileTask = Task {
+                    do {
                         let saved = savedIsPNG ? await saveTask?.value : nil
+                        let existing = saved?.scale == copyScale ? saved?.url : nil
                         let file = try await ImageActions.deliver(
                             Artwork(image), name: entry.name, format: copyFormat, scale: copyScale,
-                            request: request, directory: directory, existingFile: saved, png: png)
+                            request: request, directory: directory, existingFile: existing, png: png)
                         if let file {
-                            if entry.screenshot?.savedFile == nil { entry.screenshot?.savedFile = file }
-                            card?.setPersistedFile(file)
+                            propagateSavedFile(file, scale: copyScale, for: entry)
                         }
                         if let card {
                             card.confirm(copyFormat == .path ? .copiedPath : .copied)
                         } else if copyFormat == .path {
                             showScanNotice(tr("已复制文件路径"), on: screen)
                         }
+                        return file.map { ($0, copyScale) }
+                    } catch is CancellationError {
+                        return nil
+                    } catch {
+                        reportError(error, category: "capture", event: "copy_failed")
+                        return nil
                     }
-                } catch is CancellationError {
-                    return
-                } catch { reportError(error, category: "capture", event: "copy_failed") }
+                }
             }
         }
+        return copyFileTask ?? (saveType == .png ? saveTask : nil)
     }
     func presentRecording(_ entry: Recent, screen: NSScreen) {
         guard case .recording(let clip) = entry.media else { return }
@@ -1250,11 +1299,25 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         try? FileManager.default.createDirectory(
             at: sessionURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         do {
-            switch try URLRouter.parse(url) {
+            switch try URLRouter.parseSyntax(url) {
             case .capture(let shortcut):
                 handle(shortcut)
-            case .annotate(let fileURL):
-                load(fileURL)
+            case .annotateRawPath(let rawPath):
+                Task { @MainActor [weak self] in
+                    do {
+                        let (canonical, image) = try await Task.detached(priority: .userInitiated) {
+                            let canonical = try URLRouter.validateLocalImagePath(rawPath)
+                            let image = try Artwork.load(canonical)
+                            return (canonical, image)
+                        }.value
+                        self?.addImage(image, name: canonical.deletingPathExtension().lastPathComponent)
+                    } catch {
+                        self?.diagnostics.recordError(error, category: "url", event: "deep_link_rejected")
+                        if let screen = NSScreen.pointerDisplay ?? NSScreen.main {
+                            self?.showScanNotice(error.localizedDescription, on: screen)
+                        }
+                    }
+                }
             }
             return true
         } catch {
@@ -1482,7 +1545,7 @@ extension Studio {
                 }
                 let picker = SelectionSession(
                     mode: mode, scope: scope, content: content, settings: settings, quickCommand: quickCommand,
-                    multiArea: shortcut == .multiArea, plan: plan
+                    multiArea: shortcut == .multiArea, allowsRecording: pendingIntent == nil || mode.isMovie, plan: plan
                 ) {
                     source, mode, screen, delay, shot in
                     let picker = self.selection
@@ -1493,16 +1556,7 @@ extension Studio {
                         return
                     }
                     guard let source, let screen else {
-                        self.restoreWindows()
-                        if let picker, picker.suspended {
-                            self.offerRestore(on: screen) {
-                                if picker.mode.isMovie || picker.shot.scroll != nil { self.hideOwnWindowsForLiveCapture() }
-                                self.selection = picker
-                                picker.resume()
-                            } drop: { picker.abandon() }
-                        } else {
-                            self.failPendingIntent(CancellationError())
-                        }
+                        self.handleSelectionDismissed(picker: picker, screen: screen)
                         return
                     }
                     self.capture(mode, source: source, screen: screen, delay: delay, shot: shot)
@@ -1557,8 +1611,27 @@ extension Studio {
                         event: "begin_failed",
                         fields: ["mode": mode.diagnosticKey, "scope": scope.diagnosticKey]
                     )
+                } else {
+                    failPendingIntent(CancellationError())
                 }
             }
+        }
+    }
+    func handleSelectionDismissed(picker: SelectionSession?, screen: NSScreen?) {
+        restoreWindows()
+        if let picker, picker.suspended {
+            if pendingIntent != nil {
+                picker.abandon()
+                failPendingIntent(CancellationError())
+            } else {
+                offerRestore(on: screen) {
+                    if picker.mode.isMovie || picker.shot.scroll != nil { self.hideOwnWindowsForLiveCapture() }
+                    self.selection = picker
+                    picker.resume()
+                } drop: { picker.abandon() }
+            }
+        } else {
+            failPendingIntent(CancellationError())
         }
     }
     private func offerRestore(on screen: NSScreen?, restore: @escaping () -> Void, drop: @escaping () -> Void = {}) {
@@ -1632,6 +1705,9 @@ extension Studio {
         loading = nil
         endCountdown()
         selection?.cancel()
+        if pendingIntent != nil, let privacyWindow, privacy?.exporting != true {
+            privacyWindow.close()
+        }
         restoreWindows()
         failPendingIntent(CancellationError())
     }
@@ -1706,22 +1782,28 @@ extension Studio {
         }
         if let region = source?.region, let id = screen.displayID { lastRegion = (id, region) }
         let shouldNotifyIntent = pendingIntent != nil
-        addImage(image, name: settings.fileName(tr("截屏")), capture: (screen, shot), scale: scale,
+        let persistedTask = addImage(image, name: settings.fileName(tr("截屏")), capture: (screen, shot), scale: scale,
             edits: shot.annotations, source: source, rendered: rendered)
         if shouldNotifyIntent {
+            let targetEntry = lastScreenshot
             let name = settings.fileName(tr("截屏"))
             let directory = sessionURL
+            let copyScale = settings.output.copyAtOne ? scale : 1
             do {
                 let file: URL
-                if let existing = lastScreenshot?.screenshot?.savedFile,
-                   FileManager.default.fileExists(atPath: existing.path) {
+                if let persisted = await persistedTask?.value,
+                   persisted.url.pathExtension.lowercased() == "png",
+                   FileManager.default.fileExists(atPath: persisted.url.path) {
+                    file = persisted.url
+                } else if let existing = targetEntry?.screenshot?.persistedFile(for: copyScale) {
                     file = existing
                 } else {
-                    let copyScale = settings.output.copyAtOne ? scale : 1
                     file = try await Task.detached(priority: .userInitiated) {
                         try ImageActions.transferFile(Artwork(output), name: name, in: directory, scale: copyScale)
                     }.value
-                    lastScreenshot?.screenshot?.savedFile = file
+                    if let targetEntry {
+                        propagateSavedFile(file, scale: copyScale, for: targetEntry)
+                    }
                 }
                 finishPendingIntent(file.path)
             } catch { failPendingIntent(error) }
@@ -1854,6 +1936,8 @@ extension Studio {
                     } else {
                         failPendingIntent(CancellationError())
                     }
+                } else {
+                    failPendingIntent(CancellationError())
                 }
             }
         }
@@ -1879,6 +1963,17 @@ extension Studio {
             if let screen { presentRecording(entry, screen: screen) }
         }
         if !cancelled, let error { reportError(error, category: "recording", event: "recording_failed") }
+        if pendingIntent != nil {
+            if cancelled {
+                failPendingIntent(CancellationError())
+            } else if let error {
+                failPendingIntent(error)
+            } else if let clip, let file = clip.files.first {
+                finishPendingIntent(file.path)
+            } else {
+                failPendingIntent(CancellationError())
+            }
+        }
     }
     private func permission(mic: Bool) {
         failPendingIntent(CancellationError())
