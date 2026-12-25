@@ -196,8 +196,12 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     var hasActiveSelection: Bool { selection != nil }
     var hasActiveScroll: Bool { activeScroll != nil }
+    var hasActiveLoading: Bool { loading != nil }
     func setSelectionForTest(_ value: SelectionSession?) {
         selection = value
+    }
+    func setLoadingForTest(_ task: Task<Void, Never>?) {
+        loading = task
     }
     func setActiveScrollForTest(_ session: ScrollCapture?, displayID: CGDirectDisplayID? = nil) {
         activeScroll = session.map { ($0, displayID) }
@@ -1596,7 +1600,7 @@ extension Studio {
         let activeIDs = Set(activeScreens.map(\.displayID))
         var closed = 0
         for pin in Array(pins) {
-            let orphanedID = pin.displayID.map { !activeIDs.contains($0) } ?? false
+            let orphanedID = !activeScreens.isEmpty && (pin.displayID.map { !activeIDs.contains($0) } ?? false)
             let offscreen = pin.panel.map { panel in
                 !activeScreens.isEmpty && !activeScreens.contains(where: { $0.frame.intersects(panel.frame) })
             } ?? false
@@ -1712,7 +1716,9 @@ extension Studio {
         screenLayout = layout
         displayCache.clear()
         displayCache.warm(settings: settings)
-        if selection != nil { convergeActiveSelection() }
+        if selection != nil || countdown != nil || (loading != nil && activeScroll == nil) {
+            convergeActiveSelection()
+        }
         if let active = activeScroll,
            disconnected.isEmpty || active.displayID == nil || disconnected.contains(active.displayID!) {
             convergeActiveScroll()

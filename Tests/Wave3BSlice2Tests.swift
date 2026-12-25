@@ -630,4 +630,141 @@ struct Wave3BSlice2Tests {
         let resolved = try String(contentsOf: root.appendingPathComponent("Package.resolved"), encoding: .utf8)
         #expect(resolved.contains(#""version" : "0.6.0""#))
     }
+
+    @Test("Blind review regressions: Unicode UTF-8/UTF-16 spans, maxTimeout race, empty screens, and crop+border round-trip")
+    @MainActor func blindReviewRegressions() async throws {
+        let ghToken = Self.runtimeGitHubToken()
+        let oaiToken = Self.runtimeOpenAIToken()
+        let bounds = CGRect(x: 0, y: 0, width: 1000, height: 200)
+
+        // 1. Combining marks, variation selectors, decomposed Unicode, CJK + astral scalar, overlapping privacy/keyword/secret spans
+        let combiningBearer = SecretRedaction.detectBoxes(
+            rows: [[
+                RecognizedLine(text: "Bearer", box: CGRect(x: 10, y: 10, width: 70, height: 22)),
+                RecognizedLine(text: "\u{0301}tok9X2aB7cD4eF8g", box: CGRect(x: 90, y: 10, width: 180, height: 22)),
+            ]],
+            mode: .secrets, rules: "", bounds: bounds)
+        #expect(combiningBearer.count <= 2)
+
+        let variationSecret = SecretRedaction.detectBoxes(
+            rows: [[
+                RecognizedLine(text: "token:", box: CGRect(x: 10, y: 10, width: 70, height: 22)),
+                RecognizedLine(text: "\u{FE0F}\(ghToken)", box: CGRect(x: 90, y: 10, width: 320, height: 22)),
+            ]],
+            mode: .secrets, rules: "", bounds: bounds)
+        #expect(variationSecret.count == 1 && variationSecret[0].minX >= 86)
+
+        let combiningPlain = SecretRedaction.detectBoxes(
+            rows: [[
+                RecognizedLine(text: "A", box: CGRect(x: 10, y: 10, width: 20, height: 22)),
+                RecognizedLine(text: "\u{0308}B", box: CGRect(x: 36, y: 10, width: 24, height: 22)),
+            ]],
+            mode: .secrets, rules: "", bounds: bounds)
+        #expect(combiningPlain.isEmpty)
+
+        let decomposedEnv = SecretRedaction.detectBoxes(
+            rows: [[
+                RecognizedLine(text: "token=", box: CGRect(x: 10, y: 10, width: 70, height: 22)),
+                RecognizedLine(text: "cafe\u{0301}", box: CGRect(x: 100, y: 10, width: 120, height: 22)),
+            ]],
+            mode: .secrets, rules: "", bounds: bounds)
+        #expect(decomposedEnv.count == 1)
+        #expect(decomposedEnv[0].minX <= 100 && decomposedEnv[0].maxX >= 220)
+
+        let cjkText = "\u{4E2D}\u{6587}\u{524D}\u{7F00} \u{1F511} \(oaiToken) \u{5C3E}\u{90E8}"
+        let cjkLine = RecognizedLine(text: cjkText, box: CGRect(x: 0, y: 10, width: 900, height: 30))
+        let cjkBoxes = SecretRedaction.detectBoxes(rows: [[cjkLine]], mode: .secrets, rules: "", bounds: bounds)
+        #expect(cjkBoxes.count == 1)
+        #expect(cjkBoxes[0].width < cjkLine.box.width * 0.78 && cjkBoxes[0].minX > 100)
+
+        let overlapText = "Authorization: Bearer \(ghToken) dev@example.com"
+        let overlapRules = "Bearer\n\(ghToken.prefix(12))"
+        let overlapBoxes = SecretRedaction.detectBoxes(
+            rows: [[RecognizedLine(text: overlapText, box: CGRect(x: 0, y: 10, width: 900, height: 24))]],
+            mode: .privacy, rules: overlapRules, bounds: bounds)
+        #expect(overlapBoxes.count == 2)
+        #expect(overlapBoxes[0].maxX <= overlapBoxes[1].minX || overlapBoxes[1].maxX <= overlapBoxes[0].minX)
+
+        let decomp = "cafe\u{0301}"
+        let eStart = decomp.utf16.index(decomp.utf16.startIndex, offsetBy: 3)
+        let eEnd = decomp.utf16.index(eStart, offsetBy: 1)
+        let subBox = RecognizedLine(text: decomp, box: CGRect(x: 0, y: 0, width: 100, height: 20))
+            .boundingBox(for: eStart..<eEnd)
+        #expect(abs(subBox.minX - 60) < 0.01 && abs(subBox.width - 20) < 0.01)
+
+        // 2. CaptureSegment maxTimeout upper bound & completeForTest racing stallTimeout
+        let dir = try Self.makeTempDir("w3b2-review")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let maxTick = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+        let bounded = CaptureSegment(
+            directory: dir,
+            stallTimeout: .milliseconds(120),
+            maxTimeout: .milliseconds(220),
+            pollInterval: .milliseconds(25),
+            fileProgress: { _ in
+                let next = maxTick.withLock { value -> UInt64 in
+                    value += 1
+                    return value
+                }
+                return CaptureSegment.FileProgress(size: next * 1024, modified: nil)
+            }
+        )
+        await #expect(throws: ShotError.self) { _ = try await bounded.end() }
+
+        let racing = CaptureSegment(
+            directory: dir,
+            stallTimeout: .milliseconds(120),
+            maxTimeout: .seconds(1),
+            pollInterval: .milliseconds(25),
+            fileProgress: { _ in CaptureSegment.FileProgress(size: 1024, modified: nil) }
+        )
+        let raceTask = Task { @MainActor in try await racing.end() }
+        try await Task.sleep(for: .milliseconds(50))
+        racing.completeForTest(.success(racing.url))
+        try await Task.sleep(for: .milliseconds(110))
+        racing.completeForTest(.failure(ShotError("late-timeout")))
+        #expect(try await raceTask.value == racing.url)
+
+        // 3. convergeOrphanPins(activeScreens: []) preserves live pins & display change cancels pre-selection loading
+        let suite = "com.modashot.w3b2.review.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let screen = try #require(NSScreen.main)
+        let mainID = try #require(screen.displayID)
+        let mainSnapshot = Studio.ScreenSnapshot(displayID: mainID, frame: screen.frame, scale: screen.backingScaleFactor)
+        let studio = Studio(defaults: defaults)
+        studio.screenLayout = [mainSnapshot.layoutKey]
+        let pinImg = try #require(Artwork.bitmap(32, 32)?.makeImage())
+        let livePin = studio.showPin(pinImg, on: screen)
+        defer { studio.closePins() }
+        #expect(studio.convergeOrphanPins(activeScreens: []) == 0)
+        #expect(livePin.panel != nil && studio.pins.contains(where: { $0 === livePin }))
+
+        let loadingTask = Task<Void, Never> { try? await Task.sleep(for: .seconds(5)) }
+        studio.setLoadingForTest(loadingTask)
+        studio.handleDisplayReconfiguration(displayID: 88_888, flags: .removeFlag, activeScreens: [mainSnapshot])
+        #expect(!studio.hasActiveLoading && loadingTask.isCancelled)
+
+        // 4. EditorModel.applyRedactionBoxes under non-zero edits.crop + non-zero edits.border
+        let p3 = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+        let canvasCtx = try #require(Artwork.bitmap(240, 160, colorSpace: p3))
+        canvasCtx.setFillColor(try #require(CGColor(colorSpace: p3, components: [1, 1, 1, 1])))
+        canvasCtx.fill(CGRect(x: 0, y: 0, width: 240, height: 160))
+        var artwork = Artwork(try #require(canvasCtx.makeImage()))
+        artwork.edits.crop = CGRect(x: 40, y: 20, width: 140, height: 100)
+        artwork.edits.border = BorderStyle(index: 1, margin: 30, radius: 12, shadow: 0)
+        let cropEditor = EditorModel(artwork, name: "CropBorder") { _ in }
+        cropEditor.applyRedactionBoxes(
+            [CGRect(x: 50, y: 45, width: 60, height: 24), CGRect(x: 4, y: 4, width: 20, height: 16)],
+            style: .solid, emptyMessage: "")
+        #expect(cropEditor.edits.marks.count == 1)
+        let mark = try #require(cropEditor.edits.marks.first)
+        #expect(mark.a == CGPoint(x: 60, y: 35) && mark.b == CGPoint(x: 120, y: 59))
+        let rendered = try cropEditor.artwork.render()
+        #expect(rendered.colorSpace?.name == CGColorSpace.displayP3)
+        let maskedPx = try Self.samplePixel(rendered, x: 80, y: 57)
+        #expect(abs(maskedPx.0 - 0x25) <= 12 && abs(maskedPx.1 - 0x28) <= 12 && abs(maskedPx.2 - 0x30) <= 12)
+        let clearPx = try Self.samplePixel(rendered, x: 35, y: 35)
+        #expect(clearPx.0 > 240 && clearPx.1 > 240 && clearPx.2 > 240)
+    }
 }

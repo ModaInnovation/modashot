@@ -83,22 +83,22 @@ enum SecretRedaction {
             for (rowIdx, row) in rows.enumerated() where row.count > 1 {
                 let joined = row.map(\.text).joined(separator: " ")
                 var spans: [(col: Int, range: Range<String.Index>)] = []
-                var cursor = joined.startIndex
+                var cursor = joined.utf8.startIndex
                 for (col, line) in row.enumerated() {
-                    let end = joined.index(cursor, offsetBy: line.text.count)
+                    let end = joined.utf8.index(cursor, offsetBy: line.text.utf8.count)
                     spans.append((col, cursor..<end))
                     cursor = end
-                    if col + 1 < row.count { cursor = joined.index(after: cursor) }
+                    if col + 1 < row.count { cursor = joined.utf8.index(after: cursor) }
                 }
                 for match in ModaSecretRedactor.matches(in: joined) {
                     for span in spans where match.range.lowerBound < span.range.upperBound && match.range.upperBound > span.range.lowerBound {
                         let low = max(match.range.lowerBound, span.range.lowerBound)
                         let high = min(match.range.upperBound, span.range.upperBound)
-                        let startOffset = joined.distance(from: span.range.lowerBound, to: low)
-                        let endOffset = joined.distance(from: span.range.lowerBound, to: high)
+                        let startOffset = joined.utf8.distance(from: span.range.lowerBound, to: low)
+                        let endOffset = joined.utf8.distance(from: span.range.lowerBound, to: high)
                         let text = row[span.col].text
-                        let localStart = text.index(text.startIndex, offsetBy: startOffset)
-                        let localEnd = text.index(text.startIndex, offsetBy: endOffset)
+                        let localStart = text.utf8.index(text.utf8.startIndex, offsetBy: startOffset)
+                        let localEnd = text.utf8.index(text.utf8.startIndex, offsetBy: endOffset)
                         if localStart < localEnd { lineRanges[rowIdx][span.col].append(localStart..<localEnd) }
                     }
                 }

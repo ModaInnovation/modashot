@@ -33,9 +33,10 @@ struct RecognizedLine {
 
     private static func proportionalBox(for range: Range<String.Index>, in text: String, lineBox: CGRect) -> CGRect {
         if range == text.startIndex..<text.endIndex { return lineBox }
-        let total = CGFloat(max(1, text.count))
-        let startFrac = CGFloat(text.distance(from: text.startIndex, to: range.lowerBound)) / total
-        let endFrac = CGFloat(text.distance(from: text.startIndex, to: range.upperBound)) / total
+        let utf16 = text.utf16
+        let total = CGFloat(max(1, utf16.count))
+        let startFrac = CGFloat(utf16.distance(from: utf16.startIndex, to: range.lowerBound)) / total
+        let endFrac = CGFloat(utf16.distance(from: utf16.startIndex, to: range.upperBound)) / total
         return CGRect(
             x: lineBox.minX + lineBox.width * startFrac,
             y: lineBox.minY,
