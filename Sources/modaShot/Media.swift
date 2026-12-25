@@ -351,6 +351,17 @@ struct CaptureSource {
 // 暂停时结束当前文件并释放采集流。只有收到系统的写入完成通知才允许读取该片段。
 @MainActor
 final class CaptureSegment: NSObject, SCRecordingOutputDelegate, SCStreamDelegate {
+    struct FileProgress: Equatable, Sendable {
+        let size: UInt64
+        let modified: Date?
+    }
+    nonisolated static func readFileProgress(_ url: URL) -> FileProgress? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let modified = attrs[.modificationDate] as? Date
+        return FileProgress(size: size, modified: modified)
+    }
+
     let meter = RecordingMeter()
     private var stream: SCStream?
     private var output: SCRecordingOutput?
@@ -358,12 +369,29 @@ final class CaptureSegment: NSObject, SCRecordingOutputDelegate, SCStreamDelegat
     private var waiter: CheckedContinuation<URL, Error>?
     var interrupted: ((Error?) -> Void)?
     let url: URL
+    private let stallTimeout: Duration
+    private let maxTimeout: Duration
+    private let pollInterval: Duration
+    private let fileProgress: @Sendable (URL) -> FileProgress?
+    private var timeoutTask: Task<Void, Never>?
+    private var timeoutError: Error?
     private var stopping = false
     private var started = false
 
-    init(directory: URL, index: Int = 0) {
+    init(
+        directory: URL,
+        index: Int = 0,
+        stallTimeout: Duration = .seconds(8),
+        maxTimeout: Duration = .seconds(60),
+        pollInterval: Duration = .milliseconds(500),
+        fileProgress: @escaping @Sendable (URL) -> FileProgress? = { CaptureSegment.readFileProgress($0) }
+    ) {
         let name = String(format: "%06d-", index) + UUID().uuidString + ".mp4"
         url = directory.appendingPathComponent(name)
+        self.stallTimeout = stallTimeout
+        self.maxTimeout = maxTimeout
+        self.pollInterval = pollInterval
+        self.fileProgress = fileProgress
     }
 
     func changeInput(_ options: RecordingOptions, source: CaptureSource) async throws {
@@ -400,22 +428,50 @@ final class CaptureSegment: NSObject, SCRecordingOutputDelegate, SCStreamDelegat
     func end() async throws -> URL {
         stopping = true
         if let stream, result == nil {
-            do { try await stream.stopCapture() } catch { scheduleFailure(error) }
+            do { try await stream.stopCapture() } catch { startFinalizationWatchdog(error) }
         }
         if let result { return try result.get() }
-        scheduleFailure(ShotError(tr("系统尚未完成录制文件写入，请检查磁盘空间。")))
+        startFinalizationWatchdog(ShotError(tr("系统尚未完成录制文件写入，请检查磁盘空间。")))
         return try await withCheckedThrowingContinuation { waiter = $0 }
     }
 
-    private func scheduleFailure(_ error: Error) {
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(8))
-            self?.finish(.failure(error))
+    func completeForTest(_ outcome: Result<URL, Error>) {
+        finish(outcome)
+    }
+
+    private func startFinalizationWatchdog(_ error: Error) {
+        if timeoutError == nil { timeoutError = error }
+        guard timeoutTask == nil else { return }
+        let stallTimeout = stallTimeout
+        let maxTimeout = maxTimeout
+        let pollInterval = pollInterval
+        let fileProgress = fileProgress
+        let url = url
+        timeoutTask = Task { @MainActor [weak self] in
+            let startedAt = ContinuousClock.now
+            var lastProgressAt = startedAt
+            var lastObserved = fileProgress(url)
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: pollInterval) } catch { return }
+                guard let self, !Task.isCancelled, self.result == nil else { return }
+                let now = ContinuousClock.now
+                let current = fileProgress(url)
+                if let current, current != lastObserved {
+                    lastObserved = current
+                    lastProgressAt = now
+                }
+                if lastProgressAt.duration(to: now) >= stallTimeout || startedAt.duration(to: now) >= maxTimeout {
+                    self.finish(.failure(self.timeoutError ?? error))
+                    return
+                }
+            }
         }
     }
 
     private func finish(_ outcome: Result<URL, Error>) {
         guard result == nil else { return }
+        timeoutTask?.cancel()
+        timeoutTask = nil
         result = outcome
         stream = nil
         output = nil
@@ -447,7 +503,7 @@ final class CaptureSegment: NSObject, SCRecordingOutputDelegate, SCStreamDelegat
     }
 
     nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
-        Task { @MainActor [weak self] in self?.scheduleFailure(error) }
+        Task { @MainActor [weak self] in self?.startFinalizationWatchdog(error) }
     }
 }
 
@@ -469,16 +525,86 @@ struct Clip {
     var type: UTType { mode == .gif ? .gif : .mpeg4Movie }
     var fileExtension: String { mode == .gif ? "gif" : "mp4" }
 
+    struct SegmentTiming: Equatable, Sendable {
+        let videoRange: CMTimeRange
+        let audioRanges: [CMTimeRange]
+    }
+    struct AudioPlacement: Equatable, Sendable {
+        let trackIndex: Int
+        let sourceRange: CMTimeRange
+        let insertAt: CMTime
+    }
+    struct SegmentPlan: Equatable, Sendable {
+        let videoSourceRange: CMTimeRange
+        let videoInsertAt: CMTime
+        let audioPlacements: [AudioPlacement]
+    }
+
+    static func alignSegments(_ segments: [SegmentTiming]) throws -> (plans: [SegmentPlan], totalDuration: CMTime) {
+        var cursor = CMTime.zero
+        var plans: [SegmentPlan] = []
+        for segment in segments {
+            let videoWindow = segment.videoRange
+            guard videoWindow.isValid, videoWindow.duration.isNumeric, videoWindow.duration > .zero else {
+                throw ShotError(tr("录制片段无法读取。"))
+            }
+            var audioPlacements: [AudioPlacement] = []
+            for (index, audioRange) in segment.audioRanges.enumerated() {
+                let overlap = videoWindow.intersection(audioRange)
+                guard overlap.isValid, !overlap.isEmpty, overlap.duration.isNumeric, overlap.duration > .zero else {
+                    continue
+                }
+                let relative = CMTimeSubtract(overlap.start, videoWindow.start)
+                audioPlacements.append(AudioPlacement(
+                    trackIndex: index,
+                    sourceRange: overlap,
+                    insertAt: CMTimeAdd(cursor, relative)))
+            }
+            plans.append(SegmentPlan(
+                videoSourceRange: videoWindow,
+                videoInsertAt: cursor,
+                audioPlacements: audioPlacements))
+            cursor = CMTimeAdd(cursor, videoWindow.duration)
+        }
+        return (plans, cursor)
+    }
+
     func asset() async throws -> AVAsset {
         guard let first = files.first else { throw ShotError(tr("没有可用的录制片段。")) }
         if files.count == 1 { return AVURLAsset(url: first) }
-        let composition = AVMutableComposition()
-        for url in files {
+        var loaded: [(asset: AVURLAsset, video: AVAssetTrack, audio: [AVAssetTrack], timing: SegmentTiming)] = []
+        var firstTransform = CGAffineTransform.identity
+        for (index, url) in files.enumerated() {
             let segment = AVURLAsset(url: url)
-            let duration = try await segment.load(.duration)
-            guard duration.isNumeric, duration.seconds > 0 else { throw ShotError(tr("录制片段无法读取。")) }
-            try await composition.insertTimeRange(
-                CMTimeRange(start: .zero, duration: duration), of: segment, at: composition.duration)
+            guard let videoTrack = try await segment.loadTracks(withMediaType: .video).first else {
+                throw ShotError(tr("录制片段无法读取。"))
+            }
+            let videoRange = try await videoTrack.load(.timeRange)
+            if index == 0 { firstTransform = try await videoTrack.load(.preferredTransform) }
+            let audioTracks = try await segment.loadTracks(withMediaType: .audio)
+            var audioRanges: [CMTimeRange] = []
+            for track in audioTracks { audioRanges.append(try await track.load(.timeRange)) }
+            loaded.append((segment, videoTrack, audioTracks, SegmentTiming(videoRange: videoRange, audioRanges: audioRanges)))
+        }
+        let (plans, _) = try Self.alignSegments(loaded.map(\.timing))
+        let composition = AVMutableComposition()
+        guard let compVideo = composition.addMutableTrack(
+            withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { throw ShotError(tr("录制片段无法读取。")) }
+        compVideo.preferredTransform = firstTransform
+        var compAudioTracks: [AVMutableCompositionTrack] = []
+        for (segment, plan) in zip(loaded, plans) {
+            try compVideo.insertTimeRange(plan.videoSourceRange, of: segment.video, at: plan.videoInsertAt)
+            for audio in plan.audioPlacements {
+                while compAudioTracks.count <= audio.trackIndex {
+                    guard let track = composition.addMutableTrack(
+                        withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+                    else { throw ShotError(tr("录制片段无法读取。")) }
+                    compAudioTracks.append(track)
+                }
+                try compAudioTracks[audio.trackIndex].insertTimeRange(
+                    audio.sourceRange, of: segment.audio[audio.trackIndex], at: audio.insertAt)
+            }
         }
         return composition
     }
@@ -526,6 +652,51 @@ enum MediaExport {
         } else {
             try manager.moveItem(at: temp, to: destination)
         }
+    }
+
+    static func videoExportPresets(trimmed: Bool, segmentCount: Int, byteLimit: Int?) -> [String] {
+        if byteLimit != nil {
+            let base = (!trimmed && segmentCount > 1)
+                ? [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+                : [AVAssetExportPresetHighestQuality]
+            return base + [AVAssetExportPresetMediumQuality, AVAssetExportPresetLowQuality]
+        }
+        return trimmed ? [AVAssetExportPresetHighestQuality] : [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+    }
+
+    static func exportVideoWithFallback(
+        presets: [String],
+        temp: URL,
+        byteLimit: Int?,
+        expectedDuration: Double,
+        progress: @escaping @Sendable (Double) -> Void,
+        runPreset: (_ preset: String, _ output: URL, _ progress: @escaping @Sendable (Double) -> Void) async throws -> Void,
+        validate: (_ url: URL, _ expected: Double) async throws -> Void = { try await validateVideo($0, expected: $1) }
+    ) async throws {
+        for (index, preset) in presets.enumerated() {
+            try Task.checkCancellation()
+            try? FileManager.default.removeItem(at: temp)
+            do {
+                try await runPreset(preset, temp, progress)
+                try Task.checkCancellation()
+                if preset == AVAssetExportPresetPassthrough, index + 1 < presets.count {
+                    try await validate(temp, expectedDuration)
+                }
+                guard let byteLimit else { return }
+                if try ExportSize.bytes(temp) <= byteLimit { return }
+                try? FileManager.default.removeItem(at: temp)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if preset == AVAssetExportPresetPassthrough, index + 1 < presets.count {
+                    try? FileManager.default.removeItem(at: temp)
+                    progress(0)
+                    continue
+                }
+                throw error
+            }
+        }
+        throw ExportSize.tooLarge
     }
 
     static func export(
@@ -578,29 +749,26 @@ enum MediaExport {
                 }
             }
             // 每次编码完整的时间范围。截断到指定字节数会丢掉视频尾部。
-            var presets = [trimmed ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough]
-            if byteLimit != nil {
-                if !trimmed && clip.files.count == 1 { presets = [AVAssetExportPresetHighestQuality] }
-                presets += [AVAssetExportPresetMediumQuality, AVAssetExportPresetLowQuality]
-            }
-            for preset in presets {
-                try Task.checkCancellation()
+            let presets = videoExportPresets(trimmed: trimmed, segmentCount: clip.files.count, byteLimit: byteLimit)
+            try await exportVideoWithFallback(
+                presets: presets,
+                temp: temp,
+                byteLimit: byteLimit,
+                expectedDuration: range.duration.seconds,
+                progress: progress
+            ) { preset, destination, report in
                 guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
                     throw ShotError(tr("系统无法创建视频导出任务。"))
                 }
                 let updates = Task {
                     for await state in session.states(updateInterval: 0.2) {
-                        if case .exporting(let value) = state { progress(value.fractionCompleted) }
+                        if case .exporting(let value) = state { report(value.fractionCompleted) }
                     }
                 }
                 defer { updates.cancel() }
                 session.timeRange = range
-                try await session.export(to: temp, as: .mp4)
-                guard let byteLimit else { return }
-                if try ExportSize.bytes(temp) <= byteLimit { return }
-                try FileManager.default.removeItem(at: temp)
+                try await session.export(to: destination, as: .mp4)
             }
-            throw ExportSize.tooLarge
         }
     }
 

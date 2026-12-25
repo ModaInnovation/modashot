@@ -248,6 +248,12 @@ final class EditorModel: ObservableObject {
     var activeTool: DrawingTool { selected?.tool ?? tool }
     var newInk: Ink { presets[tool.key] ?? Ink(tool) }
     var ink: Ink { selected?.ink ?? newInk }
+    var autoRedactInk: Ink {
+        if let saved = presets[DrawingTool.mosaic.key] { return saved }
+        var ink = Ink(.mosaic)
+        ink.redact = .solid
+        return ink
+    }
     var canUndo: Bool { !previous.isEmpty }
     var canRedo: Bool { !next.isEmpty }
     var isCropping: Bool { cropping != nil || tool == .crop }

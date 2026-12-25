@@ -1,5 +1,152 @@
 import AppKit
+import ModaAppCore
+import ModaDesign
 import SwiftUI
+
+enum SecretRedaction {
+    enum Mode: Sendable { case secrets, contacts, privacy }
+
+    private static let emailRegex = compile(#"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#)
+    private static let phoneRegex = compile(#"(?<!\d)(?:\+?\d[\d\s\-()（）]{5,}\d|\d{7,})(?!\d)"#)
+    private static let ipv4Regex = compile(#"\b(?:\d{1,3}\.){3}\d{1,3}\b"#)
+    private static let ipv6Regex = compile(#"(?:[0-9a-fA-F]{1,4}:){3,}[0-9a-fA-F:]*|[0-9a-fA-F]*::[0-9a-fA-F:]+"#)
+    private static let homePathRegex = compile(#"/Users/[^/\s]+"#)
+    private static let authHeaderRegex = compile(#"(?i)\bauthorization[ \t]*:[ \t]*((?:Bearer[ \t]+)?\S+)"#)
+    private static let bearerFallbackRegex = compile(#"(?i)\bBearer[ \t]+(\S+)"#)
+    private static let credentialValueRegex = compile(#"(?i)\b(?:Cookie|api[_ -]?key|password|token)[ \t]*[:=][ \t]*([^\s]+)"#)
+
+    private static func compile(_ pattern: String) -> NSRegularExpression {
+        do { return try NSRegularExpression(pattern: pattern) }
+        catch { preconditionFailure("Invalid SecretRedaction pattern: \(pattern) (\(error))") }
+    }
+
+    private static func appendMatches(_ regex: NSRegularExpression, in text: String, group: Int = 0, filter: ((Substring) -> Bool)? = nil, into output: inout [Range<String.Index>]) {
+        let full = NSRange(text.startIndex..., in: text)
+        regex.enumerateMatches(in: text, options: [], range: full) { result, _, _ in
+            guard let result, let range = Range(result.range(at: group), in: text) else { return }
+            if let filter, !filter(text[range]) { return }
+            output.append(range)
+        }
+    }
+
+    static func mergedRanges(_ ranges: [Range<String.Index>]) -> [Range<String.Index>] {
+        let sorted = ranges.filter { $0.lowerBound < $0.upperBound }.sorted {
+            $0.lowerBound != $1.lowerBound ? $0.lowerBound < $1.lowerBound : $0.upperBound < $1.upperBound
+        }
+        var merged: [Range<String.Index>] = []
+        for range in sorted {
+            if let last = merged.last, range.lowerBound < last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
+    }
+
+    static func ranges(in text: String, mode: Mode, keywords: [String]) -> [Range<String.Index>] {
+        guard !text.isEmpty else { return [] }
+        var found: [Range<String.Index>] = []
+        if mode == .secrets || mode == .privacy {
+            found.append(contentsOf: ModaSecretRedactor.matches(in: text).map(\.range))
+            for word in keywords {
+                var searchStart = text.startIndex
+                while searchStart < text.endIndex,
+                      let hit = text.range(of: word, options: .caseInsensitive, range: searchStart..<text.endIndex) {
+                    found.append(hit)
+                    searchStart = hit.upperBound
+                }
+            }
+        }
+        if mode == .contacts || mode == .privacy {
+            appendMatches(emailRegex, in: text, into: &found)
+            appendMatches(phoneRegex, in: text, filter: { $0.filter(\.isNumber).count >= 7 }, into: &found)
+        }
+        if mode == .privacy {
+            appendMatches(ipv4Regex, in: text, into: &found)
+            appendMatches(ipv6Regex, in: text, into: &found)
+            appendMatches(homePathRegex, in: text, into: &found)
+            appendMatches(authHeaderRegex, in: text, group: 1, into: &found)
+            appendMatches(bearerFallbackRegex, in: text, group: 1, into: &found)
+            appendMatches(credentialValueRegex, in: text, group: 1, into: &found)
+        }
+        return mergedRanges(found)
+    }
+
+    static func detectBoxes(rows: [[RecognizedLine]], mode: Mode, rules: String, bounds: CGRect) -> [CGRect] {
+        let keywords = rules.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        var lineRanges = rows.map { row in row.map { ranges(in: $0.text, mode: mode, keywords: keywords) } }
+
+        if mode == .secrets || mode == .privacy {
+            for (rowIdx, row) in rows.enumerated() where row.count > 1 {
+                let joined = row.map(\.text).joined(separator: " ")
+                var spans: [(col: Int, range: Range<String.Index>)] = []
+                var cursor = joined.startIndex
+                for (col, line) in row.enumerated() {
+                    let end = joined.index(cursor, offsetBy: line.text.count)
+                    spans.append((col, cursor..<end))
+                    cursor = end
+                    if col + 1 < row.count { cursor = joined.index(after: cursor) }
+                }
+                for match in ModaSecretRedactor.matches(in: joined) {
+                    for span in spans where match.range.lowerBound < span.range.upperBound && match.range.upperBound > span.range.lowerBound {
+                        let low = max(match.range.lowerBound, span.range.lowerBound)
+                        let high = min(match.range.upperBound, span.range.upperBound)
+                        let startOffset = joined.distance(from: span.range.lowerBound, to: low)
+                        let endOffset = joined.distance(from: span.range.lowerBound, to: high)
+                        let text = row[span.col].text
+                        let localStart = text.index(text.startIndex, offsetBy: startOffset)
+                        let localEnd = text.index(text.startIndex, offsetBy: endOffset)
+                        if localStart < localEnd { lineRanges[rowIdx][span.col].append(localStart..<localEnd) }
+                    }
+                }
+            }
+
+            let flatCoords = rows.enumerated().flatMap { r, row in row.indices.map { (r, $0) } }
+            let beginPrefix = "-----BEGIN "
+            let endPrefix = "-----END "
+            let keySuffix = "PRIVATE KEY-----"
+            var index = 0
+            while index < flatCoords.count {
+                let (r, c) = flatCoords[index]
+                let text = rows[r][c].text
+                if text.contains(beginPrefix), text.contains(keySuffix) {
+                    let limit = min(flatCoords.count - 1, index + 64)
+                    if let endIndex = (index...limit).first(where: { k in
+                        let (er, ec) = flatCoords[k]
+                        let t = rows[er][ec].text
+                        return t.contains(endPrefix) && t.contains(keySuffix)
+                    }) {
+                        for k in index...endIndex {
+                            let (kr, kc) = flatCoords[k]
+                            let t = rows[kr][kc].text
+                            if !t.isEmpty { lineRanges[kr][kc].append(t.startIndex..<t.endIndex) }
+                        }
+                        index = endIndex + 1
+                        continue
+                    }
+                }
+                index += 1
+            }
+        }
+
+        var boxes: [CGRect] = []
+        for (rowIdx, row) in rows.enumerated() {
+            for (colIdx, line) in row.enumerated() {
+                for range in mergedRanges(lineRanges[rowIdx][colIdx]) {
+                    let raw = line.boundingBox(for: range)
+                    let padX = max(2, min(4, raw.height * 0.08))
+                    let padY = max(2, raw.height * 0.12)
+                    let box = raw.insetBy(dx: -padX, dy: -padY).integral.intersection(bounds)
+                    if !box.isEmpty { boxes.append(box) }
+                }
+            }
+        }
+        return boxes
+    }
+}
 
 struct PrivacyMask: Identifiable {
     let id = UUID()
@@ -10,28 +157,25 @@ struct PrivacyMask: Identifiable {
     static let fill = Color(nsColor: color)
 
     static func detect(_ lines: [RecognizedLine], rules: String, bounds: CGRect) -> [Self] {
-        let words = rules.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        let patterns = #"(?i)(?:\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:[0-9a-f]{1,4}:){3,}[0-9a-f:]*|[0-9a-f]*::[0-9a-f:]+|/Users/[^/\s]+|\b(?:Bearer\s+|Cookie\s*:|authorization\s*:|api[_ -]?key\s*[:=]|password\s*[:=]|token\s*[:=])|(?:gh[pousr]_|github_pat_|sk-|AKIA|ASIA)[a-z0-9_-]{8,}|eyJ[\w-]+\.[\w-]+\.)"#
-        return lines.compactMap { line in
-            guard line.sensitive || line.text.range(of: patterns, options: .regularExpression) != nil
-                || words.contains(where: { line.text.localizedCaseInsensitiveContains($0) }) else { return nil }
-            let margin = max(4, line.box.height * 0.15)
-            let box = line.box.insetBy(dx: -margin, dy: -margin).integral.intersection(bounds)
-            return box.isEmpty ? nil : Self(box: box)
-        }
+        detect(rows: lines.map { [$0] }, rules: rules, bounds: bounds)
     }
 
-    static func flattened(_ source: CGImage, masks: [Self]) throws -> CGImage {
-        guard let g = Artwork.bitmap(source.width, source.height, colorSpace: source.colorSpace) else { throw ShotError(tr("无法生成图片。")) }
-        g.translateBy(x: 0, y: CGFloat(source.height))
-        g.scaleBy(x: 1, y: -1)
-        g.drawUpright(source, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))
-        g.setBlendMode(.copy)
-        g.setFillColor(color.cgColor)
-        for mask in masks where mask.enabled { g.fill(mask.box.integral) }
-        guard let result = g.makeImage() else { throw ShotError(tr("无法生成图片。")) }
-        return result
+    static func detect(rows: [[RecognizedLine]], rules: String, bounds: CGRect) -> [Self] {
+        SecretRedaction.detectBoxes(rows: rows, mode: .privacy, rules: rules, bounds: bounds)
+            .map { Self(box: $0) }
+    }
+
+    static func flattened(_ source: CGImage, masks: [Self], style: RedactStyle = .solid, strength: CGFloat = 12) throws -> CGImage {
+        var artwork = Artwork(source)
+        var ink = Ink(.mosaic)
+        ink.redact = style
+        ink.width = strength
+        for mask in masks where mask.enabled {
+            let rect = mask.box.integral
+            guard !rect.isEmpty else { continue }
+            artwork.edits.marks.append(Mark(tool: .mosaic, a: rect.origin, b: CGPoint(x: rect.maxX, y: rect.maxY), ink: ink))
+        }
+        return try artwork.render()
     }
 }
 
@@ -42,9 +186,14 @@ final class PrivacyReview: ObservableObject {
     let scale: CGFloat
     let settings: ScreenshotSettings
     @Published var masks: [PrivacyMask] = []
+    @Published var style: RedactStyle = .solid
     @Published var scanning = true
     @Published var exporting = false
     @Published var message = ""
+    private var previousMasks: [[PrivacyMask]] = []
+    private var nextMasks: [[PrivacyMask]] = []
+    var canUndo: Bool { !previousMasks.isEmpty }
+    var canRedo: Bool { !nextMasks.isEmpty }
     weak var window: NSWindow?
     var onComplete: ((Result<String, Error>) -> Void)?
     var transferDirectory: URL = Studio.shared.sessionURL
@@ -55,16 +204,53 @@ final class PrivacyReview: ObservableObject {
         self.settings = settings
     }
 
+    private func commitMasks(_ updated: [PrivacyMask]) {
+        previousMasks.append(masks)
+        if previousMasks.count > 60 { previousMasks.removeFirst() }
+        nextMasks.removeAll()
+        masks = updated
+    }
+
+    func toggleMask(at index: Int) {
+        guard !scanning, !exporting, masks.indices.contains(index) else { return }
+        var updated = masks
+        updated[index].enabled.toggle()
+        commitMasks(updated)
+    }
+
+    func addMask(_ box: CGRect) {
+        guard !scanning, !exporting, !box.isEmpty else { return }
+        var updated = masks
+        updated.append(PrivacyMask(box: box))
+        commitMasks(updated)
+    }
+
+    func undo() {
+        guard !scanning, !exporting, let state = previousMasks.popLast() else { return }
+        nextMasks.append(masks)
+        masks = state
+    }
+
+    func redo() {
+        guard !scanning, !exporting, let state = nextMasks.popLast() else { return }
+        previousMasks.append(masks)
+        masks = state
+    }
+
     func scan() async {
         let image = image
         let rules = settings.privateKeywords
         do {
             let detected = try await Task.detached(priority: .userInitiated) {
-                PrivacyMask.detect(try TextScan.read(image), rules: rules,
+                let rows = try TextScan.readRows(image, codeMode: true)
+                return PrivacyMask.detect(
+                    rows: rows, rules: rules,
                     bounds: CGRect(x: 0, y: 0, width: image.width, height: image.height))
             }.value
             guard !Task.isCancelled else { return }
             masks = detected
+            previousMasks.removeAll()
+            nextMasks.removeAll()
         } catch { message = tr("识别失败，请手动框选遮挡。") }
         scanning = false
     }
@@ -79,6 +265,7 @@ final class PrivacyReview: ObservableObject {
         }
         let request = save ? nil : ClipboardRequest(pasteboard)
         let snapshot = masks
+        let currentStyle = style
         let image = image
         let oneX = save ? settings.output.saveAtOne : settings.output.copyAtOne
         let factor = oneX ? scale : 1
@@ -87,7 +274,7 @@ final class PrivacyReview: ObservableObject {
             defer { exporting = false }
             do {
                 let safe = try await Task.detached(priority: .userInitiated) {
-                    try PrivacyMask.flattened(image, masks: snapshot)
+                    try PrivacyMask.flattened(image, masks: snapshot, style: currentStyle)
                 }.value
                 if let destination {
                     try await ImageActions.save(Artwork(safe), to: destination, type: target, scale: factor)
@@ -121,9 +308,24 @@ struct PrivacyView: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            HStack {
+            HStack(spacing: 12) {
                 Label(tr("隐私截图"), systemImage: "lock.shield").font(.headline)
                 Spacer()
+                ModaSegmentedPicker(tr("遮挡方式"), selection: $review.style, options: RedactStyle.allCases) { tr($0.rawValue) }
+                    .fixedSize()
+                    .disabled(review.exporting)
+                HStack(spacing: 4) {
+                    Button { review.undo() } label: { Image(systemName: "arrow.uturn.backward") }
+                        .disabled(review.scanning || review.exporting || !review.canUndo)
+                        .keyboardShortcut("z", modifiers: .command)
+                        .help(tr("撤销"))
+                        .accessibilityLabel(tr("撤销"))
+                    Button { review.redo() } label: { Image(systemName: "arrow.uturn.forward") }
+                        .disabled(review.scanning || review.exporting || !review.canRedo)
+                        .keyboardShortcut("z", modifiers: [.command, .shift])
+                        .help(tr("重做"))
+                        .accessibilityLabel(tr("重做"))
+                }
                 Text(tr("原图仅在内存中处理")).foregroundStyle(.secondary)
             }
             if review.scanning {
@@ -150,6 +352,19 @@ struct PrivacyView: View {
             .task { await review.scan() }
     }
 
+    @ViewBuilder
+    private func maskOverlay(enabled: Bool) -> some View {
+        if !enabled {
+            Color.clear
+        } else {
+            switch review.style {
+            case .solid: PrivacyMask.fill
+            case .blur: Rectangle().fill(.ultraThinMaterial)
+            case .pixelate: PrivacyMask.fill.opacity(0.62)
+            }
+        }
+    }
+
     private var canvas: some View {
         GeometryReader { proxy in
             let bounds = CGRect(x: 0, y: 0, width: review.image.width, height: review.image.height)
@@ -160,13 +375,14 @@ struct PrivacyView: View {
                 .overlay {
                     ForEach(review.masks) { mask in
                         let rect = mask.box.applying(transform)
-                        Rectangle().fill(mask.enabled ? PrivacyMask.fill : Color.clear)
+                        maskOverlay(enabled: mask.enabled)
                             .overlay(Rectangle().stroke(Theme.accent, lineWidth: 1))
                             .frame(width: rect.width, height: rect.height).position(rect.center)
                     }
                     if let draft {
                         let rect = draft.applying(transform)
-                        Rectangle().fill(PrivacyMask.fill.opacity(0.7)).frame(width: rect.width, height: rect.height).position(rect.center)
+                        maskOverlay(enabled: true).opacity(0.75)
+                            .frame(width: rect.width, height: rect.height).position(rect.center)
                     }
                 }.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 0).onChanged { event in
                     draft = CGRect(event.startLocation, event.location).applying(transform.inverted()).integral.intersection(bounds)
@@ -175,9 +391,9 @@ struct PrivacyView: View {
                     let point = event.startLocation.applying(transform.inverted())
                     if event.startLocation.distance(to: event.location) < 4 {
                         if let index = review.masks.lastIndex(where: { $0.box.contains(point) }) {
-                            review.masks[index].enabled.toggle()
+                            review.toggleMask(at: index)
                         }
-                    } else if let draft, !draft.isEmpty { review.masks.append(PrivacyMask(box: draft)) }
+                    } else if let draft, !draft.isEmpty { review.addMask(draft) }
                 }).position(x: proxy.size.width / 2, y: proxy.size.height / 2)
         }
     }

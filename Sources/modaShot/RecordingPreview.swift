@@ -66,11 +66,21 @@ struct ClipActions: View {
 final class RecordingPreview {
     let entry: Recent
     let model: ClipModel
+    private weak var studio: Studio?
+    var autoCloseDelay: Duration?
     var onClose: (() -> Void)?
     private(set) var panel: NSPanel?
-    init(entry: Recent, clip: Clip) {
+    init(entry: Recent, clip: Clip, studio: Studio? = nil) {
         self.entry = entry
+        self.studio = studio ?? .shared
         model = ClipModel(clip)
+    }
+    func dismissManually() {
+        studio?.markConsumed(model.clip)
+        close()
+    }
+    func autoDismiss() {
+        close()
     }
     func show(_ screen: NSScreen, settings: ScreenshotSettings) {
         let size = CGSize(width: 290, height: 208)
@@ -79,13 +89,12 @@ final class RecordingPreview {
         let view = RecordingCard(
             model: model,
             duration: settings.duration,
-            close: { [weak self] in
-                if let clip = self?.model.clip { Studio.shared.markConsumed(clip) }
-                self?.close()
-            },
+            autoCloseDelay: autoCloseDelay,
+            manualClose: { [weak self] in self?.dismissManually() },
+            autoClose: { [weak self] in self?.autoDismiss() },
             edit: { [weak self] in
                 guard let self else { return }
-                Studio.shared.reopen(entry, clipFormat: model.format)
+                self.studio?.reopen(self.entry, clipFormat: self.model.format)
             }
         )
         panel = floatingPanel(view, size: size, origin: origin)
@@ -104,7 +113,9 @@ final class RecordingPreview {
 private struct RecordingCard: View {
     @ObservedObject var model: ClipModel
     let duration: Int
-    let close: () -> Void
+    let autoCloseDelay: Duration?
+    let manualClose: () -> Void
+    let autoClose: () -> Void
     let edit: () -> Void
     @ViewState private var hover = false
     private var dismissible: Bool { duration > 0 && !hover && !model.playing && model.progress == nil && model.duration > 0 }
@@ -130,7 +141,7 @@ private struct RecordingCard: View {
                 }
             }.frame(height: 148).clipShape(RoundedRectangle(cornerRadius: 13))
                 .overlay(alignment: .topLeading) {
-                    Button(action: close) {
+                    Button(action: manualClose) {
                         Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
                             .frame(width: 25, height: 25).contentShape(Circle())
                     }.buttonStyle(.plain).floatingSurface(Circle()).padding(7).disabled(model.progress != nil)
@@ -162,8 +173,8 @@ private struct RecordingCard: View {
             .onHover { hover = $0 }.environment(\.appearsActive, true).tint(Theme.accent)
             .task(id: dismissible) {
                 guard dismissible else { return }
-                do { try await Task.sleep(for: .seconds(duration)) } catch { return }
-                if !Task.isCancelled && dismissible { close() }
+                do { try await Task.sleep(for: autoCloseDelay ?? .seconds(duration)) } catch { return }
+                if !Task.isCancelled && dismissible { autoClose() }
             }
     }
 }

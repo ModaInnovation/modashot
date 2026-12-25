@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import ModaAppCore
 import SwiftUI
 import UniformTypeIdentifiers
 import Vision
@@ -7,10 +8,40 @@ import Vision
 struct RecognizedLine {
     let text: String
     let box: CGRect
+    private let tokenBoxProvider: ((Range<String.Index>) -> CGRect?)?
+
+    init(text: String, box: CGRect, tokenBox: ((Range<String.Index>) -> CGRect?)? = nil) {
+        self.text = text
+        self.box = box
+        tokenBoxProvider = tokenBox
+    }
+
     var sensitive: Bool {
         let compact = text.filter { !$0.isWhitespace && !"()-（）".contains($0) }
         return compact.range(
             of: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[0-9]{7,}"#, options: .regularExpression) != nil
+    }
+
+    func boundingBox(for range: Range<String.Index>) -> CGRect {
+        guard range.lowerBound >= text.startIndex, range.upperBound <= text.endIndex,
+              range.lowerBound < range.upperBound else { return box }
+        if let resolved = tokenBoxProvider?(range), !resolved.isEmpty, resolved.width > 0, resolved.height > 0 {
+            return resolved
+        }
+        return Self.proportionalBox(for: range, in: text, lineBox: box)
+    }
+
+    private static func proportionalBox(for range: Range<String.Index>, in text: String, lineBox: CGRect) -> CGRect {
+        if range == text.startIndex..<text.endIndex { return lineBox }
+        let total = CGFloat(max(1, text.count))
+        let startFrac = CGFloat(text.distance(from: text.startIndex, to: range.lowerBound)) / total
+        let endFrac = CGFloat(text.distance(from: text.startIndex, to: range.upperBound)) / total
+        return CGRect(
+            x: lineBox.minX + lineBox.width * startFrac,
+            y: lineBox.minY,
+            width: max(1, lineBox.width * (endFrac - startFrac)),
+            height: lineBox.height
+        )
     }
 }
 
@@ -83,15 +114,28 @@ enum TextScan {
         }.joined(separator: "\n")
     }
 
+    static func pixelRect(for normalizedRect: CGRect, width: Int, height: Int) -> CGRect {
+        let box = VNImageRectForNormalizedRect(normalizedRect, width, height)
+        return CGRect(x: box.minX, y: CGFloat(height) - box.maxY, width: box.width, height: box.height)
+    }
+
     static func readRows(_ image: CGImage, codeMode: Bool = false) throws -> [[RecognizedLine]] {
         let request = makeRequest(codeMode: codeMode)
         try VNImageRequestHandler(cgImage: image).perform([request])
+        let width = image.width
+        let height = image.height
         let raw = (request.results ?? []).compactMap { observation -> RecognizedLine? in
-            guard let text = observation.topCandidates(1).first?.string else { return nil }
-            let box = VNImageRectForNormalizedRect(observation.boundingBox, image.width, image.height)
+            guard let candidate = observation.topCandidates(1).first else { return nil }
+            let box = pixelRect(for: observation.boundingBox, width: width, height: height)
             return RecognizedLine(
-                text: text,
-                box: CGRect(x: box.minX, y: CGFloat(image.height) - box.maxY, width: box.width, height: box.height))
+                text: candidate.string,
+                box: box,
+                tokenBox: { range in
+                    (try? candidate.boundingBox(for: range)).map {
+                        pixelRect(for: $0.boundingBox, width: width, height: height)
+                    }
+                }
+            )
         }
         return groupRows(raw)
     }
@@ -123,6 +167,21 @@ extension EditorModel {
         Task {
             defer { busy = false }
             do {
+                if redact {
+                    let boxes = try await Task.detached(priority: .userInitiated) {
+                        let image = try snapshot.render()
+                        let rows = try TextScan.readRows(image, codeMode: false)
+                        return SecretRedaction.detectBoxes(
+                            rows: rows, mode: .contacts, rules: "",
+                            bounds: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+                    }.value
+                    guard snapshot.edits == edits, canvas?.window != nil else {
+                        notify(tr("画布已更新，请重新识别"))
+                        return
+                    }
+                    applyRedactionBoxes(boxes, style: nil, emptyMessage: tr("未识别到手机号或邮箱"))
+                    return
+                }
                 let rows = try await Task.detached(priority: .userInitiated) {
                     try TextScan.readRows(snapshot.render(), codeMode: useCodeMode)
                 }.value
@@ -130,40 +189,65 @@ extension EditorModel {
                     notify(tr("画布已更新，请重新识别"))
                     return
                 }
-                if redact {
-                    applyMasks(rows.flatMap { $0 })
-                } else {
-                    guard !rows.isEmpty else {
-                        notify(tr("未识别到文字"))
-                        return
-                    }
-                    let text = TextScan.formatRows(rows)
-                    do { try request?.write([text as NSString]) } catch is CancellationError { return }
-                    notify(useCodeMode ? tr("已复制 %ld 行（代码模式）", rows.count) : tr("已复制 %ld 行文字", rows.count))
+                guard !rows.isEmpty else {
+                    notify(tr("未识别到文字"))
+                    return
                 }
+                let text = TextScan.formatRows(rows)
+                do { try request?.write([text as NSString]) } catch is CancellationError { return }
+                notify(useCodeMode ? tr("已复制 %ld 行（代码模式）", rows.count) : tr("已复制 %ld 行文字", rows.count))
             } catch { Studio.shared.error(error) }
         }
     }
-    func applyMasks(_ lines: [RecognizedLine]) {
+    func scanSecrets(style: RedactStyle? = nil) {
+        guard !busy else { return }
+        canvas?.finishEditing()
+        let snapshot = artwork
+        let rules = (settings ?? Studio.shared.settings).privateKeywords
+        busy = true
+        notify(tr("正在识别文字…"))
+        Task {
+            defer { busy = false }
+            do {
+                let boxes = try await Task.detached(priority: .userInitiated) {
+                    let image = try snapshot.render()
+                    let rows = try TextScan.readRows(image, codeMode: true)
+                    return SecretRedaction.detectBoxes(
+                        rows: rows, mode: .secrets, rules: rules,
+                        bounds: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+                }.value
+                guard snapshot.edits == edits, canvas?.window != nil else {
+                    notify(tr("画布已更新，请重新识别"))
+                    return
+                }
+                applyRedactionBoxes(boxes, style: style, emptyMessage: tr("未识别到密钥或敏感令牌"))
+            } catch { Studio.shared.error(error) }
+        }
+    }
+    func applyMasks(_ lines: [RecognizedLine], mode: SecretRedaction.Mode = .contacts, rules: String = "", style: RedactStyle? = nil) {
+        let bounds = CGRect(origin: .zero, size: edits.output.size)
+        let boxes = SecretRedaction.detectBoxes(rows: lines.map { [$0] }, mode: mode, rules: rules, bounds: bounds)
+        let empty = mode == .secrets ? tr("未识别到密钥或敏感令牌") : tr("未识别到手机号或邮箱")
+        applyRedactionBoxes(boxes, style: style, emptyMessage: empty)
+    }
+    func applyRedactionBoxes(_ boxes: [CGRect], style: RedactStyle? = nil, emptyMessage: String) {
         var next = edits
         let offset = edits.displacement
-        for line in lines where line.sensitive {
-            let margin = max(4, line.box.height * 0.15)
-            let box = line.box.offsetBy(dx: -offset.x, dy: -offset.y).insetBy(dx: -margin, dy: -margin)
-                .intersection(edits.crop)
+        var ink = autoRedactInk
+        if let style { ink.redact = style }
+        for rawBox in boxes {
+            let box = rawBox.offsetBy(dx: -offset.x, dy: -offset.y).intersection(edits.crop)
             guard !box.isEmpty else { continue }
-            var ink = Ink(.mosaic)
-            ink.redact = .solid
             next.marks.append(Mark(tool: .mosaic, a: box.origin, b: CGPoint(x: box.maxX, y: box.maxY), ink: ink))
         }
         let count = next.marks.count - edits.marks.count
         guard count > 0 else {
-            notify(tr("未识别到手机号或邮箱"))
+            notify(emptyMessage)
             return
         }
         choose(.select)
         replace(next)
-        notify(tr("已遮挡 %ld 行，请核对结果", count))
+        notify(tr("已遮挡 %ld 处敏感内容，请核对结果", count))
     }
     func pin() {
         guard !busy else { return }
@@ -201,6 +285,8 @@ final class PinnedImage: ObservableObject {
     static let maxZoom: CGFloat = 4
     let image: CGImage
     private(set) var panel: PinPanel?
+    private(set) var displayID: CGDirectDisplayID?
+    private weak var ownerStudio: Studio?
     private var base = CGSize.zero
     private var feedbackTask: Task<Void, Never>?
     var pasteboard: NSPasteboard = .general
@@ -380,7 +466,10 @@ final class PinnedImage: ObservableObject {
         Studio.shared.addImage(image, name: Studio.shared.settings.fileName(tr("置顶图片")), scale: scale)
         close()
     }
-    func show(_ screen: NSScreen, screenRect: CGRect? = nil) {
+    func updateDisplayID(_ id: CGDirectDisplayID?) { displayID = id }
+    func show(_ screen: NSScreen, screenRect: CGRect? = nil, studio: Studio? = nil) {
+        displayID = screen.displayID
+        ownerStudio = studio ?? .shared
         let targetFrame = Self.initialFrame(
             imageSize: CGSize(width: image.width, height: image.height),
             backingScale: screen.backingScaleFactor,
@@ -407,7 +496,7 @@ final class PinnedImage: ObservableObject {
         panel.setFrame(targetFrame, display: true)
         panel.orderFrontRegardless()
         self.panel = panel
-        Studio.shared.registerPin(self)
+        ownerStudio?.registerPin(self)
     }
     func close() {
         guard panel != nil || onClose != nil else { return }
@@ -419,7 +508,7 @@ final class PinnedImage: ObservableObject {
         let callback = onClose
         onClose = nil
         callback?()
-        Studio.shared.unregisterPin(self)
+        (ownerStudio ?? .shared).unregisterPin(self)
     }
 }
 
@@ -477,7 +566,10 @@ private struct PinGestures: NSViewRepresentable {
         override func mouseDown(with event: NSEvent) {
             window?.makeKey()
             if event.clickCount == 2 { pin?.resetZoom() }
-            else { window?.performDrag(with: event) }
+            else {
+                window?.performDrag(with: event)
+                pin?.updateDisplayID(window?.screen?.displayID)
+            }
         }
         override func scrollWheel(with event: NSEvent) {
             guard let pin else { return }
