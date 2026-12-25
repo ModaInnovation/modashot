@@ -165,10 +165,8 @@ struct CaptureSource {
         {
             let space = CGDisplayCopyColorSpace(resolvedID)
             if space.model == .rgb, space.supportsOutput, !CGColorSpaceUsesExtendedRange(space),
-               let name = space.name,
-               name != CGColorSpace.linearSRGB,
-               name != CGColorSpace.linearDisplayP3,
-               name != CGColorSpace.genericRGBLinear
+               !Artwork.isLinearRGB(space),
+               let name = space.name
             {
                 return name
             }

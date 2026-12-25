@@ -83,6 +83,33 @@ private func sampleRGBA(_ image: CGImage, x: Int, y: Int) throws -> (UInt8, UInt
     }
 }
 
+private func makeBGRAStreamBuffer(_ image: CGImage) throws -> CVPixelBuffer {
+    var made: CVPixelBuffer?
+    CVPixelBufferCreate(nil, image.width, image.height, kCVPixelFormatType_32BGRA, nil, &made)
+    let buffer = try #require(made)
+    CVPixelBufferLockBaseAddress(buffer, [])
+    defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+    let ctx = try #require(CGContext(
+        data: CVPixelBufferGetBaseAddress(buffer), width: image.width, height: image.height,
+        bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+        space: Artwork.outputColorSpace(for: image),
+        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue))
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    return buffer
+}
+
+private func glimpseDifference(_ glimpse: ScrollMosaic.Glimpse, _ page: CGImage, _ box: CGRect) -> Double {
+    let w = glimpse.image.width, h = glimpse.image.height
+    func gray(_ image: CGImage) -> [UInt8] {
+        let g = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        g.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return Array(UnsafeBufferPointer(start: g.data!.assumingMemoryBound(to: UInt8.self), count: w * h))
+    }
+    let a = gray(glimpse.image), b = gray(page.cropping(to: box)!)
+    return zip(a, b).reduce(0) { $0 + abs(Double($1.0) - Double($1.1)) } / Double(a.count)
+}
+
 @Suite("P0 Scroll, Color, DPI, Drag")
 struct P0ScrollColorDPITests {
     @Test("Scroll limit surfaces real error message and locks Continue until undone")
@@ -119,6 +146,113 @@ struct P0ScrollColorDPITests {
         session.togglePause()
         session.paused = false
         #expect(session.paused && session.limitReached)
+
+        let mosaic2 = ScrollMosaic(.down, maxLength: 900)
+        #expect(try await mosaic2.track(page.frame(0)) == .aligned)
+        #expect(try await mosaic2.track(page.frame(200)) == .aligned)
+        try await session.update(mosaic2)
+        #expect(session.status == tr("已停止，请完成"))
+        #expect(session.notice == ScrollError.limitReached.localizedDescription)
+        _ = try await mosaic2.adjust(1)
+        try await session.update(mosaic2)
+        #expect(session.status == tr("已停止，请完成"))
+        #expect(session.notice == ScrollError.limitReached.localizedDescription)
+
+        session.canAutoScroll = true
+        let zoneBefore = session.showAutoScrollZone
+        session.toggleAutoScrollZone()
+        #expect(session.showAutoScrollZone == zoneBefore)
+        session.requestAutoScrollPermission()
+        #expect(session.notice == ScrollError.limitReached.localizedDescription)
+        #expect(session.paused && !session.hasAutoScrollAccess)
+    }
+
+    @Test("glimpse-triggered geometric growth before settle preserves tail across all 4 axes")
+    func glimpseGrowthBeforeSettle() async throws {
+        let manager = FileManager.default
+        let tempDir = manager.temporaryDirectory.appendingPathComponent("modaShot-p0-glimpse-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: tempDir) }
+
+        for axis in [ScrollAxis.down, .up, .right, .left] {
+            let page = TexturedScrollPage(cross: 200, viewLength: 600, totalLength: 2600, horizontal: axis.horizontal)
+            let mosaic = ScrollMosaic(axis, maxLength: 5000, temporaryDirectory: tempDir)
+            let committedOffsets = axis.backward
+                ? [2000, 1600, 1200, 800, 400, 200]
+                : [0, 400, 800, 1200, 1600, 1800]
+            for offset in committedOffsets {
+                #expect(try await mosaic.track(page.frame(offset)) == .aligned)
+            }
+            #expect(await mosaic.allocatedLength == 2400)
+            #expect(await mosaic.progress.length == 2400)
+
+            let unsettledOffset = axis.backward ? 120 : 1880
+            #expect(try await mosaic.track(page.frame(unsettledOffset)) == .aligned)
+            #expect(await mosaic.allocatedLength == 2400)
+            #expect(await mosaic.progress.length == 2480)
+
+            let glimpse = try await mosaic.glimpse(ratio: 3)
+            #expect(await mosaic.allocatedLength == 4800)
+            #expect(glimpse.image.colorSpace?.name == CGColorSpace.displayP3)
+            let alphaData = try #require(glimpse.image.dataProvider?.data as Data?)
+            let opaque = (0..<glimpse.image.height).allSatisfy { y in
+                (0..<glimpse.image.width).allSatisfy { alphaData[y * glimpse.image.bytesPerRow + $0 * 4 + 3] == 255 }
+            }
+            #expect(opaque, "\(axis) glimpse must remain opaque after unsettled growth")
+
+            let tailBox = axis.horizontal
+                ? CGRect(x: unsettledOffset, y: 0, width: 600, height: 200)
+                : CGRect(x: 0, y: unsettledOffset, width: 200, height: 600)
+            let diff = glimpseDifference(glimpse, page.page, tailBox)
+            let shiftBox = tailBox.offsetBy(dx: axis.horizontal ? -12 : 0, dy: axis.horizontal ? 0 : -12)
+            let shiftedDiff = glimpseDifference(glimpse, page.page, shiftBox)
+            #expect(diff < 8 && diff * 2 < shiftedDiff, "\(axis) diff=\(diff) shiftedDiff=\(shiftedDiff)")
+        }
+    }
+
+    @Test("open failure during initial direction reversal and perpendicular turn leaves mosaic intact")
+    func atomicOpenFailureOnReversalAndTurn() async throws {
+        let manager = FileManager.default
+
+        let revDir = manager.temporaryDirectory.appendingPathComponent("modaShot-p0-rev-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(at: revDir, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: revDir) }
+        let vPage = TexturedScrollPage(cross: 300, viewLength: 600, totalLength: 2000)
+        let revMosaic = ScrollMosaic(.down, maxLength: 5000, temporaryDirectory: revDir)
+        let startFrame = vPage.frame(1000)
+        #expect(try await revMosaic.track(startFrame) == .aligned)
+        try manager.removeItem(at: revDir)
+        do {
+            _ = try await revMosaic.track(vPage.frame(800))
+            Issue.record("Expected allocation error during direction reversal")
+        } catch is ShotError {}
+        #expect(await revMosaic.axis == .down)
+        #expect(await revMosaic.progress.length == 600)
+        let revExport = try await revMosaic.takeImage()
+        #expect(revExport.width == 300 && revExport.height == 600)
+        for pt in [(50, 50), (150, 300), (250, 550)] {
+            #expect(try sampleRGBA(revExport, x: pt.0, y: pt.1) == sampleRGBA(startFrame, x: pt.0, y: pt.1))
+        }
+
+        let turnDir = manager.temporaryDirectory.appendingPathComponent("modaShot-p0-turn-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(at: turnDir, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: turnDir) }
+        let hPage = TexturedScrollPage(cross: 300, viewLength: 600, totalLength: 1200, horizontal: true)
+        let turnMosaic = ScrollMosaic(.down, maxLength: 5000, temporaryDirectory: turnDir)
+        let hStart = hPage.frame(0)
+        #expect(try await turnMosaic.track(hStart) == .aligned)
+        try manager.removeItem(at: turnDir)
+        do {
+            _ = try await turnMosaic.track(hPage.frame(180))
+            Issue.record("Expected allocation error during perpendicular turn")
+        } catch is ShotError {}
+        #expect(await turnMosaic.axis == .down)
+        #expect(await turnMosaic.progress.length == 300)
+        let turnExport = try await turnMosaic.takeImage()
+        #expect(turnExport.width == 600 && turnExport.height == 300)
+        for pt in [(50, 50), (300, 150), (550, 250)] {
+            #expect(try sampleRGBA(turnExport, x: pt.0, y: pt.1) == sampleRGBA(hStart, x: pt.0, y: pt.1))
+        }
     }
 
     @Test("ScrollPixels rejects failed disk mmap without MAP_ANON fallback and grows geometrically")
@@ -167,36 +301,53 @@ struct P0ScrollColorDPITests {
         }
     }
 
-    @Test("ScrollFeed skips frame copies while aligned and buffers only when bridge is enabled")
-    @MainActor func lazyBridgeFrameCopy() throws {
+    @Test("ScrollFeed skips static copies and bridges sudden fast scroll from rest")
+    func lazyBridgeFrameCopy() async throws {
         final class Counter: @unchecked Sendable {
             private let lock = NSLock()
             private var value = 0
             func increment() { lock.withLock { value += 1 } }
             var count: Int { lock.withLock { value } }
         }
+        let page = TexturedScrollPage(cross: 300, viewLength: 600, totalLength: 1800)
+        let buf0 = try makeBGRAStreamBuffer(page.frame(0))
+        let buf300 = try makeBGRAStreamBuffer(page.frame(300))
+        let buf340 = try makeBGRAStreamBuffer(page.frame(340))
+        let buf600 = try makeBGRAStreamBuffer(page.frame(600))
+
         let counter = Counter()
         let feed = ScrollFeed { counter.increment() }
-        var made: CVPixelBuffer?
-        CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, nil, &made)
-        let buffer = try #require(made)
+        let t0 = DispatchTime.now()
 
-        #expect(!feed.isBridgeEnabled)
-        feed.ingestFrame(buffer)
+        // Baseline frame wakes once with zero bridge copies.
+        feed.ingestFrame(buf0, now: t0)
         #expect(counter.count == 1 && feed.hasChange && feed.bridge.isEmpty && feed.bufferedBytes == 0)
         #expect(try feed.take())
 
-        feed.setBridgeEnabled(true)
-        feed.ingestFrame(buffer)
-        #expect(feed.bridge.count == 1 && feed.bufferedBytes > 0)
+        // Identical static frames do zero copies and zero wakeups.
+        for ms in [35, 70, 105] {
+            feed.ingestFrame(buf0, now: t0 + .milliseconds(ms))
+        }
+        #expect(counter.count == 1 && !feed.hasChange && feed.bridge.isEmpty && feed.bufferedBytes == 0)
 
-        feed.setBridgeEnabled(false)
-        #expect(!feed.isBridgeEnabled && feed.bridge.isEmpty && feed.bufferedBytes == 0)
+        // First change copies; sub-30ms burst change skips copy while keeping hasChange set.
+        feed.ingestFrame(buf300, now: t0 + .milliseconds(110))
+        #expect(feed.bridge.count == 1 && feed.bufferedBytes > 0 && feed.hasChange)
+        feed.ingestFrame(buf340, now: t0 + .milliseconds(120))
+        #expect(feed.bridge.count == 1 && feed.hasChange)
 
-        #expect(!ScrollCapture.shouldBufferBridge(tracking: .aligned, speed: 300, extent: 600))
-        #expect(ScrollCapture.shouldBufferBridge(tracking: .aligned, speed: 1200, extent: 600))
-        #expect(ScrollCapture.shouldBufferBridge(tracking: .hold, speed: 0, extent: 600))
-        #expect(ScrollCapture.shouldBufferBridge(tracking: .lost(.up), speed: 0, extent: 600))
+        // Sudden fast flick from rest recovers through intermediate bridge frames.
+        let flickFeed = ScrollFeed {}
+        flickFeed.ingestFrame(buf0, now: t0)
+        flickFeed.ingestFrame(buf0, now: t0 + .milliseconds(40))
+        flickFeed.ingestFrame(buf300, now: t0 + .milliseconds(80))
+        flickFeed.ingestFrame(buf600, now: t0 + .milliseconds(120))
+        #expect(flickFeed.bridge.count == 2 && flickFeed.bufferedBytes > 0)
+
+        let mosaic = ScrollMosaic(.down)
+        #expect(try await mosaic.track(page.frame(0)) == .aligned)
+        #expect(try await mosaic.track(page.frame(900), through: flickFeed.bridge) == .aligned)
+        #expect(await mosaic.progress.length == 1500)
     }
 
     @Test("Display P3 color space and pixel fidelity survive capture, edit, scroll, loupe, and batch pipelines")
@@ -210,6 +361,9 @@ struct P0ScrollColorDPITests {
 
         #expect(CaptureSource.colorSpaceName(for: 999_999) == CGColorSpace.displayP3)
         #expect(Artwork.outputColorSpace(for: extP3).name == CGColorSpace.displayP3)
+        #expect(Artwork.outputColorSpace(for: CGColorSpace(name: CGColorSpace.linearSRGB)).name == CGColorSpace.displayP3)
+        #expect(Artwork.outputColorSpace(for: CGColorSpace(name: CGColorSpace.linearDisplayP3)).name == CGColorSpace.displayP3)
+        #expect(Artwork.outputColorSpace(for: CGColorSpace(name: CGColorSpace.genericRGBLinear)).name == CGColorSpace.displayP3)
         #expect(Artwork.bitmap(8, 8, colorSpace: extP3)?.colorSpace?.name == CGColorSpace.displayP3)
 
         let redP3 = try makeP3Image(width: 24, height: 24, rgba: (1, 0, 0, 1))
@@ -360,6 +514,36 @@ struct P0ScrollColorDPITests {
         }
         #expect(fromFileRep.colorSpace?.name == CGColorSpace.displayP3)
         #expect(try sampleRGBA(fromFileRep, x: 8, y: 8) == (255, 0, 0, 255))
+
+        let pngData: Data = try await withCheckedThrowingContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let data {
+                    continuation.resume(returning: data)
+                } else {
+                    continuation.resume(throwing: ShotError("Missing PNG data representation"))
+                }
+            }
+        }
+        let pngSource = try #require(CGImageSourceCreateWithData(pngData as CFData, nil))
+        let fromDataRep = try #require(CGImageSourceCreateImageAtIndex(pngSource, 0, nil))
+        #expect(fromDataRep.colorSpace?.name == CGColorSpace.displayP3)
+        #expect(try sampleRGBA(fromDataRep, x: 8, y: 8) == (255, 0, 0, 255))
+
+        let secondProvider = card.dragProvider(in: tempDir)
+        let secondURL: URL = try await withCheckedThrowingContinuation { continuation in
+            secondProvider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    continuation.resume(returning: url)
+                } else {
+                    continuation.resume(throwing: ShotError("Missing second fileURL data"))
+                }
+            }
+        }
+        #expect(secondURL == fileURL)
 
         let subdirs = try manager.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
             .filter { $0.hasDirectoryPath }

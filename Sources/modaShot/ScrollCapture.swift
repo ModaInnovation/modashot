@@ -483,16 +483,24 @@ actor ScrollMosaic {
     private func validate(_ total: Int) throws {
         guard total <= limit else { throw ScrollError.limitReached }
     }
-    private func canvasPixels(cross: Int, length: Int) throws -> ScrollPixels {
+    private func canvasPixels(
+        cross: Int, length: Int, horizontal: Bool? = nil, colorSpace: CGColorSpace? = nil
+    ) throws -> ScrollPixels {
+        let isHorizontal = horizontal ?? self.horizontal
         guard let pixels = ScrollPixels(
-            width: horizontal ? length : cross, height: horizontal ? cross : length, onDisk: true,
-            colorSpace: canvasColorSpace, temporaryDirectory: temporaryDirectory
+            width: isHorizontal ? length : cross, height: isHorizontal ? cross : length, onDisk: true,
+            colorSpace: colorSpace ?? canvasColorSpace, temporaryDirectory: temporaryDirectory
         ) else { throw ShotError(tr("无法分配长图内存。")) }
         return pixels
     }
-    private func makeSmallCanvas(cross: Int, length: Int) throws -> (pixels: ScrollPixels, context: CGContext, scale: CGFloat) {
+    private func makeSmallCanvas(
+        cross: Int, length: Int, horizontal: Bool? = nil, colorSpace: CGColorSpace? = nil
+    ) throws -> (pixels: ScrollPixels, context: CGContext, scale: CGFloat) {
         let scale = min(1, CGFloat(Self.glimpseCross) / CGFloat(cross))
-        let pixels = try canvasPixels(cross: max(1, Int(CGFloat(cross) * scale)), length: max(1, Int(ceil(CGFloat(length) * scale))))
+        let pixels = try canvasPixels(
+            cross: max(1, Int(CGFloat(cross) * scale)),
+            length: max(1, Int(ceil(CGFloat(length) * scale))),
+            horizontal: horizontal, colorSpace: colorSpace)
         guard let g = pixels.context else { throw ShotError(tr("无法分配长图内存。")) }
         g.interpolationQuality = .low
         g.translateBy(x: 0, y: CGFloat(pixels.height))
@@ -522,19 +530,25 @@ actor ScrollMosaic {
     }
 
     // 方向确定或改变时重建画布，按约 4 倍视口起步，随滚动翻倍扩容。
-    private func open(_ frame: ScrollPixels) throws {
-        let width = cross(frame)
+    private func open(_ frame: ScrollPixels, axis targetAxis: ScrollAxis? = nil) throws {
+        let nextAxis = targetAxis ?? axis
+        let nextHorizontal = nextAxis.horizontal
+        let width = nextHorizontal ? frame.height : frame.width
+        let frameExtent = nextHorizontal ? frame.width : frame.height
         let hardLimit = min(60000, 64_000_000 / width)
-        limit = maxLength.map { min(hardLimit, $0) } ?? hardLimit
-        try validate(extent(frame))
-        canvasColorSpace = frame.colorSpace
-        let initial = Self.initialCapacity(viewport: extent(frame), limit: limit)
-        let newCanvas = try canvasPixels(cross: width, length: initial)
-        let newSmall = try makeSmallCanvas(cross: width, length: initial)
+        let nextLimit = maxLength.map { min(hardLimit, $0) } ?? hardLimit
+        guard frameExtent <= nextLimit else { throw ScrollError.limitReached }
+        let nextColorSpace = frame.colorSpace
+        let initial = Self.initialCapacity(viewport: frameExtent, limit: nextLimit)
+        let newCanvas = try canvasPixels(cross: width, length: initial, horizontal: nextHorizontal, colorSpace: nextColorSpace)
+        let newSmall = try makeSmallCanvas(cross: width, length: initial, horizontal: nextHorizontal, colorSpace: nextColorSpace)
+        axis = nextAxis
+        limit = nextLimit
+        canvasColorSpace = nextColorSpace
         canvas = newCanvas
         small = newSmall
         capacity = initial
-        place(frame, 0..<extent(frame), at: 0)
+        place(frame, 0..<frameExtent, at: 0)
     }
     private func ensureCapacity(_ required: Int) throws {
         try validate(required)
@@ -734,8 +748,7 @@ actor ScrollMosaic {
         let oldColorSpace = canvasColorSpace
         do {
             if plan.flippedAxis {
-                axis = plan.axis
-                try open(last)
+                try open(last, axis: plan.axis)
                 cursor = (last, previous, 0, true)
             }
             if !plan.commits.isEmpty {
@@ -767,6 +780,8 @@ actor ScrollMosaic {
             return .aligned
         }
         guard frame.width == last.width, frame.height == last.height else { return .lost(nil) }
+        let previousMovedForward = movedForward
+        let previousIsLost = isLost
         var resolved: Int?
         switch shift(from: current.sample, to: sample, preferForward: offset > 0 && movedForward == true) {
         case .moved(let moved):
@@ -805,9 +820,22 @@ actor ScrollMosaic {
         var position: Int
         if let resolved {
             position = resolved
-        } else if offset == 0, let turned = try turn(from: last, to: frame) {
-            (sample, position) = turned
-            movedForward = true
+        } else if offset == 0 {
+            let turned: (StripSamples, Int)?
+            do {
+                turned = try turn(from: last, to: frame)
+            } catch {
+                movedForward = previousMovedForward
+                isLost = previousIsLost
+                throw error
+            }
+            if let turned {
+                (sample, position) = turned
+                movedForward = true
+            } else {
+                isLost = true
+                return .lost(movedForward.map { $0 ? axis.opposite : axis })
+            }
         } else {
             isLost = true
             return .lost(movedForward.map { $0 ? axis.opposite : axis })
@@ -815,10 +843,15 @@ actor ScrollMosaic {
         isLost = false
         // 第一块落定前方向仍可变，跟随用户实际滚动的方向。
         if offset == 0 && position < 0 {
-            axis = axis.opposite
+            do {
+                try open(last, axis: axis.opposite)
+            } catch {
+                movedForward = previousMovedForward
+                isLost = previousIsLost
+                throw error
+            }
             position = -position
             movedForward = movedForward.map { !$0 }
-            try open(last)
             cursor = (last, previous, 0, true)
         }
         let extent = sample.length
@@ -834,8 +867,8 @@ actor ScrollMosaic {
         let before = try StripSamples(first, horizontal: !horizontal)
         let after = try StripSamples(second, horizontal: !horizontal)
         guard case .moved(let moved) = before.shift(to: after, tolerance: 0.12), moved != 0 else { return nil }
-        axis = horizontal ? (moved > 0 ? .down : .up) : (moved > 0 ? .right : .left)
-        try open(first)
+        let nextAxis: ScrollAxis = horizontal ? (moved > 0 ? .down : .up) : (moved > 0 ? .right : .left)
+        try open(first, axis: nextAxis)
         previous = before
         cursor = (first, before, 0, true)
         isLost = false
@@ -943,7 +976,7 @@ actor ScrollMosaic {
 
     // 只取显示得下的一段，耗时不随长图变长。ratio 是显示区域沿滚动方向与垂直方向的长度比。
     func glimpse(ratio: CGFloat) throws -> Glimpse {
-        guard let last, let previous, let cursor, let small else { throw ShotError(tr("没有可用的截图。")) }
+        guard let last, let previous, let cursor, self.small != nil else { throw ShotError(tr("没有可用的截图。")) }
         let width = cross(last)
         let extent = previous.length
         let total = min(limit, max(length, cursor.position + extent))
@@ -952,6 +985,7 @@ actor ScrollMosaic {
         if cursor.position > offset {
             sketch(cursor.frame, (extent - (cursor.position - offset)) / 2..<extent, at: cursor.position)
         }
+        guard let small = self.small else { throw ShotError(tr("没有可用的截图。")) }
         let shown = min(total, max(1, Int(CGFloat(width) * ratio)))
         let end = min(total, max(shown, cursor.position + extent))
         let low = end - shown
@@ -1293,6 +1327,7 @@ final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     static let kept = 14
     static let minKept = 4
     static let maxBridgeBytes = 128 * 1024 * 1024
+    static let minBridgeIntervalNs: UInt64 = 30_000_000
     static func bridgeLimit(frameBytes: Int) -> Int {
         frameBytes > 0 ? min(kept, max(minKept, maxBridgeBytes / frameBytes)) : kept
     }
@@ -1301,7 +1336,8 @@ final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     private let arrived: @Sendable () -> Void
     private var stream: SCStream?
     private var changed = false
-    private var bridgeEnabled = false
+    private var lastFingerprint: UInt64?
+    private var lastBridgeAt: UInt64 = 0
     private var recent: [(time: DispatchTime, buffer: CVPixelBuffer, bytes: Int)] = []
     private var recentBytes = 0
     private var failure: Error?
@@ -1311,18 +1347,7 @@ final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     init(arrived: @escaping @Sendable () -> Void) { self.arrived = arrived }
 
     var hasChange: Bool { lock.withLock { failure != nil || changed && .now() >= due } }
-    var isBridgeEnabled: Bool { lock.withLock { bridgeEnabled } }
     var bufferedBytes: Int { lock.withLock { recentBytes } }
-
-    func setBridgeEnabled(_ enabled: Bool) {
-        lock.withLock {
-            bridgeEnabled = enabled
-            if !enabled {
-                recent.removeAll()
-                recentBytes = 0
-            }
-        }
-    }
 
     func start(_ source: CaptureSource) async throws {
         guard lock.withLock({ stream == nil }) else { return }
@@ -1333,7 +1358,9 @@ final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         config.minimumFrameInterval = CMTime(value: 1, timescale: Self.framesPerSecond)
         let next = SCStream(filter: source.filter, configuration: config, delegate: self)
         try next.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        lock.withLock { (stream, changed, bridgeEnabled, failure, recent, recentBytes) = (next, false, false, nil, [], 0) }
+        lock.withLock {
+            (stream, changed, lastFingerprint, lastBridgeAt, failure, recent, recentBytes) = (next, false, nil, 0, nil, [], 0)
+        }
         do { try await next.startCapture() } catch {
             stop()
             throw error
@@ -1342,7 +1369,7 @@ final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
 
     func stop() {
         let old = lock.withLock {
-            defer { (stream, changed, bridgeEnabled, failure, recent, recentBytes) = (nil, false, false, nil, [], 0) }
+            defer { (stream, changed, lastFingerprint, lastBridgeAt, failure, recent, recentBytes) = (nil, false, nil, 0, nil, [], 0) }
             return stream
         }
         old?.stopCapture { _ in }
@@ -1381,53 +1408,94 @@ final class ScrollFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         if missed { queue.asyncAfter(deadline: time, execute: arrived) }
     }
 
-    private static func detach(_ source: CVPixelBuffer) -> CVPixelBuffer? {
-        guard CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_32BGRA,
-            CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else { return nil }
-        defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
-        let width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source)
+    private static func fingerprintLocked(base: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        @inline(__always) func mix(_ word: UInt64) {
+            hash ^= word
+            hash &*= 1_099_511_628_211
+        }
+        mix(UInt64(bitPattern: Int64(width)))
+        mix(UInt64(bitPattern: Int64(height)))
+        let sampleRows = min(height, 24)
+        let sampleCols = min(width, 24)
+        for ry in 0..<sampleRows {
+            let y = min(height - 1, (ry * height + height / 2) / sampleRows)
+            let rowOffset = y * bytesPerRow
+            for cx in 0..<sampleCols {
+                let x = min(width - 1, (cx * width + width / 2) / sampleCols)
+                mix(UInt64(base.loadUnaligned(fromByteOffset: rowOffset + x * 4, as: UInt32.self)))
+            }
+        }
+        return hash
+    }
+
+    private static func copyLocked(src: UnsafeRawPointer, width: Int, height: Int, srcStride: Int) -> CVPixelBuffer? {
         var copy: CVPixelBuffer?
         guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &copy) == kCVReturnSuccess,
             let target = copy, CVPixelBufferLockBaseAddress(target, []) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(target, []) }
-        guard let src = CVPixelBufferGetBaseAddress(source), let dst = CVPixelBufferGetBaseAddress(target) else { return nil }
-        let srcStride = CVPixelBufferGetBytesPerRow(source), dstStride = CVPixelBufferGetBytesPerRow(target)
+        guard let dst = CVPixelBufferGetBaseAddress(target) else { return nil }
+        let dstStride = CVPixelBufferGetBytesPerRow(target)
         let rowLength = min(srcStride, dstStride, width * 4)
         for row in 0..<height { memcpy(dst + row * dstStride, src + row * srcStride, rowLength) }
         return target
     }
 
     func ingestFrame(_ buffer: CVPixelBuffer, from sourceStream: SCStream? = nil, now: DispatchTime = .now()) {
-        let (shouldCopy, fastTime): (Bool, DispatchTime?) = lock.withLock {
-            if let sourceStream, sourceStream !== self.stream { return (false, nil) }
-            if bridgeEnabled { return (true, nil) }
-            guard !changed else { return (false, nil) }
-            changed = true
-            return (false, due)
-        }
-        if !shouldCopy {
-            if let fastTime {
-                if fastTime <= now { arrived() } else { queue.asyncAfter(deadline: fastTime, execute: arrived) }
-            }
-            return
-        }
-        let stored = Self.detach(buffer)
-        let storedBytes = stored.map { CVPixelBufferGetBytesPerRow($0) * CVPixelBufferGetHeight($0) } ?? 0
-        let time: DispatchTime? = lock.withLock {
-            if let sourceStream, sourceStream !== self.stream { return nil }
-            if bridgeEnabled, let stored {
-                recent.append((now, stored, storedBytes))
-                recentBytes += storedBytes
-                let limit = Self.bridgeLimit(frameBytes: storedBytes)
-                while recent.count > limit {
-                    recentBytes -= recent.removeFirst().bytes
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+            CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return }
+        let notifyAt: DispatchTime?
+        do {
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+            let srcStride = CVPixelBufferGetBytesPerRow(buffer)
+            guard width > 0, height > 0, srcStride >= width * 4,
+                let base = CVPixelBufferGetBaseAddress(buffer) else { return }
+            let fingerprint = Self.fingerprintLocked(base: base, width: width, height: height, bytesPerRow: srcStride)
+            let decision: (shouldCopy: Bool, notify: DispatchTime?) = lock.withLock {
+                if let sourceStream, sourceStream !== self.stream { return (false, nil) }
+                guard let previous = lastFingerprint else {
+                    lastFingerprint = fingerprint
+                    guard !changed else { return (false, nil) }
+                    changed = true
+                    return (false, due)
                 }
+                if fingerprint == previous {
+                    return (false, nil)
+                }
+                lastFingerprint = fingerprint
+                let elapsed = now.uptimeNanoseconds >= lastBridgeAt
+                    ? now.uptimeNanoseconds - lastBridgeAt : Self.minBridgeIntervalNs
+                if lastBridgeAt == 0 || elapsed >= Self.minBridgeIntervalNs {
+                    lastBridgeAt = now.uptimeNanoseconds
+                    return (true, nil)
+                }
+                guard !changed else { return (false, nil) }
+                changed = true
+                return (false, due)
             }
-            guard !changed else { return nil }
-            changed = true
-            return due
+            if decision.shouldCopy {
+                let stored = Self.copyLocked(src: base, width: width, height: height, srcStride: srcStride)
+                notifyAt = lock.withLock {
+                    if let sourceStream, sourceStream !== self.stream { return nil }
+                    if let stored {
+                        let storedBytes = CVPixelBufferGetBytesPerRow(stored) * CVPixelBufferGetHeight(stored)
+                        recent.append((now, stored, storedBytes))
+                        recentBytes += storedBytes
+                        let limit = Self.bridgeLimit(frameBytes: storedBytes)
+                        while recent.count > limit {
+                            recentBytes -= recent.removeFirst().bytes
+                        }
+                    }
+                    guard !changed else { return nil }
+                    changed = true
+                    return due
+                }
+            } else {
+                notifyAt = decision.notify
+            }
         }
-        guard let time else { return }
+        guard let time = notifyAt else { return }
         if time <= now { arrived() } else { queue.asyncAfter(deadline: time, execute: arrived) }
     }
 
@@ -1470,12 +1538,6 @@ final class ScrollCapture: ObservableObject {
         switch lastTracking {
         case .lost: hasCommitted
         case .aligned, .hold, .none: true
-        }
-    }
-    static func shouldBufferBridge(tracking: ScrollMosaic.Tracking, speed: Double, extent: Int) -> Bool {
-        switch tracking {
-        case .lost, .hold: true
-        case .aligned: extent > 0 && speed > Double(extent) * 1.5
         }
     }
     enum Edit { case undo, adjust(Int) }
@@ -1539,7 +1601,7 @@ final class ScrollCapture: ObservableObject {
     @Published private(set) var autoScrolling = false
     @Published private(set) var notice: String? { didSet { noticed = .now } }
     private var noticed = ContinuousClock.now
-    @Published private(set) var canAutoScroll = false
+    @Published var canAutoScroll = false
     @Published var canUndo = false
     @Published private(set) var edit: Edit?
     @Published private(set) var axis: ScrollAxis
@@ -1595,12 +1657,12 @@ final class ScrollCapture: ObservableObject {
     }
 
     func toggleAutoScrollZone() {
-        guard canAutoScroll else { return }
+        guard canAutoScroll, !limitReached else { return }
         showAutoScrollZone.toggle()
     }
 
     func requestAutoScrollPermission() {
-        guard canAutoScroll, ready, edit == nil, !done else { return }
+        guard canAutoScroll, ready, edit == nil, !done, !limitReached else { return }
         if PostEventAccess.preflight() {
             hasAutoScrollAccess = true
             pausedForPermission = false
@@ -1995,15 +2057,12 @@ final class ScrollCapture: ObservableObject {
                                     let elapsed = max(0.001, Double(time.uptimeNanoseconds - tracked.time.uptimeNanoseconds) / 1e9)
                                     let speed = Double(abs(progress.position - tracked.position)) / elapsed
                                     let extent = progress.axis.horizontal ? frame.width : frame.height
-                                    feed.setBridgeEnabled(Self.shouldBufferBridge(tracking: .aligned, speed: speed, extent: extent))
                                     // 自动滚动由速度区平滑驱动，同样不等待。
                                     feed.rest(until: time + (autoScrolling ? 0 : Self.pause(extent: extent, speed: speed, before: tracked.speed)))
                                     tracked = (time, progress.position, speed)
                                 case .hold:
-                                    feed.setBridgeEnabled(true)
                                     feed.rest(until: time + Self.lostCooldown)
                                 case .lost(let direction):
-                                    feed.setBridgeEnabled(true)
                                     recordLost(direction)
                                     feed.rest(until: time + Self.lostCooldown)
                                 }
@@ -2072,7 +2131,7 @@ final class ScrollCapture: ObservableObject {
         if !matchFailed { matchFailed = true }
     }
     @discardableResult
-    private func update(_ mosaic: ScrollMosaic) async throws -> ScrollMosaic.Progress {
+    func update(_ mosaic: ScrollMosaic) async throws -> ScrollMosaic.Progress {
         let progress = await mosaic.progress
         if axis != progress.axis {
             if axis.horizontal != progress.axis.horizontal, let frame = placePreview?(progress.axis.horizontal) {
@@ -2082,7 +2141,7 @@ final class ScrollCapture: ObservableObject {
             axis = progress.axis
         }
         if canUndo != progress.canUndo { canUndo = progress.canUndo }
-        if let old = previewed?.progress, old.position != progress.position, notice != nil,
+        if !limitReached, let old = previewed?.progress, old.position != progress.position, notice != nil,
             noticed.duration(to: .now) > .seconds(1) { notice = nil }
         // 预览最多每秒刷新约 10 次，把时间留给取帧。画面停下后仍会补上最后一次。
         let stale = previewed.map { $0.progress != progress } ?? true
@@ -2095,7 +2154,7 @@ final class ScrollCapture: ObservableObject {
             previewStale = false
             ready = true
             // 长度与预览同步刷新，避免每帧都重画控制条。
-            let label = "\(progress.length) px"
+            let label = limitReached ? tr("已停止，请完成") : "\(progress.length) px"
             if status != label { status = label }
         }
         return progress

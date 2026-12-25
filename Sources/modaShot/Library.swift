@@ -361,6 +361,7 @@ final class PreviewCard: NSObject, ObservableObject {
     private(set) var panel: NSPanel?
     private var timer: Task<Void, Never>?
     private var feedback: Task<Void, Never>?
+    private let dragFileCache = DragFileCache()
     var onClose: (() -> Void)?
 
     init(_ entry: Recent, image: CGImage, settings: ScreenshotSettings) {
@@ -401,12 +402,16 @@ final class PreviewCard: NSObject, ObservableObject {
 
     private final class DragFileCache: @unchecked Sendable {
         private let lock = NSLock()
-        private var url: URL?
-        func resolve(_ create: () throws -> URL) throws -> URL {
+        private var cached: (directory: URL, url: URL)?
+        func resolve(in directory: URL, _ create: () throws -> URL) throws -> URL {
             try lock.withLock {
-                if let url, FileManager.default.fileExists(atPath: url.path) { return url }
+                if let cached, cached.directory == directory,
+                    FileManager.default.fileExists(atPath: cached.url.path)
+                {
+                    return cached.url
+                }
                 let created = try create()
-                url = created
+                cached = (directory, created)
                 return created
             }
         }
@@ -419,9 +424,9 @@ final class PreviewCard: NSObject, ObservableObject {
         provider.suggestedName = name
         let image = image
         let scale = saveScale
-        let cache = DragFileCache()
+        let cache = dragFileCache
         let resolveFile: @Sendable () throws -> URL = {
-            try cache.resolve {
+            try cache.resolve(in: targetDirectory) {
                 try ImageActions.transferFile(Artwork(image), name: name, in: targetDirectory, scale: scale)
             }
         }

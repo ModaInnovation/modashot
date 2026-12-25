@@ -518,8 +518,16 @@ struct Artwork {
         ?? CGColorSpace(name: CGColorSpace.sRGB)
         ?? CGColorSpaceCreateDeviceRGB()
 
+    static func isLinearRGB(_ space: CGColorSpace) -> Bool {
+        guard let name = space.name else { return false }
+        return name == CGColorSpace.linearSRGB
+            || name == CGColorSpace.linearDisplayP3
+            || name == CGColorSpace.genericRGBLinear
+    }
+
     static func outputColorSpace(for space: CGColorSpace?) -> CGColorSpace {
-        guard let space, space.model == .rgb, space.supportsOutput, !CGColorSpaceUsesExtendedRange(space) else {
+        guard let space, space.model == .rgb, space.supportsOutput,
+            !CGColorSpaceUsesExtendedRange(space), !isLinearRGB(space) else {
             return defaultColorSpace
         }
         return space
