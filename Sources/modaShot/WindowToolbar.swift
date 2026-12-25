@@ -216,7 +216,12 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             }
             codeItem.state = studio.settings.ocrCodeMode ? .on : .off
             menu.addItem(codeItem)
-            menu.addItem(MenuAction(tr("遮挡手机号与邮箱"), "eye.slash") { editor.scan(redact: true) })
+            let secretItem = MenuAction(tr("自动遮挡密钥"), "lock.shield") { editor.scanSecrets() }
+            secretItem.isEnabled = !editor.busy
+            menu.addItem(secretItem)
+            let contactItem = MenuAction(tr("遮挡手机号与邮箱"), "eye.slash") { editor.scan(redact: true) }
+            contactItem.isEnabled = !editor.busy
+            menu.addItem(contactItem)
             menu.addItem(.separator())
             if let recentID, studio.recall.id == recentID {
                 menu.addItem(MenuAction(tr("调整截图范围"), "crop") {

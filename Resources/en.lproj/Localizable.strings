@@ -787,3 +787,7 @@
 "找不到指定的图片文件。" = "The specified image file could not be found.";
 "指定路径不是有效的图片文件。" = "The specified path is not a regular image file.";
 "无法读取该图片文件。" = "The specified file is not a readable image.";
+"自动遮挡密钥" = "Auto-Redact Secrets";
+"未识别到密钥或敏感令牌" = "No secrets or sensitive tokens were found";
+"已遮挡 %ld 处敏感内容，请核对结果" = "Redacted %ld sensitive items. Check the result.";
+"重做" = "Redo";

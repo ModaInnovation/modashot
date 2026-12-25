@@ -94,8 +94,26 @@ final class MenuAction: NSMenuItem {
     @objc private func run() { block() }
 }
 
+private func studioDisplayReconfigurationCallback(
+    _ display: CGDirectDisplayID,
+    _ flags: CGDisplayChangeSummaryFlags,
+    _ userInfo: UnsafeMutableRawPointer?
+) {
+    guard Studio.isRelevantDisplayReconfiguration(flags), let userInfo else { return }
+    let studio = Unmanaged<Studio>.fromOpaque(userInfo).takeUnretainedValue()
+    Task { @MainActor [weak studio] in
+        studio?.handleDisplayReconfiguration(displayID: display, flags: flags)
+    }
+}
+
 @MainActor
 final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+    struct ScreenSnapshot: Equatable, Sendable {
+        let displayID: CGDirectDisplayID
+        let frame: CGRect
+        let scale: CGFloat
+        var layoutKey: String { "\(displayID) \(frame) \(scale)" }
+    }
     static let shared = Studio()
     let settings: ScreenshotSettings
     let recall: CaptureRecall
@@ -136,6 +154,9 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private(set) var previews: [PreviewCard] = []
     private(set) var pins: [PinnedImage] = []
     private(set) var clipPreview: RecordingPreview?
+    private var activeScroll: (session: ScrollCapture, displayID: CGDirectDisplayID?)?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var displayCallbackRegistered = false
     var transferring: [UUID: URL] = [:]
     var preview: PreviewCard? { previews.last }
     private var lastRegion: (CGDirectDisplayID, CGRect)?
@@ -172,6 +193,18 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     func setWindowsForTest(_ testWindows: [MainWindow]) {
         windows = testWindows
+    }
+    var hasActiveSelection: Bool { selection != nil }
+    var hasActiveScroll: Bool { activeScroll != nil }
+    var hasActiveLoading: Bool { loading != nil }
+    func setSelectionForTest(_ value: SelectionSession?) {
+        selection = value
+    }
+    func setLoadingForTest(_ task: Task<Void, Never>?) {
+        loading = task
+    }
+    func setActiveScrollForTest(_ session: ScrollCapture?, displayID: CGDirectDisplayID? = nil) {
+        activeScroll = session.map { ($0, displayID) }
     }
     private var savingScreenshots = 0
     private var openRequests = Set<UUID>()
@@ -259,6 +292,25 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification,
             object: nil)
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        workspaceObservers = [
+            workspaceCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleSystemWillSleep() }
+            },
+            workspaceCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleSystemDidWake() }
+            },
+        ]
+        if CGDisplayRegisterReconfigurationCallback(
+            studioDisplayReconfigurationCallback, Unmanaged.passUnretained(self).toOpaque()
+        ) == .success {
+            displayCallbackRegistered = true
+        }
+        let currentSession = sessionURL
+        let tempRoot = FileManager.default.temporaryDirectory
+        Task.detached(priority: .utility) {
+            _ = Studio.sweepStaleTempFiles(in: tempRoot, currentSession: currentSession, protectedFiles: [], now: Date(), maxAge: 6 * 3600)
+        }
         ModaAppearancePreference.shared.applyToApplication()
         didFinishLaunching = true
         if !pendingOpenURLs.isEmpty {
@@ -554,7 +606,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     @discardableResult
     func showPin(_ image: CGImage, on screen: NSScreen, screenRect: CGRect? = nil) -> PinnedImage {
         let pin = PinnedImage(image: image)
-        pin.show(screen, screenRect: screenRect)
+        pin.show(screen, screenRect: screenRect, studio: self)
         return pin
     }
     func registerPin(_ pin: PinnedImage) {
@@ -1238,7 +1290,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }
         clipPreview?.close()
         if !settings.output.stack { closeCards() }
-        let card = RecordingPreview(entry: entry, clip: clip)
+        let card = RecordingPreview(entry: entry, clip: clip, studio: self)
         clipPreview = card
         card.onClose = { [weak self] in
             self?.clipPreview = nil
@@ -1491,6 +1543,14 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         return .terminateNow
     }
     func applicationWillTerminate(_ notification: Notification) {
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers { workspaceCenter.removeObserver(observer) }
+        workspaceObservers.removeAll()
+        if displayCallbackRegistered {
+            CGDisplayRemoveReconfigurationCallback(
+                studioDisplayReconfigurationCallback, Unmanaged.passUnretained(self).toOpaque())
+            displayCallbackRegistered = false
+        }
         keys.stop()
         _ = recordings.cleanExported(excluding: [])
         try? FileManager.default.removeItem(at: sessionURL)
@@ -1498,19 +1558,191 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
 }
 
 extension Studio {
-    static func currentScreenLayout() -> Set<String> {
-        Set(NSScreen.screens.map { "\($0.displayID ?? 0) \($0.frame) \($0.backingScaleFactor)" })
+    static func currentScreenSnapshots() -> [ScreenSnapshot] {
+        NSScreen.screens.map {
+            ScreenSnapshot(displayID: $0.displayID ?? 0, frame: $0.frame, scale: $0.backingScaleFactor)
+        }
     }
-    // 任何应用启动或退出都会改变程序坞大小，系统同样发这个通知。显示器没变时不能打断截图。
-    @objc func screensChanged() {
-        let layout = Self.currentScreenLayout()
-        guard layout != screenLayout else { return }
+    static func currentScreenLayout() -> Set<String> {
+        Set(currentScreenSnapshots().map(\.layoutKey))
+    }
+    nonisolated static func isRelevantDisplayReconfiguration(_ flags: CGDisplayChangeSummaryFlags) -> Bool {
+        if flags.contains(.beginConfigurationFlag) { return false }
+        let relevant: CGDisplayChangeSummaryFlags = [
+            .addFlag, .removeFlag, .disabledFlag, .enabledFlag,
+            .setModeFlag, .movedFlag, .desktopShapeChangedFlag, .mirrorFlag, .unMirrorFlag,
+        ]
+        return !flags.intersection(relevant).isEmpty
+    }
+    func convergeActiveScroll() {
+        guard let active = activeScroll else { return }
+        activeScroll = nil
+        active.session.cancelled = true
+        active.session.done = true
+        loading?.cancel()
+        loading = nil
+        restoreWindows()
+        failPendingIntent(CancellationError())
+    }
+    func convergeActiveSelection() {
+        if let picker = selection {
+            selection = nil
+            picker.abandon()
+        }
+        loading?.cancel()
+        loading = nil
+        endCountdown()
+        restoreWindows()
+        failPendingIntent(CancellationError())
+    }
+    @discardableResult
+    func convergeOrphanPins(activeScreens: [ScreenSnapshot]) -> Int {
+        let activeIDs = Set(activeScreens.map(\.displayID))
+        var closed = 0
+        for pin in Array(pins) {
+            let orphanedID = !activeScreens.isEmpty && (pin.displayID.map { !activeIDs.contains($0) } ?? false)
+            let offscreen = pin.panel.map { panel in
+                !activeScreens.isEmpty && !activeScreens.contains(where: { $0.frame.intersects(panel.frame) })
+            } ?? false
+            if pin.panel == nil || orphanedID || offscreen {
+                pin.close()
+                closed += 1
+            }
+        }
+        return closed
+    }
+    nonisolated static func sweepStaleTempFiles(
+        in tempRoot: URL,
+        currentSession: URL,
+        protectedFiles: Set<String>,
+        now: Date,
+        maxAge: TimeInterval
+    ) -> Int {
+        let fm = FileManager.default
+        let canonicalSession = RecordingStore.folderKey(currentSession)
+        let dirCutoff = now.addingTimeInterval(-maxAge)
+        let fileCutoff = now.addingTimeInterval(-min(maxAge, 3600))
+        var removed = 0
+        func lstatMode(_ url: URL) -> mode_t? {
+            var st = stat()
+            guard lstat(url.path, &st) == 0 else { return nil }
+            return st.st_mode & S_IFMT
+        }
+        func mtime(_ url: URL) -> Date? {
+            var st = stat()
+            guard lstat(url.path, &st) == 0 else { return nil }
+            return Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000)
+        }
+        if let items = try? fm.contentsOfDirectory(at: tempRoot, includingPropertiesForKeys: nil) {
+            for item in items {
+                let name = item.lastPathComponent
+                guard name.hasPrefix("modaShot-"),
+                      UUID(uuidString: String(name.dropFirst("modaShot-".count))) != nil,
+                      lstatMode(item) == S_IFDIR,
+                      RecordingStore.folderKey(item) != canonicalSession,
+                      let modified = mtime(item), modified < dirCutoff
+                else { continue }
+                if (try? fm.removeItem(at: item)) != nil { removed += 1 }
+            }
+        }
+        if lstatMode(currentSession) == S_IFDIR,
+           let sessionItems = try? fm.contentsOfDirectory(at: currentSession, includingPropertiesForKeys: nil) {
+            for item in sessionItems {
+                guard item.lastPathComponent.hasPrefix(".modaShot-"),
+                      lstatMode(item) == S_IFREG,
+                      !protectedFiles.contains(RecordingStore.folderKey(item)),
+                      let modified = mtime(item), modified < fileCutoff
+                else { continue }
+                if (try? fm.removeItem(at: item)) != nil { removed += 1 }
+            }
+        }
+        return removed
+    }
+    @discardableResult
+    func cleanStaleTempFiles(
+        in tempRoot: URL = FileManager.default.temporaryDirectory,
+        currentSession: URL? = nil,
+        now: Date = Date(),
+        maxAge: TimeInterval = 6 * 3600
+    ) -> Int {
+        let protected = Set(transferring.values.map(RecordingStore.folderKey))
+        return Self.sweepStaleTempFiles(
+            in: tempRoot,
+            currentSession: currentSession ?? sessionURL,
+            protectedFiles: protected,
+            now: now,
+            maxAge: maxAge
+        )
+    }
+    func handleSystemWillSleep() {
+        diagnostics.info(category: "lifecycle", event: "system_will_sleep")
+        convergeActiveScroll()
+        if selection != nil || loading != nil || countdown != nil {
+            convergeActiveSelection()
+        }
+        recorder?.stop()
+        discarded.clear()
+        recall.clear()
+        displayCache.clear()
+        dismissScanNotice()
+    }
+    func handleSystemDidWake(
+        activeScreens: [ScreenSnapshot]? = nil,
+        tempRoot: URL = FileManager.default.temporaryDirectory,
+        now: Date = Date(),
+        staleTempAge: TimeInterval = 6 * 3600
+    ) {
+        diagnostics.info(category: "lifecycle", event: "system_did_wake")
+        displayCache.clear()
+        displayCache.warm(settings: settings)
+        let screens = activeScreens ?? Self.currentScreenSnapshots()
+        screenLayout = Set(screens.map(\.layoutKey))
+        _ = convergeOrphanPins(activeScreens: screens)
+        arrangePreviews()
+        _ = cleanStaleTempFiles(in: tempRoot, now: now, maxAge: staleTempAge)
+        recordings.refreshSize()
+        cleanRecordings()
+    }
+    func handleDisplayChange(
+        activeScreens: [ScreenSnapshot]? = nil,
+        removedDisplayIDs: Set<CGDirectDisplayID> = []
+    ) {
+        let screens = activeScreens ?? Self.currentScreenSnapshots()
+        let layout = Set(screens.map(\.layoutKey))
+        let previousIDs = Set(screenLayout.compactMap { $0.split(separator: " ", maxSplits: 1).first.flatMap { UInt32($0) } })
+        let currentIDs = Set(screens.map(\.displayID))
+        let disconnected = removedDisplayIDs.union(previousIDs.subtracting(currentIDs))
+        guard layout != screenLayout || !disconnected.isEmpty else { return }
         screenLayout = layout
         displayCache.clear()
         displayCache.warm(settings: settings)
-        if selection != nil { cancelCapture() }
+        if selection != nil || countdown != nil || (loading != nil && activeScroll == nil) {
+            convergeActiveSelection()
+        }
+        if let active = activeScroll,
+           disconnected.isEmpty || active.displayID == nil || disconnected.contains(active.displayID!) {
+            convergeActiveScroll()
+        }
+        if let rec = recorder, let recDisplay = rec.targetDisplayID, disconnected.contains(recDisplay) {
+            rec.stop()
+        }
+        _ = convergeOrphanPins(activeScreens: screens)
         discarded.clear()
         dismissScanNotice()
+        arrangePreviews()
+    }
+    func handleDisplayReconfiguration(
+        displayID: CGDirectDisplayID,
+        flags: CGDisplayChangeSummaryFlags,
+        activeScreens: [ScreenSnapshot]? = nil
+    ) {
+        guard Self.isRelevantDisplayReconfiguration(flags) else { return }
+        let removed: Set<CGDirectDisplayID> = (flags.contains(.removeFlag) || flags.contains(.disabledFlag)) ? [displayID] : []
+        handleDisplayChange(activeScreens: activeScreens, removedDisplayIDs: removed)
+    }
+    // 任何应用启动或退出都会改变程序坞大小，系统同样发这个通知。显示器没变时不能打断截图。
+    @objc func screensChanged() {
+        handleDisplayChange()
     }
     func begin(_ mode: Mode, scope: Scope = .area, shortcut: Shortcut? = nil, scroll: ScrollAxis? = nil) {
         let plan = settings.plan(shortcut)
@@ -1887,6 +2119,8 @@ extension Studio {
                         shot.action = shot.action.landingInPreview
                         let session = scrolling ?? ScrollCapture(axis)
                         scrolling = session
+                        activeScroll = (session, screen.displayID)
+                        defer { if activeScroll?.session === session { activeScroll = nil } }
                         image = try await session.run(
                             source: source, screen: screen, hideDesktopIcons: shot.hideDesktopIcons, keys: keys)
                     } else {

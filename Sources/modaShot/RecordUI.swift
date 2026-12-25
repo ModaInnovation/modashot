@@ -160,6 +160,7 @@ final class Recorder: ObservableObject {
     private var confirmingCancel = false
     var confirmCancel: ((Double) -> Bool)?
     private let name: String
+    var targetDisplayID: CGDirectDisplayID? { activeSource?.displayID ?? source?.displayID ?? screen?.displayID }
     var changing: Bool { state != .recording && state != .paused }
     var elapsed: TimeInterval {
         state == .recording && started > 0 ? previous + ProcessInfo.processInfo.systemUptime - started : seconds
@@ -413,13 +414,18 @@ final class Recorder: ObservableObject {
         return alert.runModal() == .alertFirstButtonReturn
     }
     private func endSegment(pausing: Bool, external: Error? = nil) {
-        guard let current else { return }
+        guard let current else {
+            if !pausing { finish(error: external) }
+            return
+        }
         deviceCheck?.cancel()
         deviceCheck = nil
         timer?.invalidate()
         timer = nil
-        seconds = previous + ProcessInfo.processInfo.systemUptime - started
-        previous = seconds
+        if started > 0 {
+            seconds = previous + ProcessInfo.processInfo.systemUptime - started
+            previous = seconds
+        }
         state = pausing ? .pausing : .finishing
         Task {
             do {
