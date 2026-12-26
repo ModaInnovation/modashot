@@ -534,6 +534,68 @@ struct P0FreezeLifecycleTests {
             try #require(source.window === expected && source.windowFrame?.scale == scale && source.windowFrame?.shadow == true)
             #expect(try await source.screenshot(shadow: true) === image)
         }
+        // 同一 ID 的新旧范围都覆盖光标，倒计时使用实时列表，切回冻结应回到首帧。
+        let overlap = cached.frame.intersection(small.frame)
+        try #require(!overlap.isEmpty)
+        let trigger = DisplayCaptureCache.WindowSnapshot(content, current: [
+            .init(id: id, owner: owner, frame: cached.frame, layer: cached.windowLayer, isOnScreen: true)
+        ])
+        let pixels = try makeImage(width: 376, height: 216)
+        for scope in [Scope.window, .area] {
+            for returnToFreeze in [false, true] {
+                var completed = [SelectionSession.Outcome]()
+                // 隐藏夹具模拟外部文档，允许区域模式吸附。
+                let picker = SelectionSession(mode: .shot, scope: scope, settings: settings, ownPID: -1) {
+                    _, result in completed.append(result)
+                }
+                var requests = [CGRect]()
+                picker.captureWindow = { window, shot, _, _ in
+                    requests.append(window.frame)
+                    return FrozenWindow(id: id, owner: owner, bounds: window.frame, scale: 1,
+                        shadow: shot.windowShadow, task: Task { pixels })
+                }
+                picker.attach(content, snapshot: trigger)
+                defer { picker.abandon() }
+                for item in content.displays { picker.setFrame(first, for: item.displayID) }
+                let view = SelectionView(session: picker, display: display, screen: screen)
+                picker.activate(view)
+                func local(_ bounds: CGRect) -> CGRect {
+                    picker.viewRect(for: bounds, on: screen, display: display, in: view)
+                }
+                let point = local(overlap).center
+                view.mouseMoved(with: try view.mouse(.mouseMoved, point))
+                picker.replaceWindows([small])
+                func check(_ expected: SCWindow) {
+                    #expect((scope == .window ? view.hovered : view.snappedWindow) === expected)
+                    #expect((scope == .window ? view.selection : view.snappedRect) == local(expected.frame))
+                    #expect(picker.externalWindow(in: local(overlap), on: display) === expected)
+                }
+                check(cached)
+                picker.delay = 1
+                check(small)
+                if returnToFreeze {
+                    picker.delay = 0
+                    check(cached)
+                }
+                view.mouseDown(with: try view.mouse(.leftMouseDown, point))
+                if scope == .area {
+                    view.mouseUp(with: try view.mouse(.leftMouseUp, point))
+                    picker.confirm()
+                }
+                let source = try #require(completed.first?.source)
+                let expected = returnToFreeze ? cached : small
+                #expect(completed.count == 1 && source.displayID == display.displayID)
+                #expect(source.frozen?.image === (returnToFreeze ? first.image : nil))
+                if scope == .window {
+                    #expect(source.window === expected && requests == [cached.frame])
+                    if returnToFreeze { #expect(try await source.screenshot(shadow: true) === pixels) }
+                    else { #expect(source.windowFrame == nil) }
+                } else {
+                    #expect(picker.clickedWindow === expected && source.region == local(expected.frame).integral)
+                    #expect(requests.isEmpty && picker.shot.targetPID == owner)
+                }
+            }
+        }
     }
 
     @Test("冻结时按触发范围遮挡下层，覆盖预热漏窗、放大和缩小", arguments: [nil, 10, 12, 13, 360] as [Int?])
@@ -608,7 +670,9 @@ struct P0FreezeLifecycleTests {
             #expect(reused === content && snapshot.order == current.map(\.id))
             var requests: [CGWindowID] = []
             var results: [SelectionSession.Outcome] = []
-            let picker = SelectionSession(mode: .shot, scope: scope, settings: settings) { _, outcome in results.append(outcome) }
+            let picker = SelectionSession(mode: .shot, scope: scope, settings: settings, ownPID: -1) {
+                _, outcome in results.append(outcome)
+            }
             picker.captureWindow = { window, shot, _, _ in
                 requests.append(window.windowID)
                 let image = window.windowID == back.windowID ? backImage : frontImage
@@ -633,6 +697,9 @@ struct P0FreezeLifecycleTests {
                 #expect(view.hovered == nil && requests.isEmpty)
             }
             #expect(view.selection.size == size && picker.window(at: exposed) === back)
+            let box = CGRect(x: local.x - 2, y: local.y - 2, width: 4, height: 4)
+            let focus = timing == .afterClick ? nil : expected
+            #expect(picker.externalWindow(in: box, on: display) === focus)
             if toggleDelay {
                 picker.delay = 1
                 view.mouseMoved(with: try view.mouse(.mouseMoved, local))

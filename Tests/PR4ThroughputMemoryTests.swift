@@ -24,9 +24,6 @@ struct PR4ThroughputMemoryTests {
         let duration = try await AVURLAsset(url: movie).load(.duration).seconds
         #expect(duration > 1)
 
-        let previous = MediaExport.gifPaletteMode
-        defer { MediaExport.gifPaletteMode = previous }
-
         let baselineURL = folder.appendingPathComponent("baseline.gif")
         let baselineStarted = ContinuousClock.now
         try await writeLegacyGIF(movie: movie, fps: 12, duration: duration, to: baselineURL)
@@ -34,16 +31,18 @@ struct PR4ThroughputMemoryTests {
         try MediaExport.validateGIF(baselineURL)
         let baselineBytes = try ExportSize.bytes(baselineURL)
 
-        MediaExport.gifPaletteMode = .local
         let localURL = folder.appendingPathComponent("local.gif")
-        try await MediaExport.export(clip, from: 0, to: duration, url: localURL) { _ in }
+        try await MediaExport.$gifPaletteMode.withValue(.local) {
+            try await MediaExport.export(clip, from: 0, to: duration, url: localURL) { _ in }
+        }
         try MediaExport.validateGIF(localURL)
         let localBytes = try ExportSize.bytes(localURL)
 
-        MediaExport.gifPaletteMode = .automatic
         let optimizedURL = folder.appendingPathComponent("optimized.gif")
         let optimizedStarted = ContinuousClock.now
-        try await MediaExport.export(clip, from: 0, to: duration, url: optimizedURL) { _ in }
+        try await MediaExport.$gifPaletteMode.withValue(.automatic) {
+            try await MediaExport.export(clip, from: 0, to: duration, url: optimizedURL) { _ in }
+        }
         let optimizedElapsed = optimizedStarted.duration(to: .now)
         try MediaExport.validateGIF(optimizedURL)
         let optimizedFrames = try gifFrameCount(optimizedURL)
@@ -58,6 +57,60 @@ struct PR4ThroughputMemoryTests {
             局部调色板 \(localBytes) B  优化后 \(optimizedBytes) B / \(optimizedElapsed)
             """
         )
+    }
+
+    @Test("低帧率和变帧率调色板采样沿用最近的有效帧，导出保留颜色和时长")
+    func gifSparsePalette() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let colors = [
+            CGColor(red: 1, green: 0, blue: 0, alpha: 1), CGColor(red: 0, green: 1, blue: 0, alpha: 1),
+            CGColor(red: 0, green: 0, blue: 1, alpha: 1),
+        ]
+        // 时间以输出帧为单位。步长 3 时第 1、2 帧先后到达，第 3 帧必须采到蓝色。
+        for (count, ticks, step) in [(10, Array(0..<10), 1), (20, [0, 5, 10, 15], 2), (30, [0, 1, 2, 7, 24, 28], 3)] {
+            let url = folder.appendingPathComponent("\(count).mp4")
+            let gif = folder.appendingPathComponent("\(count).gif")
+            let fps = 10
+            let duration = Double(count) / Double(fps)
+            let sourceFrames = (0..<count).map { index in ticks.lastIndex { $0 <= index } ?? 0 }
+            let expected = sourceFrames.map { $0 % colors.count }
+            try await writeSampleMovie(to: url, fps: fps, frames: count, size: CGSize(width: 96, height: 64),
+                ticks: ticks, colors: colors)
+            let asset = AVURLAsset(url: url)
+            let range = CMTimeRange(start: .zero, duration: CMTime(value: CMTimeValue(count), timescale: 10))
+            var indices = [Int]()
+            var samples = [Int]()
+            var previous: CGImage?
+            try await MediaExport.forEachGIFFrame(asset: asset, range: range, fps: fps, count: count, scale: 1,
+                sampleStep: step) { index, image, _ in
+                if let last = indices.last, sourceFrames[last] == sourceFrames[index] {
+                    #expect(image === previous)
+                }
+                previous = image
+                indices.append(index)
+                samples.append(try primaryChannel(image))
+            }
+            #expect(indices == (0..<count).filter { $0 % step == 0 || $0 == count - 1 })
+            #expect(samples == indices.map { expected[$0] })
+            let clip = Clip(files: [url], mode: .gif, fps: fps, name: "色块")
+            try await MediaExport.$gifPaletteMode.withValue(step == 3 ? .global : .automatic) {
+                try await MediaExport.export(clip, from: 0, to: duration, url: gif) { _ in }
+            }
+            let source = try #require(CGImageSourceCreateWithURL(gif as CFURL, nil))
+            var decoded = [Int]()
+            var seconds = 0.0
+            for index in 0..<CGImageSourceGetCount(source) {
+                let frame = try #require(CGImageSourceCreateImageAtIndex(source, index, nil))
+                decoded.append(try primaryChannel(frame))
+                let info = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
+                let props = info?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+                seconds += try #require(props?[kCGImagePropertyGIFDelayTime] as? Double)
+            }
+            #expect(decoded == expected)
+            #expect(abs(seconds - duration) < 0.001)
+        }
     }
 
     @Test("History first-pass OCR stays within concurrency, skips indexed text, and leaves no residue after cancel")
@@ -242,7 +295,18 @@ private func gifFrameCount(_ url: URL) throws -> Int {
     return CGImageSourceGetCount(source)
 }
 
-private func writeSampleMovie(to url: URL, fps: Int, frames: Int, size: CGSize) async throws {
+private func primaryChannel(_ image: CGImage) throws -> Int {
+    let bitmap = NSBitmapImageRep(cgImage: image)
+    let color = try #require(bitmap.colorAt(x: image.width / 2, y: image.height / 2)?.usingColorSpace(.sRGB))
+    let channels = [color.redComponent, color.greenComponent, color.blueComponent]
+    // H.264 和显示器色彩转换会改变分量值，检查主色及其与次强分量的差距。
+    let index = try #require(channels.firstIndex(where: { $0 > 0.75 }))
+    #expect(channels[index] - channels.sorted()[1] > 0.25)
+    return index
+}
+
+private func writeSampleMovie(to url: URL, fps: Int, frames: Int, size: CGSize,
+    ticks: [Int]? = nil, colors: [CGColor] = []) async throws {
     let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
     let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
         AVVideoCodecKey: AVVideoCodecType.h264,
@@ -261,7 +325,7 @@ private func writeSampleMovie(to url: URL, fps: Int, frames: Int, size: CGSize) 
     writer.add(input)
     guard writer.startWriting() else { throw writer.error ?? ShotError("无法创建样片。") }
     writer.startSession(atSourceTime: .zero)
-    for index in 0..<frames {
+    for (index, tick) in (ticks ?? Array(0..<frames)).enumerated() {
         while !input.isReadyForMoreMediaData {
             try await Task.sleep(for: .milliseconds(4))
         }
@@ -287,9 +351,13 @@ private func writeSampleMovie(to url: URL, fps: Int, frames: Int, size: CGSize) 
             context?.fill(CGRect(x: 24 + index * 6, y: 180, width: 160, height: 56))
             context?.setFillColor(CGColor(red: 0.18, green: 0.18, blue: 0.2, alpha: 1))
             context?.fill(CGRect(x: 24, y: 260, width: 280, height: 18))
+            if !colors.isEmpty {
+                context?.setFillColor(colors[index % colors.count])
+                context?.fill(CGRect(origin: .zero, size: size))
+            }
         }
         CVPixelBufferUnlockBaseAddress(pixel, [])
-        let time = CMTime(value: CMTimeValue(index), timescale: CMTimeScale(fps))
+        let time = CMTime(value: CMTimeValue(tick), timescale: CMTimeScale(fps))
         guard adaptor.append(pixel, withPresentationTime: time) else {
             throw writer.error ?? ShotError("无法写入样片帧。")
         }

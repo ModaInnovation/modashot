@@ -8,6 +8,49 @@ import Vision
 
 @Suite("OCR performance and mapping", .serialized)
 struct OCRPerfTests {
+    @Test("弱图像缓存有容量上限，释放原图后通过后续访问逐步清理结果")
+    func boundedImageCache() throws {
+        final class Value {}
+        let cache = WeakImageCache<Value>(capacity: 3)
+        var images = try (0..<4).map { _ in try #require(Artwork.bitmap(32, 32)?.makeImage()) }
+        weak let releasedImage = images[1]
+        for image in images { cache.update(for: image) { _ in Value() } }
+        #expect(cache.value(for: images[0]) == nil)
+        weak let releasedValue = cache.value(for: images[1])
+        #expect(releasedValue != nil)
+        let kept = images[3]
+        let expected = try #require(cache.value(for: kept))
+        images.removeAll()
+        #expect(releasedImage == nil)
+        for _ in 0..<3 { #expect(cache.value(for: kept) === expected) }
+        #expect(releasedValue == nil)
+    }
+
+    @Test("并发读取和更新按图像隔离，普通与代码识别分别命中")
+    func independentRecognitionModes() async throws {
+        let images = try (0..<50).map { _ in try #require(Artwork.bitmap(32, 32)?.makeImage()) }
+        let cache = WeakImageCache<Int>(capacity: images.count)
+        DispatchQueue.concurrentPerform(iterations: 3) { _ in
+            for index in images.indices {
+                cache.update(for: images[index]) { ($0 ?? index) + 1 }
+                #expect(cache.value(for: images[index]) != nil)
+            }
+        }
+        for index in images.indices { #expect(cache.value(for: images[index]) == index + 3) }
+
+        let image = try Self.renderTextImage(width: 720, height: 180, text: "MODES-42",
+            at: CGPoint(x: 24, y: 64), fontSize: 40)
+        let calls = Mutex(0)
+        try await TextScan.$debugPerformHook.withValue({ _ in calls.withLock { $0 += 1 } }) {
+            async let plain = TextScan.content(image, qr: false)
+            async let code = TextScan.content(image, qr: false, codeMode: true)
+            let first = try await (plain, code)
+            #expect(try await TextScan.content(image, qr: false) == first.0)
+            #expect(try await TextScan.content(image, qr: false, codeMode: true) == first.1)
+        }
+        #expect(calls.withLock { $0 } == 2)
+    }
+
     @Test("Recognition size caps Retina/4K/5K screenshots and preserves long-image text width")
     func recognitionSizeCapsOversizedCaptures() {
         #expect(TextScan.recognitionSize(width: 1920, height: 1080) == (1920, 1080))

@@ -453,7 +453,7 @@ final class SelectionSession: ObservableObject {
     }
     @Published var delay = 0 {
         didSet {
-            clearWindowFrames()
+            // 倒计时时只使用实时画面，切回冻结仍可消费原来的独窗首帧。
             refreshFrames()
         }
     }
@@ -662,6 +662,7 @@ final class SelectionSession: ObservableObject {
     private let freezeScreen: Bool
     private var frames: [CGDirectDisplayID: FrozenFrame] = [:]
     private var triggerDisplays: [SCDisplay]
+    private var displays: [SCDisplay] { freezes ? triggerDisplays : (content?.displays ?? []) }
     private lazy var windowLayout: [CGDirectDisplayID: WindowDisplay] = {
         Dictionary(uniqueKeysWithValues: triggerDisplays.map { display in
             let scale = CGFloat(SCContentFilter(display: display, excludingWindows: []).pointPixelScale)
@@ -719,6 +720,7 @@ final class SelectionSession: ObservableObject {
     private var panels: [SelectionPanel] = []
     private var content: SCShareableContent?
     private var windows: [SCWindow]?
+    fileprivate let ownPID: pid_t
     // 按下快捷键时的窗口次序。占位遮罩出现后再取列表时，要排除这些遮罩窗。
     private var order: [CGWindowID]?
     fileprivate typealias WindowTarget = DisplayCaptureCache.WindowTarget
@@ -761,9 +763,11 @@ final class SelectionSession: ObservableObject {
         mode: Mode, scope: Scope, content: SCShareableContent? = nil, settings: ScreenshotSettings,
         quickCommand: SelectionCommand? = nil, multiArea: Bool = false, allowsRecording: Bool = true,
         plan: CapturePlan? = nil, windowOrder: [CGWindowID]? = nil,
+        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
         completion: @escaping (SelectionSession, Outcome) -> Void
     ) {
         self.mode = mode
+        self.ownPID = ownPID
         self.settings = settings
         self.quickCommand = quickCommand
         self.allowsRecording = allowsRecording
@@ -989,7 +993,7 @@ final class SelectionSession: ObservableObject {
         let cursor = shot.includeCursor
         var jobs: [DisplayFreezeJob] = []
         var pointerDisplayID: CGDirectDisplayID?
-        for display in content?.displays ?? [] where frames[display.displayID] == nil {
+        for display in displays where frames[display.displayID] == nil {
             guard let screen = NSScreen.screens.first(where: { $0.displayID == display.displayID }) else { continue }
             let source = CaptureSource(filter: displayFilter(display), region: nil, displayID: display.displayID)
             jobs.append(DisplayFreezeJob(id: display.displayID, size: screen.frame.size) {
@@ -1104,7 +1108,7 @@ final class SelectionSession: ObservableObject {
         }
         redraw()
         // 倒计时或录制切换会在实时列表和冻结快照间切换，不能沿用另一幅画面的悬停对象。
-        if !suppressWindowFrameRefresh, scope == .window {
+        if !suppressWindowFrameRefresh, scope == .window || scope == .area {
             active?.updateHover(replacingWindow: true)
         }
         guard freezes else { return }
@@ -1125,8 +1129,7 @@ final class SelectionSession: ObservableObject {
     private func redraw() {
         for panel in panels {
             guard let view = panel.selectionView else { continue }
-            let display = content?.displays.first { $0.displayID == view.display.displayID }
-            panel.installPreview(display.flatMap { frame(for: $0) })
+            panel.installPreview(frame(for: view.display))
             view.needsDisplay = true
         }
         inlineEditor?.canvas?.refreshCapture()
@@ -1162,12 +1165,12 @@ final class SelectionSession: ObservableObject {
         }
     }
     private func installSelectionViews() {
-        guard let content, !closed else { return }
+        guard content != nil, !closed else { return }
         if panels.isEmpty { buildPlaceholderPanels() }
         var kept: [SelectionPanel] = []
         for panel in panels {
             guard let screen = panel.hostScreen ?? panel.selectionView?.screen,
-                let display = content.displays.first(where: { $0.displayID == screen.displayID })
+                let display = displays.first(where: { $0.displayID == screen.displayID })
             else {
                 panel.orderOut(nil)
                 panel.contentView = nil
@@ -1266,10 +1269,9 @@ final class SelectionSession: ObservableObject {
         if freezes, let frozenTargets {
             return frozenTargets.first { $0.frame.contains(point) }
         }
-        if windows == nil, let content { windows = Self.orderedWindows(content, order: order) }
-        let hit = windows?.first { window in
+        let hit = liveWindows.first { window in
             let selectable = (mode == .shot && shot.scroll == nil) || (window.windowLayer == 0
-                && window.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier)
+                && window.owningApplication?.processID != ownPID)
             return selectable && window.frame.contains(point)
         }
         return hit.map(WindowTarget.init)
@@ -1281,12 +1283,21 @@ final class SelectionSession: ObservableObject {
     func window(at point: CGPoint) -> SCWindow? {
         verifiedWindow(target(at: point))
     }
-    func externalWindow(in box: CGRect, on display: SCDisplay) -> SCWindow? {
+    private var liveWindows: [SCWindow] {
         if windows == nil, let content { windows = Self.orderedWindows(content, order: order) }
-        guard let windows else { return nil }
-        let ownPID = ProcessInfo.processInfo.processIdentifier
+        return windows ?? []
+    }
+    func externalWindow(in box: CGRect, on display: SCDisplay) -> SCWindow? {
         let global = box.offsetBy(dx: display.frame.minX, dy: display.frame.minY)
-        let external = windows.filter {
+        let candidates: [SCWindow]
+        if freezes, let frozenTargets {
+            // 区域截图的应用归属和焦点也应来自冻结画面，未验证的遮挡不能穿透。
+            if let hit = target(at: global.center), unverified[hit.id] != nil { return nil }
+            candidates = frozenTargets.compactMap { verifiedWindow($0) }
+        } else {
+            candidates = liveWindows
+        }
+        let external = candidates.filter {
             $0.windowLayer == 0 && $0.owningApplication?.processID != ownPID
         }
         if let hit = external.first(where: { $0.frame.contains(global.center) }) { return hit }
@@ -1303,7 +1314,7 @@ final class SelectionSession: ObservableObject {
     // 先还原到同一 SCDisplay 坐标系，不能把翻转视图局部点当成全局点。
     fileprivate func target(atNSPoint point: CGPoint) -> WindowTarget? {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }),
-            let display = content?.displays.first(where: { $0.displayID == screen.displayID })
+            let display = displays.first(where: { $0.displayID == screen.displayID })
         else { return nil }
         let coordinates = SelectionCoordinates(screen: screen.frame, display: display.frame)
         return target(at: coordinates.capturePoint(point))
@@ -1769,9 +1780,8 @@ final class SelectionView: NSView {
             return
         }
         let next = session.window(atNSPoint: session.cocoaPoint(for: cursorPoint, in: self))
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let candidate = next.flatMap { $0.owningApplication?.processID == ownPID ? nil : $0 }
-        guard candidate?.windowID != snappedWindow?.windowID else { return }
+        let candidate = next.flatMap { $0.owningApplication?.processID == session.ownPID ? nil : $0 }
+        guard candidate !== snappedWindow else { return }
         snappedWindow = candidate
         if let candidate {
             snappedRect = session.viewRect(for: candidate.frame, on: screen, display: display, in: self).intersection(bounds)

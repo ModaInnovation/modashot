@@ -80,86 +80,37 @@ enum LiveTextAnalyzer {
         return configuration
     }
 
+    private struct Entry {
+        let analysis: ImageAnalysis
+        let preparedSize: CGSize
+    }
+
+    // VisionKit 的分析结果会持有输入位图。限制驻留份数，并让弱键始终指向独立的原图。
+    private static let cache = WeakImageCache<Entry>(capacity: 4)
+    @TaskLocal static var debugAnalysis: (@Sendable (_ size: CGSize, _ cacheHit: Bool) -> Void)?
+
     static func preparedImage(_ image: CGImage) throws -> CGImage {
-        try TextScan.preparedImage(image)
+        try TextScan.preparedImage(image, copyOriginal: true)
     }
 
     static func analyze(_ image: CGImage, analyzer: ImageAnalyzer) async throws -> ImageAnalysis {
         try Task.checkCancellation()
-        if let cached = LiveTextAnalysisCache.shared.entry(for: image) {
-            debugRecordCacheHit(preparedSize: cached.preparedSize)
+        if let cached = cache.value(for: image) {
+            debugAnalysis?(cached.preparedSize, true)
             return cached.analysis
         }
         let prepared = try preparedImage(image)
-        debugRecordAnalysisInput(prepared)
+        let size = CGSize(width: prepared.width, height: prepared.height)
         try Task.checkCancellation()
+        debugAnalysis?(size, false)
         let analysis = try await analyzer.analyze(prepared, orientation: .up, configuration: configuration)
         try Task.checkCancellation()
-        LiveTextAnalysisCache.shared.store(
-            analysis, preparedSize: (prepared.width, prepared.height), for: image)
+        cache.update(for: image) { _ in Entry(analysis: analysis, preparedSize: size) }
         return analysis
     }
 
     static func debugHasCachedAnalysis(for image: CGImage) -> Bool {
-        LiveTextAnalysisCache.shared.entry(for: image) != nil
-    }
-
-    static func debugReset() {
-        debugLastAnalyzedSize = nil
-        debugAnalyzePassCount = 0
-        debugCacheHitCount = 0
-        debugAnalyzerCreateCount = 0
-    }
-
-    // 测试用来确认送入 VisionKit 的图像尺寸、缓存命中和 ImageAnalyzer 复用。
-    nonisolated(unsafe) static var debugLastAnalyzedSize: (width: Int, height: Int)?
-    nonisolated(unsafe) static var debugAnalyzePassCount = 0
-    nonisolated(unsafe) static var debugCacheHitCount = 0
-    nonisolated(unsafe) static var debugAnalyzerCreateCount = 0
-
-    private static func debugRecordCacheHit(preparedSize: (width: Int, height: Int)) {
-        debugCacheHitCount += 1
-        debugLastAnalyzedSize = preparedSize
-    }
-
-    private static func debugRecordAnalysisInput(_ prepared: CGImage) {
-        debugAnalyzePassCount += 1
-        debugLastAnalyzedSize = (prepared.width, prepared.height)
-    }
-}
-
-private final class LiveTextAnalysisCache: @unchecked Sendable {
-    static let shared = LiveTextAnalysisCache()
-    private let lock = NSLock()
-    // Weak keys: the cache must not keep a CGImage alive after the caller releases it.
-    private let table = NSMapTable<AnyObject, Entry>(
-        keyOptions: [.weakMemory, .objectPointerPersonality],
-        valueOptions: .strongMemory
-    )
-
-    final class Entry {
-        let analysis: ImageAnalysis
-        let preparedSize: (width: Int, height: Int)
-        init(analysis: ImageAnalysis, preparedSize: (width: Int, height: Int)) {
-            self.analysis = analysis
-            self.preparedSize = preparedSize
-        }
-    }
-
-    func analysis(for image: CGImage) -> ImageAnalysis? {
-        entry(for: image)?.analysis
-    }
-
-    func entry(for image: CGImage) -> Entry? {
-        lock.lock()
-        defer { lock.unlock() }
-        return table.object(forKey: image)
-    }
-
-    func store(_ analysis: ImageAnalysis, preparedSize: (width: Int, height: Int), for image: CGImage) {
-        lock.lock()
-        defer { lock.unlock() }
-        table.setObject(Entry(analysis: analysis, preparedSize: preparedSize), forKey: image)
+        cache.value(for: image) != nil
     }
 }
 
@@ -253,7 +204,6 @@ final class LiveTextController {
 
     init() {
         imageAnalyzer = ImageAnalyzer()
-        LiveTextAnalyzer.debugAnalyzerCreateCount += 1
     }
 
     func start(
