@@ -330,6 +330,48 @@ struct StripSamples {
         return max(0, index(range.upperBound) - index(range.lowerBound))
     }
 
+    // 约 18 条稀疏列、沿滚动方向抽样，只在最佳得分仍明显高于匹配阈值时否定。
+    func sparseLanesReject(_ next: StripSamples, lanes: [Int]? = nil, lines: Range<Int>? = nil) -> Bool {
+        guard length == next.length, length >= 48 else { return true }
+        let useLanes = lanes ?? Array(Self.inner)
+        let useLines = lines ?? 0..<length
+        guard !useLanes.isEmpty, useLines.count >= 24 else { return false }
+        let stride = max(1, useLanes.count / 18)
+        let sparse = useLanes.enumerated().compactMap { $0.offset % stride == 0 ? $0.element : nil }
+        let maxShift = min(length * 7 / 10, useLines.count - max(24, length / 8))
+        guard maxShift >= 1, sparse.count >= 4 else { return false }
+        let lineStep = max(1, useLines.count / 40)
+        func bestScore(forward: Bool) -> Double {
+            var best = Double.infinity
+            for shift in 1...maxShift {
+                var sum = 0
+                var count = 0
+                var line = useLines.lowerBound
+                while line + shift < useLines.upperBound {
+                    let aLine = forward ? line + shift : line
+                    let bLine = forward ? line : line + shift
+                    if useLines.contains(aLine), useLines.contains(bLine) {
+                        for lane in sparse {
+                            sum += abs(value(aLine, lane) - next.value(bLine, lane))
+                            count += 1
+                        }
+                    }
+                    line += lineStep
+                }
+                if count >= 24 {
+                    best = min(best, Double(sum) / Double(count * 255))
+                    if best <= Self.matchTolerance { return best }
+                }
+            }
+            return best
+        }
+        let ahead = bestScore(forward: true)
+        if ahead <= Self.matchTolerance { return false }
+        let behind = bestScore(forward: false)
+        // 宽松阈值：稀疏比对仍接近可匹配时放行，避免误伤正常失配恢复。
+        return min(ahead, behind) > 0.36
+    }
+
     private static func search(
         _ first: StripSamples, _ second: StripSamples, lanes: [Int], lines: Range<Int>, tolerance: Double
     ) -> SearchOutcome {
@@ -447,11 +489,17 @@ actor ScrollMosaic {
     private var steps: [Step] = []
     private var offset = 0
     private var start = 0
+    // 最多 14 帧桥接链的总搜索预算，避免快速滚动失锁时长时间占满 CPU。
+    // Debug 下单帧完整搜索可能超过百毫秒；预算需覆盖正常多帧恢复，同时截断失配长链。
+    static let defaultBridgeMatchBudget = Duration.milliseconds(1800)
+    private(set) var bridgeMatchBudget = ScrollMosaic.defaultBridgeMatchBudget
+    private(set) var lastBridgeSearch = Duration.zero
     init(_ axis: ScrollAxis, maxLength: Int? = nil, temporaryDirectory: URL = FileManager.default.temporaryDirectory) {
         self.axis = axis
         self.maxLength = maxLength
         self.temporaryDirectory = temporaryDirectory
     }
+    func setBridgeMatchBudget(_ budget: Duration) { bridgeMatchBudget = budget }
     var allocatedLength: Int { capacity }
     static func initialCapacity(viewport: Int, limit: Int) -> Int {
         min(limit, max(viewport, viewport * 4))
@@ -718,9 +766,17 @@ actor ScrollMosaic {
             axis: axis, flippedAxis: false, offset: offset, start: start,
             previous: previous, cursor: initialCursor, movedForward: movedForward, commits: [])
         var validated: BridgeState?
+        let searchStarted = ContinuousClock.now
+        let deadline = searchStarted + bridgeMatchBudget
+        var recoveredBridge = false
         for buffer in bridge {
+            // 尚未接上任何桥接帧时遵守总预算；已经恢复重叠后继续走完剩余链路，避免截断正常失配恢复。
+            if !recoveredBridge, ContinuousClock.now >= deadline { break }
             guard let step = ScrollPixels(buffer), step.width == last.width, step.height == last.height else { continue }
+            // 桥接帧先比尺寸与轻量指纹，静止或重复帧不必进入亮度采样。
+            if step.hasSamePixels(as: sim.cursor.frame) { continue }
             let sample = try StripSamples(step, horizontal: horizontal)
+            if sim.cursor.sample.sparseLanesReject(sample) { continue }
             guard case .moved = shift(
                 from: sim.cursor.sample, to: sample, axis: sim.axis,
                 preferForward: sim.offset > 0 && sim.movedForward == true)
@@ -728,6 +784,8 @@ actor ScrollMosaic {
             var nextSim = sim
             guard (try? simulateStep(&nextSim, frame: step, sample: sample, exact: false).aligned) == true else { break }
             sim = nextSim
+            recoveredBridge = true
+            // 预算只限制是否继续试下一帧；已经接上的桥接步仍要尝试最终精确帧。
             var finalAttempt = sim
             do {
                 if try simulateStep(&finalAttempt, frame: frame, sample: frameSample, exact: true).aligned {
@@ -739,6 +797,7 @@ actor ScrollMosaic {
                 throw error
             }
         }
+        lastBridgeSearch = searchStarted.duration(to: .now)
         guard let plan = validated else { return direct }
         let oldAxis = axis
         let oldCanvas = canvas
@@ -1884,6 +1943,70 @@ final class ScrollCapture: ObservableObject {
         return matched.isEmpty ? .none : .partialWindows(matched)
     }
 
+    private struct OverlayShareableCache {
+        let content: SCShareableContent
+        let windowIDs: Set<CGWindowID>
+        let applicationPIDs: Set<pid_t>
+    }
+    private static var overlayShareableCache: OverlayShareableCache?
+    // 测试探针：启动过滤路径实际向系统请求 SCShareableContent 的次数。
+    private(set) static var shareableContentFetchCount = 0
+    static func resetOverlayExclusionProbe() {
+        shareableContentFetchCount = 0
+        overlayShareableCache = nil
+    }
+
+    private static func overlayWindowSnapshotIDs() -> Set<CGWindowID> {
+        Set(DisplayCaptureCache.windowSnapshot().map(\.id))
+    }
+
+    private static func fetchShareableContent() async -> SCShareableContent? {
+        shareableContentFetchCount += 1
+        return try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    }
+
+    private static func rememberShareableContent(_ content: SCShareableContent) {
+        overlayShareableCache = OverlayShareableCache(
+            content: content,
+            windowIDs: Set(content.windows.map(\.windowID)),
+            applicationPIDs: Set(content.applications.map(\.processID)))
+    }
+
+    private static func applyOverlayExclusion(
+        content: SCShareableContent, source: CaptureSource, displayID: CGDirectDisplayID,
+        overlayIDs: Set<CGWindowID>, hideDesktopIcons: Bool, excludeOwnApp: Bool, pid: pid_t
+    ) -> (source: CaptureSource?, matched: Int, fallback: CaptureSource?) {
+        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+            return (nil, 0, nil)
+        }
+        let finderDesktop = hideDesktopIcons ? content.windows.filter { window in
+            window.windowLayer == CGWindowLevelForKey(.desktopIconWindow)
+                && window.owningApplication?.bundleIdentifier == "com.apple.finder"
+        } : []
+        let own = excludeOwnApp ? content.applications.filter { $0.processID == pid } : []
+        let foundOverlays = content.windows.filter { overlayIDs.contains($0.windowID) }
+        let foundIDs = Set(foundOverlays.map(\.windowID))
+        switch overlayExclusionDecision(
+            overlayIDs: overlayIDs, foundWindowIDs: foundIDs,
+            hasOwnApp: !own.isEmpty, excludeOwnApp: excludeOwnApp
+        ) {
+        case .excludeApp:
+            let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: finderDesktop)
+            filter.includeMenuBar = true
+            return (CaptureSource(filter: filter, region: source.region, displayID: displayID), foundIDs.count, nil)
+        case .excludeAllWindows:
+            let filter = SCContentFilter(display: display, excludingWindows: foundOverlays + finderDesktop)
+            filter.includeMenuBar = true
+            return (CaptureSource(filter: filter, region: source.region, displayID: displayID), foundIDs.count, nil)
+        case .partialWindows(let matched):
+            let filter = SCContentFilter(display: display, excludingWindows: foundOverlays + finderDesktop)
+            filter.includeMenuBar = true
+            return (nil, matched.count, CaptureSource(filter: filter, region: source.region, displayID: displayID))
+        case .none:
+            return (nil, 0, nil)
+        }
+    }
+
     // 滚动截图启动前可能已隐藏全部自有窗口，需在浮条与边框上屏后刷新过滤器以排除本进程窗口或指定浮层。
     static func excludingOwnOverlays(
         from source: CaptureSource, displayID: CGDirectDisplayID, overlayIDs: Set<CGWindowID>,
@@ -1891,41 +2014,53 @@ final class ScrollCapture: ObservableObject {
     ) async -> CaptureSource {
         guard source.filter.style == .display, excludeOwnApp || !overlayIDs.isEmpty else { return source }
         let pid = ProcessInfo.processInfo.processIdentifier
+        var snapshotIDs = overlayWindowSnapshotIDs()
+        var overlaysVisible = overlayIDs.isEmpty || overlayIDs.isSubset(of: snapshotIDs)
+        // 窗口已出现时优先复用上次的 shareable content，避免开流前重复枚举。
+        if overlaysVisible, let cached = overlayShareableCache,
+            excludeOwnApp ? cached.applicationPIDs.contains(pid) : overlayIDs.isSubset(of: cached.windowIDs)
+        {
+            let applied = applyOverlayExclusion(
+                content: cached.content, source: source, displayID: displayID,
+                overlayIDs: overlayIDs, hideDesktopIcons: hideDesktopIcons,
+                excludeOwnApp: excludeOwnApp, pid: pid)
+            if let excluded = applied.source { return excluded }
+        }
         var bestMatchCount = 0
         var bestFallback: CaptureSource?
-        for attempt in 0..<4 {
-            if attempt > 0 { try? await Task.sleep(for: .milliseconds(50)) }
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-                let display = content.displays.first(where: { $0.displayID == displayID })
-            else { continue }
-            let finderDesktop = hideDesktopIcons ? content.windows.filter { window in
-                window.windowLayer == CGWindowLevelForKey(.desktopIconWindow)
-                    && window.owningApplication?.bundleIdentifier == "com.apple.finder"
-            } : []
-            let own = excludeOwnApp ? content.applications.filter { $0.processID == pid } : []
-            let foundOverlays = content.windows.filter { overlayIDs.contains($0.windowID) }
-            let foundIDs = Set(foundOverlays.map(\.windowID))
-            switch overlayExclusionDecision(
-                overlayIDs: overlayIDs, foundWindowIDs: foundIDs,
-                hasOwnApp: !own.isEmpty, excludeOwnApp: excludeOwnApp
-            ) {
-            case .excludeApp:
-                let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: finderDesktop)
-                filter.includeMenuBar = true
-                return CaptureSource(filter: filter, region: source.region, displayID: displayID)
-            case .excludeAllWindows:
-                let filter = SCContentFilter(display: display, excludingWindows: foundOverlays + finderDesktop)
-                filter.includeMenuBar = true
-                return CaptureSource(filter: filter, region: source.region, displayID: displayID)
-            case .partialWindows(let matched):
-                if matched.count > bestMatchCount {
-                    bestMatchCount = matched.count
-                    let filter = SCContentFilter(display: display, excludingWindows: foundOverlays + finderDesktop)
-                    filter.includeMenuBar = true
-                    bestFallback = CaptureSource(filter: filter, region: source.region, displayID: displayID)
+        // 自身 overlay 已在窗口快照中出现时只取一次列表；尚未出现才短重试。
+        let maxAttempts = overlaysVisible ? 1 : 4
+        for attempt in 0..<maxAttempts {
+            if attempt > 0 {
+                try? await Task.sleep(for: .milliseconds(50))
+                snapshotIDs = overlayWindowSnapshotIDs()
+                overlaysVisible = overlayIDs.isEmpty || overlayIDs.isSubset(of: snapshotIDs)
+            }
+            guard let content = await fetchShareableContent() else { continue }
+            rememberShareableContent(content)
+            let applied = applyOverlayExclusion(
+                content: content, source: source, displayID: displayID,
+                overlayIDs: overlayIDs, hideDesktopIcons: hideDesktopIcons,
+                excludeOwnApp: excludeOwnApp, pid: pid)
+            if let excluded = applied.source { return excluded }
+            if applied.matched > bestMatchCount, let fallback = applied.fallback {
+                bestMatchCount = applied.matched
+                bestFallback = fallback
+            }
+            // 快照显示窗口已可见，但系统列表尚未列出时，再给一次短重试，避免把控制条拍进去。
+            if overlaysVisible, applied.source == nil, attempt == 0, maxAttempts == 1 {
+                try? await Task.sleep(for: .milliseconds(30))
+                guard let retry = await fetchShareableContent() else { break }
+                rememberShareableContent(retry)
+                let retried = applyOverlayExclusion(
+                    content: retry, source: source, displayID: displayID,
+                    overlayIDs: overlayIDs, hideDesktopIcons: hideDesktopIcons,
+                    excludeOwnApp: excludeOwnApp, pid: pid)
+                if let excluded = retried.source { return excluded }
+                if retried.matched > bestMatchCount, let fallback = retried.fallback {
+                    bestMatchCount = retried.matched
+                    bestFallback = fallback
                 }
-            case .none:
-                break
             }
         }
         return bestFallback ?? source
