@@ -1,122 +1,186 @@
-<h1 align="center">
-  <img src="https://modainnovation.com/modashot/icon.png" width="80" alt=""><br>
-  modaShot
-</h1>
+<div align="center">
+  <img src="Resources/modaShot.png" width="84" alt="modaShot app icon" />
+  <h1>modaShot</h1>
+  <p>
+    <strong>Free, open-source CleanShot X alternative for Apple silicon Macs</strong><br />
+    Native macOS screenshots, 4-direction scrolling capture, inline annotation, screen recording, Code Mode OCR, and token-level secret redaction.
+  </p>
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
+    <a href="#requirements--installation"><img src="https://img.shields.io/badge/macOS-15%2B_Apple_Silicon-black.svg" alt="macOS 15+ Apple Silicon" /></a>
+    <a href="https://modainnovation.com/downloads/modashot"><img src="https://img.shields.io/badge/Download-macOS_App-2ea44f.svg" alt="Download modaShot for macOS" /></a>
+  </p>
+  <p>
+    <a href="https://modainnovation.com/downloads/modashot"><strong>Download for Mac</strong></a> ·
+    <a href="https://modainnovation.com/modashot">Product Page &amp; Demo</a> ·
+    <a href="https://modainnovation.com/compare/cleanshot-alternative">CleanShot X Comparison</a> ·
+    <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
+  </p>
+</div>
+
+[![Frozen selection in modaShot with resize handles, an arrow annotation, and the inline toolbar](https://modainnovation.com/modashot/selection.webp)](https://modainnovation.com/modashot#film)
 
 <p align="center">
-  <strong>Native screenshots and screen recording for Mac</strong><br>
-  Apple silicon · macOS 15 or later · Free and open source
+  <a href="#why-modashot">Why modaShot</a> ·
+  <a href="#key-features">Key Features</a> ·
+  <a href="#comparison">Comparison</a> ·
+  <a href="#keyboard-shortcuts">Shortcuts</a> ·
+  <a href="#requirements--installation">Installation</a> ·
+  <a href="#build-from-source--privacy">Build &amp; Privacy</a> ·
+  <a href="#part-of-the-moda-innovation-suite">Moda Suite</a>
 </p>
 
-<p align="center">
-  <a href="https://modainnovation.com/modashot/download"><strong>Download for Mac</strong></a> ·
-  <a href="https://modainnovation.com/modashot">Try the interactive demo</a> ·
-  <a href="https://modainnovation.com/modashot#film">Watch the film (48s)</a> ·
-  <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
-</p>
+---
 
-Looking for a free, open-source **CleanShot X alternative**? See [how modaShot compares with CleanShot X](https://modainnovation.com/compare/cleanshot-alternative). It’s part of Moda, a free and open-source [Setapp alternative](https://github.com/ModaInnovation).
+**modaShot** is a native Swift, AppKit, and SwiftUI screen capture and recording utility built on ScreenCaptureKit, Vision, and AVFoundation. It gives developers, designers, and technical writers a fast, local-first screenshot and screen recording workflow—with no account, no subscription, and no telemetry.
 
-[![A frozen selection in modaShot with resize handles, an arrow and the inline annotation toolbar. Watch Hold That.](https://modainnovation.com/modashot/selection.webp)](https://modainnovation.com/modashot#film)
+## Why modaShot
 
-To capture a menu that disappears when you click away, open it and press <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>A</kbd> to freeze the screen. Drag around the menu and hold <kbd>Shift</kbd> as you release the mouse. Resize the selection, draw an arrow and press <kbd>⌘</kbd> <kbd>C</kbd> to copy the annotated screenshot.
+Built-in macOS screenshot tools stop at basic capture, while full-featured commercial alternatives lock everyday capture behind paid licenses or cloud accounts. modaShot focuses on the friction points developers and designers hit every day:
 
-[Install](#installation) · [Keyboard shortcuts](#keyboard-shortcuts) · [Build from source](#build-from-source) · [Roadmap](ROADMAP.md)
+- **Annotate before the moment passes**: Screens freeze immediately when you trigger capture (including open menus and hover states), so you can resize, mark up inline, run OCR, sample pixels, or pin a reference without leaving the overlay.
+- **Built for developer and AI coding workflows**: Copy a capture's local file path (`⌥⌘C`) straight into Claude Code, Codex, Cursor, or a terminal prompt; switch OCR to **Code Mode** to preserve indentation and columns without autocorrect mangling identifiers; auto-redact API keys, Bearer tokens, private key blocks, and `/Users/…` paths before sharing.
+- **Static capture + screen recording in one native app**: Capture areas, windows, scrolling pages, or multi-shot grids alongside GIF and MP4 recordings with system audio, microphone narration, pause/resume, trimming, and crash recovery.
+- **100% local, free, and Apache 2.0**: No cloud lock-in, no account, and no analytics—all OCR, QR decoding, search indexing, and redaction run strictly on your Mac.
 
-## What you can do
+## Key Features
 
-- **Capture up to six areas.** Choose **Capture Multiple Areas** to take several shots of the same frozen screen. Annotate each one, rearrange them and save separate files or stitch them into a row, column or numbered grid.
-- **Capture beyond the screen.** Scroll up or down through a conversation, or left or right across a spreadsheet. Click a window or drag an area and start scrolling. The direction is detected as you go, the stitched image grows beside the selection, and if you go too far, modaShot tells you which way to scroll back. Undo a step, adjust the alignment one pixel at a time, or rest the pointer on the Auto-Scroll button inside the selection, which needs Accessibility access the first time. Press Esc once to discard a capture. If it has annotations or stitched content, you can restore it within 30 seconds.
-- **Review a design.** Measure gaps in source pixels, magnify a detail up to 4× or sample a color. Choose **Compare Images…** to drag a divider between two versions or overlay them and adjust the opacity.
-- **Copy text or pin a reference.** Read text and QR codes on your Mac. Keep a screenshot above other windows while you work, then adjust its zoom or opacity.
-- **Redact before sharing.** Private Capture suggests masks for email addresses, long numbers, IP addresses and your own keywords. Check the suggestions and drag to cover anything it missed before you copy or save.
-- **Record a walkthrough.** Capture an area, a window or the full screen as a GIF or MP4. Include microphone and system audio in MP4, pause between steps, trim the result and drag the clip into a conversation. You can also convert existing GIFs and MP4s.
-- **File a bug report.** In the editor, open the menu next to **Save** and choose **Create Markdown Issue Report…**. Add steps, expected behavior and the actual result. Copy the Markdown or export `report.md` alongside the annotated `screenshot.png`.
+### Precision Capture, Multi-Shot & Scrolling Capture
 
-## Installation
+- **Area, window, and fullscreen capture**: Freeze the screen on trigger, switch between area and window capture with `Space` or `Tab`, optionally hide desktop icons, toggle window shadows and transparent backgrounds, capture with or without the pointer, or use a countdown delay.
+- **30-second reframe & restore**: Reframe a frozen area capture within 30 seconds, or restore a discarded capture that had annotations or stitched content within 30 seconds.
+- **Multi-area batch capture (up to 6 regions)**: Take up to six shots from a single frozen screen (`B` while selecting, or **Capture Multiple Areas**). Annotate each region independently, reorder them, save separate files, or stitch them into a vertical column, horizontal row, or numbered grid.
+- **4-direction scrolling capture**: Stitch vertically (down/up) or horizontally (right/left) across long chats, docs, or spreadsheets. Watch the live stitched preview grow beside your selection, get directional guidance if you scroll past the match point, undo steps (`⌘Z`), fine-tune seams by 1 px, or hover/click the speed-controlled **Auto-Scroll** zone (requires Accessibility permission).
+- **Flexible delivery & floating preview**: Send captures to the floating preview (bottom-left or bottom-right, stackable, S/M/L size, drag-and-drop), clipboard, editor, or folder. Export as **PNG**, **JPEG**, or **HEIC** with custom filename templates (`{type}`, `{date}`, `{time}`, `{ms}`), optional 1× export for Retina displays, and copy as image, file, or **file path**.
 
-1. [Download the latest DMG](https://modainnovation.com/modashot/download), open it and drag **modaShot** to **Applications**. You can also get the DMG from [GitHub Releases](https://github.com/ModaInnovation/modashot/releases/latest).
-2. Open modaShot from **Applications**. If macOS blocks the first launch, open **System Settings → Privacy & Security** and choose **Open Anyway** for modaShot.
-3. On first capture, enable **modaShot** under **System Settings → Privacy & Security → Screen & System Audio Recording**. Reopen the app when prompted. Allow **Microphone** to record narration.
+### Inline & Editor Annotation, Design Review & Comparison
 
-modaShot runs in the menu bar. Choose **Open modaShot** to return to the quick actions window. All features are available without an account or subscription.
+- **Full annotation suite (inline and in Editor)**: Select (`V`), Arrow (`A` — simple, filled, curved, two-way), Rectangle (`R`), Oval (`O`), Text (`T` — System, Serif, Kai, Monospace), Pen (`P`), Highlighter (`H`), Line (`L`), Numbered Callouts (`N`), Redact (`M` — Pixelate, Gaussian Blur, Solid Fill), Crop (`C`), and **Cut Out a Section** to remove a middle band.
+- **Backgrounds & saved presets**: Frame screenshots with 8 built-in gradient/solid themes, adjustable padding, corner radius, drop shadow, and saveable custom presets. Per-tool style memory remembers your colors, stroke widths, and fonts across sessions.
+- **Pixel measurement & magnifier**: Measure distances or rectangles in source pixels (`U`, hold `⇧` to constrain horizontally/vertically) and magnify details at 2×, 3×, or 4× (`G`) while respecting redacted masks underneath.
+- **Pixel loupe & color picker**: Toggle the magnified pixel loupe (`Z`) on a frozen selection to sample raw display pixels and copy sRGB **HEX** (`C`) or **RGB** (`⇧C`).
+- **Dual-image comparison**: Open **Compare Images…** to compare two screenshots side-by-side with a draggable split divider or opacity overlay, swap images, and inspect pixel dimensions.
 
-The app checks for updates daily by default. Choose **Check for Updates** in the menu bar or **Settings → General** at any time. Follow the download in **Software Update**, then choose **Install and Relaunch**. Sparkle verifies the update signature before installation.
+### On-Device OCR, QR Codes & Pinned Screenshots
 
-## Keyboard shortcuts
+- **On-device Vision OCR & Code Mode**: Extract text from any selection or hovered window (`⌃⇧O` or `O`) with spatial row/column layout preservation (tab-separating wide horizontal gaps). Enable **OCR Code Mode** to prioritize English recognition and disable language correction so code, logs, and paths stay intact.
+- **QR code reader**: Decode QR payloads directly from a selection (`Q`).
+- **Pin above windows**: Keep screenshots floating above other windows across Spaces and full-screen apps (`⌃⇧P` or `P`). Zoom with scroll wheel or `+`/`-`/`0`, double-click to reset to 100%, adjust opacity, copy image or file path, save, or reopen in the Editor.
 
-The default global shortcuts use <kbd>Control</kbd> + <kbd>Option</kbd>. Change them or assign shortcuts for actions such as **Capture Text** and **Capture and Pin** in **Settings → Shortcuts**.
+### Developer, Privacy & Automation Workflows
 
-| Shortcut | Action |
-| --- | --- |
-| ⌃⌥A | Select an area. Press Space to switch to window capture. |
-| ⌃⌥G | Record a GIF. |
-| ⌃⌥V | Record an MP4 video. |
-| ⌃⌥P | Pause or resume recording. |
-| ⌃⌥S | Stop recording. |
+- **Token-level Auto-Redact Secrets & Private Capture**: Detect API keys/tokens, `Authorization: Bearer` headers, `Cookie`/`api_key`/`password`/`token` key-value pairs, multi-line `-----BEGIN ... PRIVATE KEY-----` blocks, `/Users/<name>` paths, IPv4/IPv6 addresses, emails, phone numbers, and custom keywords. **Private Capture** keeps the original strictly in memory—skipping history, drafts, and automatic saves—and only outputs the flattened result after you review and confirm masks.
+- **Copy File Path (`⌥⌘C`)**: Copy the rendered screenshot's local path from the editor, floating preview, pinned window, or directly as a post-capture preset (**Copy File Path Only** / **Copy Path and Preview**) to drop screenshots straight into AI coding agents and CLI tools.
+- **Markdown issue reports**: Use **Create Markdown Issue Report…** in the editor to draft reproduction steps, expected vs. actual behavior, and environment info—then copy Markdown or export `report.md` alongside `screenshot.png`.
+- **Capture Plans, Apple Shortcuts & deep links**: Configure 3 customizable **Capture Plans** (shortcut, scope/scroll, destination, save folder, freeze/pointer/desktop-icon overrides), automate captures via Apple Shortcuts (**Start modaShot Capture** and **Capture Text with modaShot**), or trigger actions with `modashot://` URLs (`modashot://capture?mode=area|window|display|scroll|ocr` and `modashot://annotate?path=/path/to/image.png`).
 
-### While selecting an area
+### Screen Recording (GIF & MP4)
 
-Hold <kbd>Shift</kbd> as you release the mouse to keep the selection open, or make **Keep Selection** the default in **Settings → Screenshot**.
+- **Record GIF or MP4**: Capture an area, window, or full screen as GIF (`⌃⇧G`, default 12 fps) or MP4 (`⌃⇧V`, default 30 fps) with pause/resume (`⌃⇧Space`), optional microphone and system audio recording (with live level meters), cursor visibility, and click highlights.
+- **Trim, convert & recover**: Preview and trim clips in-app, drag exports straight into chat or issue trackers, convert existing GIFs and MP4s back and forth, and recover interrupted or unexported local clips from **Recent Captures**.
 
-| Key | Action |
-| --- | --- |
-| ⌘C / ⌘S / Return | Copy the annotated image, save it or run your default action. |
-| B | Add the current frozen selection to a batch and select another area. Return finishes the batch. |
-| E / Q | Copy recognized text or the contents of a QR code. |
-| I | Pin the image above other windows. |
-| U | Measure a distance or rectangle. Hold Shift to constrain the line horizontally or vertically. |
-| G | Magnify a region at 2×, 3× or 4×. |
-| D | Review the annotated image for sensitive information. |
-| Z | Toggle the pixel loupe on a frozen area capture. Use C to copy HEX or ⇧C to copy RGB. |
-| Arrow keys | Move the selection or selected annotation. Hold Shift for larger steps. |
-| ⌥ + arrow / ⇧⌥ + arrow | Expand or shrink the corresponding edge. |
+### Local Searchable History & Opt-In Drafts
 
-## Set up your workflow
+- **Recent Captures**: Search screenshots locally by on-device OCR text, filename, source app, or date range (24 h, 7 d, 30 d, or All). By default, originals stay in memory/session history for the current run only; retention (1–90 days, up to 200 captures) is configurable in **Settings → Output**.
+- **Editing Drafts (opt-in)**: Optionally retain originals and editable annotations (including reversible masks) locally for 1, 7, or 30 days with a 128–1024 MB cap. Private captures are always excluded, and turning drafts off clears saved drafts.
 
-**Screenshot.** Send a capture to the clipboard, a folder, the editor or a floating preview. Choose the preview corner, enable **Hide desktop icons during capture**, include the pointer or import your own shutter sound. Screen freezing is on by default. You can reframe a frozen area for 30 seconds after capture.
+## Comparison
 
-**General.** Choose English, Simplified Chinese or the system language. Turn on **Remember styles for each tool** to keep colors, stroke widths and fonts. **Reset All Tool Styles…** restores the defaults for future annotations.
+| Capability | modaShot | CleanShot X | Shottr |
+| :--- | :--- | :--- | :--- |
+| **Price & License** | Free & open source (Apache 2.0) | Paid ($35 one-time w/ 1 yr updates, $19/yr renewal; $10/user/mo Pro; or Setapp), closed source | Freemium (free for personal use w/ reminders; $12+ one-time for commercial use), closed source |
+| **Capture & Scrolling** | Area, window, fullscreen, 4-direction scroll + Auto-Scroll, 6-area multi-shot & grid stitching | Area, window, fullscreen, scrolling capture, Quick Access overlay | Area, window, fullscreen, scrolling capture |
+| **Annotation & Design Tools** | Inline + editor markup, backgrounds/presets, cut-out strip, pixel ruler, 2×–4× magnifier, color loupe, dual-image compare | Full annotation editor, backgrounds, step counters, pixelate/blur | Fast annotation editor, pixel ruler, color picker, overlay compare |
+| **Screen Recording (MP4 / GIF)** | Built-in GIF & MP4 (system audio + mic, pause/resume, trim, GIF ↔ MP4 conversion, crash recovery) | Built-in video & GIF (system audio, mic, webcam overlay, click/keystroke highlights, video editor) | Not included (static screenshots only) |
+| **OCR & AI Dev Workflows** | On-device OCR w/ Code Mode & layout preservation, QR, Copy File Path (`⌥⌘C`), token-level secret redaction, Markdown issue report, `modashot://` & Shortcuts | On-device OCR & QR, Quick Access drag/drop, URL scheme & Apple Shortcuts | On-device OCR & QR |
+| **Privacy & Cloud** | 100% local, zero telemetry, in-memory Private Capture | Local saving or optional CleanShot Cloud link sharing | Local-first, no cloud account required |
+| **Platform** | macOS 15+ (Apple Silicon), native Swift / AppKit / SwiftUI | macOS 13+ (Apple Silicon & Intel) | macOS (native) |
 
-**Shortcuts → Capture Plans.** Give each of three plans a name, shortcut, capture mode and destination. A plan can override the default freeze, mouse release, pointer and desktop icon settings. In Apple Shortcuts, search for **Start modaShot Capture** to launch a capture mode or a plan.
+## Keyboard Shortcuts
 
-## Privacy and storage
+Default global shortcuts use <kbd>⌃</kbd> + <kbd>⇧</kbd> so they work alongside macOS system shortcuts immediately (or you can choose to take over `⌘⇧3 / 4 / 5` during onboarding, and customize every binding in **Settings → Shortcuts**). Open the built-in **Shortcut Guide** anytime from the menu bar.
 
-- **Private Capture** processes the original in memory and skips history, drafts and automatic saves. Only the result you confirm is copied or saved. Text recognition and QR decoding run on your Mac.
-- **Recent Captures** lets you search screenshots by text, source app or date. By default, original screenshots stay in history for the current session. Change retention in **Settings → Output**.
-- **Editing Drafts** is opt-in. Keep originals and editable annotations, including reversible masks, locally for 1, 7 or 30 days. Set a storage limit in **Settings → Output**. Turning drafts off clears saved drafts.
-- **Recordings** are stored locally. After an interruption, check **Recent Captures** for recoverable clips. Manage exported recordings in **Settings → Recording**.
+| Global Shortcut | Action |
+| :--- | :--- |
+| `⌃⇧A` | Capture area (`Space` or `Tab` toggles window capture) |
+| `⌃⇧W` / `⌃⇧F` | Capture window / Capture full screen |
+| `⌃⇧L` | Scrolling capture |
+| `⌃⇧O` / `⌃⇧P` | Capture text (OCR) / Capture and pin |
+| `⌃⇧G` / `⌃⇧V` | Record GIF / Record MP4 video |
+| `⌃⇧Space` / `⌃⇧S` | Pause or resume recording / Stop recording |
 
-## Build from source
+| While Selecting an Area | Action |
+| :--- | :--- |
+| `E` | Toggle inline annotation toolbar (`V/A/R/O/T/P/H/L/N/M/U/G`) |
+| `L` / `B` | Start scrolling capture / Add frozen region to multi-area batch |
+| `O` / `Q` / `P` | Recognize text (OCR) / Decode QR code / Pin above windows |
+| `D` / `Z` | Review privacy redactions / Toggle pixel loupe (`C` HEX, `⇧C` RGB) |
+| `⌘C` / `⌘S` / `⌥⌘C` / `↩` | Copy image / Save / Copy file path / Confirm default action |
+| `⌥ + Arrows` / `⇧⌥ + Arrows` | Expand or shrink selection edges |
 
-modaShot uses Swift, AppKit, SwiftUI, ScreenCaptureKit, Vision and AVFoundation. Install Xcode or Command Line Tools with the macOS 26 SDK or later. Registering the Apple Shortcuts action requires full Xcode.
+## Requirements & Installation
+
+- **System requirements**: **macOS 15 (Sequoia) or later** on **Apple Silicon** (M1 or newer).
+- **Language**: English and Simplified Chinese (`en`, `zh-Hans`).
+
+### Standalone Download
+
+1. Download the latest release from the [modaShot Download Page](https://modainnovation.com/downloads/modashot) ([direct DMG](https://modainnovation.com/modashot/download)) or [GitHub Releases](https://github.com/ModaInnovation/modashot/releases/latest).
+2. Open the `.dmg` and drag **modaShot** to **Applications**.
+3. Launch **modaShot** from **Applications** and follow the onboarding prompts to grant **Screen & System Audio Recording** permission.
+
+### Install via Moda Hub
+
+Install and update modaShot alongside all other Moda Innovation utilities with [Moda Hub](https://modainnovation.com/downloads) ([direct DMG](https://modainnovation.com/modahub/download)).
+
+**Updates**: modaShot checks for signed updates daily via Sparkle (with system profiling disabled). Check manually anytime via **Check for Updates…** in the menu bar or **Settings → Updates**.
+
+## Build from Source & Privacy
+
+### Build Locally
+
+Requires **macOS 15+ (Apple Silicon)** and Xcode / Swift 6.0 developer tools.
 
 ```bash
 git clone https://github.com/ModaInnovation/modashot.git
 cd modashot
-./setup-signing.sh
-./build.sh
+
+# Run the CI test suite (or `bash Tests/run.sh` in a graphical Mac session)
+bash Tests/run.sh --ci
+
+# Build the release binary
+swift build -c release
 ```
 
-Run `./setup-signing.sh` once to create a local signing identity. Subsequent builds need only `./build.sh`. The app and DMG go to `.build/release/` by default. Build and test scripts download Sparkle 2.11.0 on first use and verify its SHA-256 checksum.
+### Permissions & Privacy
 
-Run `./Tests/run.sh` in a graphical Mac session for the desktop tests, or `./Tests/run.sh --ci` for the CI suite. Test output defaults to `.build/tests/`.
+- **Local-first, zero telemetry**: modaShot requires no account, sends no analytics, and disables Sparkle system profiling (`SUEnableSystemProfiling` is `false`).
+- **Permissions are scoped to what you use**:
+  - **Screen & System Audio Recording**: Required for screenshots, scrolling capture, and screen/system-audio recording.
+  - **Microphone (optional)**: Needed only when you enable microphone narration in MP4 recordings.
+  - **Accessibility (optional)**: Needed only when you use the **Auto-Scroll** helper during scrolling capture.
+- **In-memory Private Capture**: Originals captured in Private Capture never touch history, drafts, or auto-save folders; only the confirmed flattened image is exported.
+- **Diagnostic exports**: Diagnostic bundles exclude screenshots and OCR text by default unless you explicitly opt in when exporting.
 
-<details>
-<summary>Signing and release workflow for maintainers</summary>
+### Contributing & License
 
-Keep the signing keychain and its unlock material local. The default directory is `~/Library/Application Support/modaShot/Signing`. To change it, set `MODASHOT_SIGNING_DIR` for both scripts. Set `MODASHOT_SIGN_IDENTITY` to use an existing identity with the hardened runtime and timestamping.
+Issues, feature proposals, and pull requests are welcome on [GitHub](https://github.com/ModaInnovation/modashot). See [ROADMAP.md](ROADMAP.md) for upcoming work.
 
-The [macOS workflow](.github/workflows/macos.yml) tests and compiles in parallel on Apple silicon, then verifies packaging with a temporary certificate. Successful pushes to `main` retain the unsigned executable for seven days.
+modaShot is licensed under the [Apache License 2.0](LICENSE).
 
-To publish from the upstream repository, push a new `vMAJOR.MINOR.PATCH` tag on a commit that has passed CI on `main`. The release job verifies the matching build artifact or reruns tests and compilation. It increments the build number from the latest appcast and verifies the DMG and `appcast.xml` checksums before publishing the draft release.
+## Part of the Moda Innovation Suite
 
-The `macos-release` environment is restricted to release tags. It uses `MODASHOT_KEYCHAIN_BASE64`, `MODASHOT_KEYCHAIN_PASSWORD` and `SPARKLE_PRIVATE_KEY`. Independent distributions need their own update feed (`SUFeedURL`) and public key (`SUPublicEDKey`) before the first build.
+**modaShot** is part of [Moda Innovation](https://modainnovation.com) — a free, open-source suite of native Apple Silicon macOS utilities, installable individually or together via [Moda Hub](https://modainnovation.com/downloads).
 
-</details>
+| App | What it does | Links |
+| :--- | :--- | :--- |
+| **modaShot** | Native screenshot, 4-direction scrolling capture, annotation, OCR, GIF, and screen recording | [Website](https://modainnovation.com/modashot) · [GitHub](https://github.com/ModaInnovation/modashot) |
+| **modaClean** | Developer & AI coding disk cleaner, folder size map, and related-file app uninstaller | [Website](https://modainnovation.com/modaclean) · [GitHub](https://github.com/ModaInnovation/modaclean) |
+| **modaBar** | Menu bar icon manager with search, notch support, and multi-display handling | [Website](https://modainnovation.com/modabar) · [GitHub](https://github.com/ModaInnovation/modabar) |
+| **modaTile** | Window manager with drag snapping, keyboard shortcuts, custom layouts, and window groups | [Website](https://modainnovation.com/modatile) · [GitHub](https://github.com/ModaInnovation/modatile) |
+| **modaPaste** | Local-first clipboard manager with searchable history, pinned items, and quick paste | [Website](https://modainnovation.com/modapaste) · [GitHub](https://github.com/ModaInnovation/modapaste) |
+| **modaNitor** | Mac system monitor that explains why your Mac is slow, won't sleep, or lacks power | [Website](https://modainnovation.com/modanitor) · [GitHub](https://github.com/ModaInnovation/modanitor) |
 
-## License
+---
 
-[Apache License 2.0](LICENSE)
-
-Other product names are trademarks of their owners. Moda Innovation isn’t affiliated with them.
+<sub>Other product names are trademarks of their respective owners. Moda Innovation is not affiliated with them.</sub>
