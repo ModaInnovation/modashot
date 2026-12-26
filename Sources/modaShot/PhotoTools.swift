@@ -134,19 +134,12 @@ enum TextScan {
     static func renderForRecognition(_ art: Artwork) throws -> CGImage {
         let size = art.edits.output.size
         let target = recognitionSize(width: Int(size.width.rounded()), height: Int(size.height.rounded()))
-        let image: CGImage
         if target.width == Int(size.width.rounded()), target.height == Int(size.height.rounded()) {
-            image = try art.render()
-        } else {
-            let scale = max(size.width / CGFloat(target.width), size.height / CGFloat(target.height))
-            image = try art.render(scale: max(1, scale))
+            return try art.render()
         }
-        debugLastRecognitionRenderSize = (image.width, image.height)
-        return image
+        let scale = max(size.width / CGFloat(target.width), size.height / CGFloat(target.height))
+        return try art.render(scale: max(1, scale))
     }
-
-    // 测试用来确认带标注识别没有分配 5K 全图。
-    nonisolated(unsafe) static var debugLastRecognitionRenderSize: (width: Int, height: Int)?
 
     static func mapRows(
         _ rows: [[RecognizedLine]], from image: CGImage, to output: CGSize
@@ -169,12 +162,14 @@ enum TextScan {
     static func perform(_ request: VNRequest, on image: CGImage) async throws {
         try Task.checkCancellation()
         let work = VisionWork(image: image, request: request)
+        // GCD 不继承任务局部值，在切换队列之前取出本次请求的观察器。
+        let observe = debugPerformHook
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 DispatchQueue.global(qos: .userInitiated).async {
                     // Vision 会留下大量 ObjC 临时对象；先排空再 resume，避免调用方已返回时仍拖住 CGImage。
                     let outcome: Result<Void, Error> = autoreleasepool {
-                        debugPerformHook?(Thread.isMainThread)
+                        observe?(Thread.isMainThread)
                         defer { work.releaseImage() }
                         do {
                             try work.perform()
@@ -192,8 +187,9 @@ enum TextScan {
         try Task.checkCancellation()
     }
 
-    // 测试用来确认 Vision 没有跑回主线程。
-    nonisolated(unsafe) static var debugPerformHook: ((Bool) -> Void)?
+    // 并行的编辑器、历史扫描和测试分别观察自己的输入与 Vision 调用。
+    @TaskLocal static var debugPerformHook: (@Sendable (Bool) -> Void)?
+    @TaskLocal static var debugReadInput: (@Sendable (CGSize) -> Void)?
 
     static func groupRows(_ lines: [RecognizedLine]) -> [[RecognizedLine]] {
         let sorted = lines.filter { !$0.text.isEmpty }.sorted { lhs, rhs in
@@ -263,6 +259,7 @@ enum TextScan {
     static func readRows(
         _ image: CGImage, codeMode: Bool = false, recognition: Recognition = .accurate
     ) async throws -> [[RecognizedLine]] {
+        debugReadInput?(CGSize(width: image.width, height: image.height))
         if recognition != .fast,
             let cached = OCRResultCache.shared.rows(for: image, codeMode: codeMode, recognition: recognition)
         {

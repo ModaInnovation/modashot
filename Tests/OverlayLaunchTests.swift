@@ -82,10 +82,13 @@ struct OverlayLaunchTests {
         defer { session.abandon() }
         let overlayIDs = session.overlayWindowIDs
         #expect(!overlayIDs.isEmpty)
-        let all = DisplayCaptureCache.windowSnapshot()
-        let filtered = DisplayCaptureCache.windowSnapshot(excluding: overlayIDs)
-        #expect(filtered.allSatisfy { !overlayIDs.contains($0.id) })
-        #expect(Set(filtered.map(\.id)).isSubset(of: Set(all.map(\.id))))
+        // 两次读取之间其他进程也能开关窗口。用同一份系统列表核对过滤和相对顺序。
+        CATransaction.flush()
+        let visible = SelectionSession.visibleWindows()
+        let all = DisplayCaptureCache.windowSnapshot(from: visible)
+        #expect(!overlayIDs.isDisjoint(with: all.map(\.id)))
+        let filtered = DisplayCaptureCache.windowSnapshot(excluding: overlayIDs, from: visible)
+        #expect(filtered == all.filter { !overlayIDs.contains($0.id) })
     }
 
     @Test @MainActor func identifyWarmsOwnAppBeforeCapture() async throws {

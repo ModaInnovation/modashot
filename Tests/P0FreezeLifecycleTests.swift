@@ -208,46 +208,92 @@ struct P0FreezeLifecycleTests {
     @Test("Cross-screen window hit testing still uses display coordinates")
     @MainActor func crossScreenWindowHitTesting() async throws {
         _ = NSApplication.shared
-        let screen = try #require(NSScreen.main)
-        let window = NSWindow(
-            contentRect: CGRect(x: screen.frame.minX + 60, y: screen.frame.minY + 80, width: 220, height: 140),
-            styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.title = "modaShot freeze hit"
-        window.orderFrontRegardless()
-        defer { window.close() }
-        try await Task.sleep(for: .milliseconds(180))
-
-        let content = try await SCShareableContent.currentProcess
-        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let screens = NSScreen.screens
+        try #require(!screens.isEmpty)
         let suite = "modaShot.p0.freeze.hit.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let session = SelectionSession(mode: .shot, scope: .window, content: content, settings: ScreenshotSettings(defaults: defaults)) {
-            _, _, _, _, _ in
+        let settings = ScreenshotSettings(defaults: defaults)
+
+        for screen in screens {
+            let frame = screen.frame
+            let window = NSWindow(
+                contentRect: CGRect(x: 60, y: 80, width: 220, height: 140),
+                styleMask: [.titled, .closable], backing: .buffered, defer: false, screen: screen)
+            let popup = NSPanel(
+                contentRect: CGRect(x: 210, y: 100, width: 60, height: 80),
+                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false, screen: screen)
+            popup.level = .popUpMenu
+            // 与另一个套件的悬停窗口一样，覆盖测试窗中心。即使它在最前面，也不能混进场景快照。
+            let other = NSWindow(
+                contentRect: CGRect(x: 100, y: 100, width: 120, height: 80),
+                styleMask: [.titled], backing: .buffered, defer: false, screen: screen)
+            other.level = .floating
+            let fixtures = [window, popup, other]
+            for fixture in fixtures {
+                fixture.isReleasedWhenClosed = false
+                fixture.animationBehavior = .none
+                fixture.ignoresMouseEvents = true
+                fixture.orderFrontRegardless()
+            }
+            defer { for fixture in fixtures { fixture.close() } }
+
+            let snapshot = try await WindowFixtureSnapshot(fixtures)
+            let display = try #require(snapshot.content.displays.first { $0.displayID == screen.displayID })
+            let center = window.frame.center
+            try #require(frame.contains(center))
+            let otherID = CGWindowID(other.windowNumber)
+            let all = SelectionSession(mode: .shot, scope: .window, content: snapshot.content,
+                settings: settings, windowOrder: snapshot.order) { _, _, _, _, _ in }
+            defer { all.abandon() }
+            #expect(all.window(atNSPoint: center)?.windowID == otherID)
+
+            let scoped = try await WindowFixtureSnapshot([window, popup])
+            #expect(scoped.order == [CGWindowID(popup.windowNumber), CGWindowID(window.windowNumber)])
+            let session = SelectionSession(mode: .shot, scope: .window, content: scoped.content,
+                settings: settings, windowOrder: scoped.order) { _, _, _, _, _ in }
+            defer { session.abandon() }
+            let hit = try #require(session.window(atNSPoint: center))
+            #expect(hit.windowID == CGWindowID(window.windowNumber))
+            #expect(session.cocoaRect(for: hit.frame, on: screen, display: display) == window.frame)
+            #expect(window.frame.contains(popup.frame.center))
+            #expect(session.window(atNSPoint: popup.frame.center)?.windowID == CGWindowID(popup.windowNumber))
+            #expect(session.window(atNSPoint: CGPoint(x: frame.minX + 12, y: frame.minY + 12)) == nil)
+            #expect(session.externalWindow(in: CGRect(origin: .zero, size: frame.size), on: display) == nil)
+
+            session.mode = .video
+            #expect(session.window(atNSPoint: center) == nil)
+            #expect(session.window(atNSPoint: popup.frame.center) == nil)
+            session.mode = .shot
+            session.shot.scroll = .down
+            #expect(session.window(atNSPoint: center) == nil)
+            #expect(session.window(atNSPoint: popup.frame.center) == nil)
         }
-        defer { session.abandon() }
+    }
 
-        let cocoaPoint = CGPoint(x: window.frame.midX, y: window.frame.midY)
-        let hit = try #require(session.window(atNSPoint: cocoaPoint))
-        #expect(hit.windowID == CGWindowID(window.windowNumber))
+    @Test("Display coordinates round-trip across the left and upper seams without pixel scaling")
+    func displayCoordinatesAtSeams() {
+        let left = SelectionCoordinates(
+            screen: CGRect(x: -1280, y: -160, width: 1280, height: 1024),
+            display: CGRect(x: -1280, y: 216, width: 1280, height: 1024))
+        let above = SelectionCoordinates(
+            screen: CGRect(x: 320, y: 1080, width: 1440, height: 900),
+            display: CGRect(x: 320, y: -900, width: 1440, height: 900))
+        let primary = SelectionCoordinates(
+            screen: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            display: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        let spanning = CGRect(x: -50, y: 300, width: 80, height: 50)
+        #expect(left.cocoaRect(spanning) == CGRect(x: -50, y: 730, width: 80, height: 50))
+        #expect(left.cocoaRect(spanning) == primary.cocoaRect(spanning))
+        #expect(left.capturePoint(CGPoint(x: -0.5, y: 750)) == CGPoint(x: -0.5, y: 330))
+        #expect(primary.capturePoint(CGPoint(x: 0, y: 750)) == CGPoint(x: 0, y: 330))
 
-        let local = CGRect(x: 10, y: 12, width: 40, height: 24)
-        let cocoa = session.cocoaRect(for: local, on: screen, display: display)
-        #expect(cocoa.minX == screen.frame.minX + local.minX)
-        #expect(cocoa.maxY == screen.frame.maxY - local.minY)
-
-        if NSScreen.screens.count > 1, let other = NSScreen.screens.first(where: { $0.displayID != screen.displayID }),
-            let otherDisplay = content.displays.first(where: { $0.displayID == other.displayID })
-        {
-            let otherPoint = CGPoint(x: other.frame.midX, y: other.frame.midY)
-            _ = session.window(atNSPoint: otherPoint)
-            let otherCocoa = session.cocoaRect(for: CGRect(x: 4, y: 6, width: 10, height: 8), on: other, display: otherDisplay)
-            #expect(other.frame.contains(CGPoint(x: otherCocoa.midX, y: otherCocoa.midY)))
-        }
-
-        let spanning = CGRect(x: 0, y: 0, width: 80, height: 50)
-        _ = session.externalWindow(in: spanning, on: display)
+        let upper = CGRect(x: 330, y: -894, width: 40, height: 24)
+        let cocoa = above.cocoaRect(upper)
+        #expect(cocoa == CGRect(x: 330, y: 1950, width: 40, height: 24))
+        #expect(above.capturePoint(cocoa.center) == upper.center)
+        #expect(above.capturePoint(CGPoint(x: 330, y: 1080.5)) == CGPoint(x: 330, y: -0.5))
+        #expect(primary.capturePoint(CGPoint(x: 330, y: 1079.5)) == CGPoint(x: 330, y: 0.5))
     }
 
     @Test("CaptureRecall keeps one display frame and releases it on timeout, clear, or replacement")

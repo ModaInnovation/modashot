@@ -300,6 +300,12 @@ struct AIDevWorkflowSlice1Tests {
 
         let studio = Studio(defaults: defaults)
         if let screen = NSScreen.main {
+            let board = NSPasteboard.withUniqueName()
+            defer {
+                studio.closePreviews()
+                board.releaseGlobally()
+            }
+            studio.settings.duration = 0
             let image = try Self.makeP3RedBlueImage(width: 32, height: 32)
             let path = try await studio.awaitIntentOutput {
                 Task { @MainActor in
@@ -307,13 +313,14 @@ struct AIDevWorkflowSlice1Tests {
                         image,
                         shot: ShotOptions(action: .preview, includeCursor: false, hideDesktopIcons: false),
                         screen: screen,
-                        scale: 1
+                        scale: 1, pasteboard: board
                     )
                 }
             }
             #expect(FileManager.default.fileExists(atPath: path))
             #expect(try Artwork.load(URL(fileURLWithPath: path)).width == 32)
-            studio.closePreviews()
+            let preview = try #require(studio.preview)
+            #expect(preview.pasteboard.name == board.name)
         }
 
         let ocrText = try await studio.awaitIntentOutput(codeMode: true) {
@@ -473,6 +480,7 @@ struct AIDevWorkflowSlice1Tests {
             contentRect: CGRect(x: 0, y: 0, width: 960, height: 640),
             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         toolbarWin.isReleasedWhenClosed = false
+        defer { toolbarWin.close() }
         toolbarWin.editor = editorModel
         toolbarWin.configureToolbar()
         let toolbar = try #require(toolbarWin.toolbar)
@@ -506,6 +514,7 @@ struct AIDevWorkflowSlice1Tests {
         let singleStudio = Studio(defaults: singleDefaults)
         defer { try? FileManager.default.removeItem(at: singleStudio.sessionURL) }
         singleStudio.settings.action = .copyPath
+        let beforeWrite = board.changeCount
         let singlePath = try await singleStudio.awaitIntentOutput {
             Task { @MainActor in
                 try? await singleStudio.completeScreenshot(
@@ -518,6 +527,8 @@ struct AIDevWorkflowSlice1Tests {
         ).filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
         #expect(createdDirs.count == 1)
         #expect(FileManager.default.fileExists(atPath: singlePath))
+        #expect(board.changeCount != beforeWrite)
+        #expect(board.string(forType: .string) == singlePath)
 
         let pin = PinnedImage(image: img)
         pin.pasteboard = board
@@ -552,27 +563,32 @@ struct AIDevWorkflowSlice1Tests {
         let inlineSession = SelectionSession(
             mode: .shot, scope: .area, content: content, settings: studio.settings
         ) { _, _, _, _, shot in confirmedActions.append(shot.action) }
-        let inlineView = SelectionView(session: inlineSession, display: try #require(content.displays.first), screen: screen)
+        let inlineDisplay = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let inlineView = SelectionView(session: inlineSession, display: inlineDisplay, screen: screen)
         inlineSession.activate(inlineView)
         inlineView.selection = CGRect(x: 20, y: 20, width: 100, height: 80)
         inlineSession.updateArea(CGRect(x: 20, y: 20, width: 100, height: 80))
         #expect(inlineView.handleCommand(optCmdCCedilla))
         #expect(confirmedActions == [.copyPath])
 
-        let hoverWin = NSWindow(
-            contentRect: CGRect(x: 100, y: 100, width: 120, height: 80),
-            styleMask: [.titled], backing: .buffered, defer: false)
-        hoverWin.isReleasedWhenClosed = false
-        hoverWin.orderFrontRegardless()
-        defer { hoverWin.close() }
-        try await Task.sleep(for: .milliseconds(120))
-        let liveContent = try await SCShareableContent.currentProcess
-        if let scWin = liveContent.windows.first(where: { $0.windowID == hoverWin.windowNumber }) {
+        do {
+            let hoverWin = NSWindow(
+                contentRect: CGRect(x: 100, y: 100, width: 120, height: 80),
+                styleMask: [.titled], backing: .buffered, defer: false, screen: screen)
+            hoverWin.isReleasedWhenClosed = false
+            hoverWin.animationBehavior = .none
+            hoverWin.ignoresMouseEvents = true
+            hoverWin.orderFrontRegardless()
+            defer { hoverWin.close() }
+            let snapshot = try await WindowFixtureSnapshot([hoverWin])
+            let scWin = try #require(snapshot.content.windows.first { $0.windowID == hoverWin.windowNumber })
+            let display = try #require(snapshot.content.displays.first { $0.displayID == screen.displayID })
             confirmedActions.removeAll()
             let winSession = SelectionSession(
-                mode: .shot, scope: .window, content: liveContent, settings: studio.settings
+                mode: .shot, scope: .window, content: snapshot.content, settings: studio.settings, windowOrder: snapshot.order
             ) { _, _, _, _, shot in confirmedActions.append(shot.action) }
-            let winView = SelectionView(session: winSession, display: try #require(liveContent.displays.first), screen: screen)
+            defer { winSession.abandon() }
+            let winView = SelectionView(session: winSession, display: display, screen: screen)
             winSession.activate(winView)
             winView.hovered = scWin
             #expect(winView.handleCommand(optCmdCCedilla))

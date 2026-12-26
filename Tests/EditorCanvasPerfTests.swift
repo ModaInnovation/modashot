@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import Synchronization
 import Testing
 @testable import modaShot
 
@@ -162,15 +163,12 @@ struct EditorCanvasPerfTests {
         ]
         let image = try TextScan.renderForRecognition(art)
         #expect(image.width == 2560 && image.height == 1440)
-        #expect(TextScan.debugLastRecognitionRenderSize?.width == 2560)
-        #expect(TextScan.debugLastRecognitionRenderSize?.height == 1440)
         let full = try art.render()
         #expect(full.width == 5120 && full.height == 2880)
     }
 
     @Test("Editor OCR of annotated 5K artwork renders at recognition size")
     @MainActor func editorScanUsesRecognitionSize() async throws {
-        TextScan.debugLastRecognitionRenderSize = nil
         var art = Artwork(try filledImage(width: 5120, height: 2880))
         art.edits.marks = [
             Mark(tool: .rect, a: CGPoint(x: 80, y: 60), b: CGPoint(x: 360, y: 180), ink: Ink(.rect))
@@ -182,13 +180,14 @@ struct EditorCanvasPerfTests {
             board.releaseGlobally()
         }
         model.pasteboard = board
-        model.scan(redact: false)
-        for _ in 0..<80 where TextScan.debugLastRecognitionRenderSize == nil {
-            try await Task.sleep(for: .milliseconds(25))
+        // 观察编辑器交给 OCR 的原始输入，避免后续 Vision 缩图掩盖多余的全尺寸渲染。
+        let inputs = Mutex<[CGSize]>([])
+        TextScan.$debugReadInput.withValue({ size in inputs.withLock { $0.append(size) } }) {
+            model.scan(redact: false)
         }
-        let size = try #require(TextScan.debugLastRecognitionRenderSize)
-        #expect(size.width == 2560 && size.height == 1440)
-        model.cancelScan()
+        let task = try #require(model.scanTask)
+        await task.value
+        #expect(inputs.withLock { $0 } == [CGSize(width: 2560, height: 1440)])
     }
 
     @Test("Annotated recognition boxes map back to the original export coordinates")

@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import Synchronization
 import Testing
 import Vision
 @testable import modaShot
@@ -79,17 +80,41 @@ struct OCRPerfTests {
             at: CGPoint(x: 40, y: 90),
             fontSize: 48
         )
-        var sawMain = false
-        TextScan.debugPerformHook = { sawMain = $0 || sawMain }
-        defer { TextScan.debugPerformHook = nil }
+        let callsOnMain = Mutex<[Bool]>([])
+        try await TextScan.$debugPerformHook.withValue({ onMain in callsOnMain.withLock { $0.append(onMain) } }) {
+            let first = try await TextScan.content(image, qr: false, codeMode: true)
+            #expect(first.contains("CACHE"))
+            #expect(TextScan.debugHasCachedRows(for: image, codeMode: true))
+            let second = try await TextScan.content(image, qr: false, codeMode: true)
+            #expect(second == first)
+        }
+        #expect(callsOnMain.withLock { $0 } == [false])
+    }
 
-        let first = try await TextScan.content(image, qr: false, codeMode: true)
-        #expect(first.contains("CACHE"))
-        #expect(!sawMain)
-        #expect(TextScan.debugHasCachedRows(for: image, codeMode: true))
-
-        let second = try await TextScan.content(image, qr: false, codeMode: true)
-        #expect(second == first)
+    @Test("Editor OCR completes on its own pasteboard with a mounted canvas")
+    @MainActor func editorOCRWritesToInjectedPasteboard() async throws {
+        _ = NSApplication.shared
+        let image = try Self.renderTextImage(
+            width: 720, height: 180, text: "BOARD-42", at: CGPoint(x: 28, y: 64), fontSize: 40)
+        let model = EditorModel(Artwork(image), name: "OCR") { _ in }
+        let board = NSPasteboard.withUniqueName()
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 720, height: 180),
+            styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer {
+            model.cancelScan()
+            window.contentView = nil
+            window.close()
+            board.releaseGlobally()
+        }
+        window.contentView = DrawingView(model: model)
+        model.pasteboard = board
+        model.scan(redact: false, codeMode: true)
+        let task = try #require(model.scanTask)
+        await task.value
+        #expect(!model.busy)
+        let copied = try #require(board.string(forType: .string))
+        #expect(copied.contains("BOARD"))
     }
 
     @Test("OCR cache hits for a live image and does not retain it after release")
