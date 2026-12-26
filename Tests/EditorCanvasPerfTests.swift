@@ -167,8 +167,7 @@ struct EditorCanvasPerfTests {
         #expect(full.width == 5120 && full.height == 2880)
     }
 
-    @Test("Editor OCR of annotated 5K artwork renders at recognition size")
-    @MainActor func editorScanUsesRecognitionSize() async throws {
+    @MainActor static func checkEditorScanUsesRecognitionSize() async throws {
         var art = Artwork(try filledImage(width: 5120, height: 2880))
         art.edits.marks = [
             Mark(tool: .rect, a: CGPoint(x: 80, y: 60), b: CGPoint(x: 360, y: 180), ink: Ink(.rect))

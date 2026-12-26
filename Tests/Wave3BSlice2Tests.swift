@@ -172,8 +172,7 @@ struct Wave3BSlice2Tests {
         #expect(writer.status == .completed)
     }
 
-    @Test("Token-level ModaSecretRedactor maps to Vision boundingBox(for:), preserves surrounding text and Display P3, and supports undo/redo")
-    @MainActor func tokenLevelSecretRedactionAndUndo() async throws {
+    @MainActor static func checkTokenLevelSecretRedactionAndUndo() async throws {
         let ghToken = Self.runtimeGitHubToken()
         let oaiToken = Self.runtimeOpenAIToken()
         let password = Self.runtimePassword()

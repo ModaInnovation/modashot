@@ -242,6 +242,23 @@ struct OCRPerfTests {
         #expect(elapsed < .seconds(8))
     }
 
+    // 这三项也会真正调用准确识别。放在同一串行套件，避免脱敏、5K 编辑器和
+    // 坐标映射同时启动 Vision。历史索引、Live Text 和缓存的并发验证仍各自运行。
+    @Test("Editor OCR of annotated 5K artwork renders at recognition size")
+    @MainActor func editorScanUsesRecognitionSize() async throws {
+        try await EditorCanvasPerfTests.checkEditorScanUsesRecognitionSize()
+    }
+
+    @Test("OCR groups observations into rows/columns and toggles language correction in Code Mode")
+    @MainActor func ocrSpatialGroupingAndCodeMode() async throws {
+        try await AIDevWorkflowSlice1Tests.checkOCRSpatialGroupingAndCodeMode()
+    }
+
+    @Test("Token-level ModaSecretRedactor maps to Vision boundingBox(for:), preserves surrounding text and Display P3, and supports undo/redo")
+    @MainActor func tokenLevelSecretRedactionAndUndo() async throws {
+        try await Wave3BSlice2Tests.checkTokenLevelSecretRedactionAndUndo()
+    }
+
     private static func renderTextImage(
         width: Int, height: Int, text: String, at point: CGPoint, fontSize: CGFloat
     ) throws -> CGImage {
