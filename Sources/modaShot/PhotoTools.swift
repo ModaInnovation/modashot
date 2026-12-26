@@ -47,13 +47,112 @@ struct RecognizedLine {
 }
 
 enum TextScan {
-    static func makeRequest(codeMode: Bool = false) -> VNRecognizeTextRequest {
+    enum Recognition: Equatable, Sendable {
+        case accurate
+        case fast
+    }
+
+    // Retina / 4K / 5K 截图先压到该长边再送 Vision；长图则保住短边，避免把小字缩没。
+    static let maxRecognitionEdge = 2560
+    static let minReadableShortEdge = 1440
+    static let longImageAspect: CGFloat = 2.4
+    static let maxLongImageEdge = 8192
+
+    static func makeRequest(codeMode: Bool = false, recognition: Recognition = .accurate) -> VNRecognizeTextRequest {
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
+        request.recognitionLevel = recognition == .fast ? .fast : .accurate
         request.recognitionLanguages = codeMode ? ["en-US", "zh-Hans", "zh-Hant"] : ["zh-Hans", "zh-Hant", "en-US"]
         request.usesLanguageCorrection = !codeMode
         return request
     }
+
+    static func recognitionSize(width: Int, height: Int) -> (width: Int, height: Int) {
+        let w = max(1, width)
+        let h = max(1, height)
+        let longest = max(w, h)
+        let shortest = min(w, h)
+        let aspect = CGFloat(longest) / CGFloat(shortest)
+        var scale: CGFloat = 1
+        if aspect >= longImageAspect {
+            if shortest > maxRecognitionEdge {
+                scale = CGFloat(shortest) / CGFloat(maxRecognitionEdge)
+            }
+            let scaledLong = CGFloat(longest) / scale
+            if scaledLong > CGFloat(maxLongImageEdge) {
+                let longScale = CGFloat(longest) / CGFloat(maxLongImageEdge)
+                let scaledShort = CGFloat(shortest) / longScale
+                if scaledShort >= CGFloat(minReadableShortEdge) {
+                    scale = max(scale, longScale)
+                }
+            }
+        } else if longest > maxRecognitionEdge {
+            scale = CGFloat(longest) / CGFloat(maxRecognitionEdge)
+            let scaledShort = CGFloat(shortest) / scale
+            if scaledShort < CGFloat(minReadableShortEdge), shortest > minReadableShortEdge {
+                scale = CGFloat(shortest) / CGFloat(minReadableShortEdge)
+            }
+        }
+        if scale <= 1.001 { return (w, h) }
+        return (
+            max(1, Int((CGFloat(w) / scale).rounded())),
+            max(1, Int((CGFloat(h) / scale).rounded()))
+        )
+    }
+
+    static func preparedImage(_ image: CGImage) throws -> CGImage {
+        let target = recognitionSize(width: image.width, height: image.height)
+        if target.width == image.width, target.height == image.height { return image }
+        guard let context = Artwork.bitmap(target.width, target.height, colorSpace: image.colorSpace) else {
+            throw ShotError(tr("没有足够的内存来处理这张图片。"))
+        }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: target.width, height: target.height))
+        guard let scaled = context.makeImage() else { throw ShotError(tr("无法缩放图片。")) }
+        return scaled
+    }
+
+    static func renderForRecognition(_ art: Artwork) throws -> CGImage {
+        let size = art.edits.output.size
+        let target = recognitionSize(width: Int(size.width.rounded()), height: Int(size.height.rounded()))
+        if target.width == Int(size.width.rounded()), target.height == Int(size.height.rounded()) {
+            return try art.render()
+        }
+        let scale = max(size.width / CGFloat(target.width), size.height / CGFloat(target.height))
+        return try art.render(scale: max(1, scale))
+    }
+
+    static func runOffMain<T>(_ work: @escaping () throws -> T) async throws -> T {
+        let task = Task.detached(priority: .userInitiated, operation: work)
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    static func perform(_ request: VNRequest, on image: CGImage) async throws {
+        try Task.checkCancellation()
+        let work = VisionWork(image: image, request: request)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    debugPerformHook?(Thread.isMainThread)
+                    do {
+                        try work.handler.perform([work.request])
+                        continuation.resume()
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            work.request.cancel()
+        }
+        try Task.checkCancellation()
+    }
+
+    // 测试用来确认 Vision 没有跑回主线程。
+    nonisolated(unsafe) static var debugPerformHook: ((Bool) -> Void)?
 
     static func groupRows(_ lines: [RecognizedLine]) -> [[RecognizedLine]] {
         let sorted = lines.filter { !$0.text.isEmpty }.sorted { lhs, rhs in
@@ -120,9 +219,18 @@ enum TextScan {
         return CGRect(x: box.minX, y: CGFloat(height) - box.maxY, width: box.width, height: box.height)
     }
 
-    static func readRows(_ image: CGImage, codeMode: Bool = false) throws -> [[RecognizedLine]] {
-        let request = makeRequest(codeMode: codeMode)
-        try VNImageRequestHandler(cgImage: image).perform([request])
+    static func readRows(
+        _ image: CGImage, codeMode: Bool = false, recognition: Recognition = .accurate
+    ) async throws -> [[RecognizedLine]] {
+        if recognition != .fast,
+            let cached = OCRResultCache.shared.rows(for: image, codeMode: codeMode, recognition: recognition)
+        {
+            return cached
+        }
+        let prepared = try await runOffMain { try preparedImage(image) }
+        let request = makeRequest(codeMode: codeMode, recognition: recognition)
+        try await perform(request, on: prepared)
+        // Vision 框是归一化坐标。映射回原图像素，而不是缩小后的识别图。
         let width = image.width
         let height = image.height
         let raw = (request.results ?? []).compactMap { observation -> RecognizedLine? in
@@ -138,44 +246,106 @@ enum TextScan {
                 }
             )
         }
-        return groupRows(raw)
+        let rows = groupRows(raw)
+        if recognition != .fast {
+            OCRResultCache.shared.store(rows, for: image, codeMode: codeMode, recognition: recognition)
+        }
+        return rows
     }
 
-    static func content(_ image: CGImage, qr: Bool, codeMode: Bool = false) throws -> String {
+    static func content(
+        _ image: CGImage, qr: Bool, codeMode: Bool = false, recognition: Recognition = .accurate
+    ) async throws -> String {
         if !qr {
-            return try formatRows(readRows(image, codeMode: codeMode))
+            return try formatRows(await readRows(image, codeMode: codeMode, recognition: recognition))
         }
+        let prepared = try await runOffMain { try preparedImage(image) }
         let request = VNDetectBarcodesRequest()
         request.symbologies = [.qr]
-        try VNImageRequestHandler(cgImage: image).perform([request])
+        try await perform(request, on: prepared)
         return (request.results ?? []).compactMap(\.payloadStringValue).joined(separator: "\n")
     }
 
-    static func read(_ image: CGImage, codeMode: Bool = false) throws -> [RecognizedLine] {
-        try readRows(image, codeMode: codeMode).flatMap { $0 }
+    static func read(_ image: CGImage, codeMode: Bool = false, recognition: Recognition = .accurate) async throws
+        -> [RecognizedLine]
+    {
+        try await readRows(image, codeMode: codeMode, recognition: recognition).flatMap { $0 }
+    }
+
+    static func debugHasCachedRows(
+        for image: CGImage, codeMode: Bool = false, recognition: Recognition = .accurate
+    ) -> Bool {
+        OCRResultCache.shared.rows(for: image, codeMode: codeMode, recognition: recognition) != nil
+    }
+}
+
+private final class VisionWork: @unchecked Sendable {
+    let handler: VNImageRequestHandler
+    let request: VNRequest
+    init(image: CGImage, request: VNRequest) {
+        handler = VNImageRequestHandler(cgImage: image, options: [:])
+        self.request = request
+    }
+}
+
+private final class OCRResultCache: @unchecked Sendable {
+    static let shared = OCRResultCache()
+    private let lock = NSLock()
+    // Weak keys: the cache must not keep a CGImage alive after the caller releases it.
+    private let table = NSMapTable<AnyObject, Bucket>(
+        keyOptions: [.weakMemory, .objectPointerPersonality],
+        valueOptions: .strongMemory
+    )
+
+    private final class Bucket {
+        var results: [(codeMode: Bool, recognition: TextScan.Recognition, rows: [[RecognizedLine]])] = []
+    }
+
+    func rows(for image: CGImage, codeMode: Bool, recognition: TextScan.Recognition) -> [[RecognizedLine]]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let bucket = table.object(forKey: image) else { return nil }
+        return bucket.results.first { $0.codeMode == codeMode && $0.recognition == recognition }?.rows
+    }
+
+    func store(
+        _ rows: [[RecognizedLine]], for image: CGImage, codeMode: Bool, recognition: TextScan.Recognition
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        let bucket = table.object(forKey: image) ?? Bucket()
+        bucket.results.removeAll { $0.codeMode == codeMode && $0.recognition == recognition }
+        bucket.results.append((codeMode: codeMode, recognition: recognition, rows: rows))
+        table.setObject(bucket, forKey: image)
     }
 }
 
 extension EditorModel {
+    func cancelScan() {
+        scanTask?.cancel()
+        scanTask = nil
+        if busy { busy = false }
+    }
     func scan(redact: Bool, codeMode: Bool? = nil) {
-        guard !busy else { return }
         canvas?.finishEditing()
         let snapshot = artwork
         let useCodeMode = !redact && (codeMode ?? settings?.ocrCodeMode ?? Studio.shared.settings.ocrCodeMode)
+        scanTask?.cancel()
         busy = true
         let request = redact ? nil : ClipboardRequest()
         notify(tr("正在识别文字…"))
-        Task {
-            defer { busy = false }
+        scanTask = Task {
+            defer {
+                if !Task.isCancelled { busy = false }
+            }
             do {
                 if redact {
-                    let boxes = try await Task.detached(priority: .userInitiated) {
-                        let image = try snapshot.render()
-                        let rows = try TextScan.readRows(image, codeMode: false)
-                        return SecretRedaction.detectBoxes(
-                            rows: rows, mode: .contacts, rules: "",
-                            bounds: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-                    }.value
+                    let image = try await TextScan.runOffMain { try snapshot.render() }
+                    let rows = try await TextScan.readRows(image, codeMode: false)
+                    let boxes = SecretRedaction.detectBoxes(
+                        rows: rows, mode: .contacts, rules: "",
+                        bounds: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+                    try Task.checkCancellation()
                     guard snapshot.edits == edits, canvas?.window != nil else {
                         notify(tr("画布已更新，请重新识别"))
                         return
@@ -183,9 +353,9 @@ extension EditorModel {
                     applyRedactionBoxes(boxes, style: nil, emptyMessage: tr("未识别到手机号或邮箱"))
                     return
                 }
-                let rows = try await Task.detached(priority: .userInitiated) {
-                    try TextScan.readRows(snapshot.render(), codeMode: useCodeMode)
-                }.value
+                let image = try await TextScan.runOffMain { try snapshot.render() }
+                let rows = try await TextScan.readRows(image, codeMode: useCodeMode)
+                try Task.checkCancellation()
                 guard snapshot.edits == edits, canvas?.window != nil else {
                     notify(tr("画布已更新，请重新识别"))
                     return
@@ -197,32 +367,43 @@ extension EditorModel {
                 let text = TextScan.formatRows(rows)
                 do { try request?.write([text as NSString]) } catch is CancellationError { return }
                 notify(useCodeMode ? tr("已复制 %ld 行（代码模式）", rows.count) : tr("已复制 %ld 行文字", rows.count))
-            } catch { Studio.shared.error(error) }
+            } catch is CancellationError {
+                return
+            } catch {
+                if Task.isCancelled { return }
+                Studio.shared.error(error)
+            }
         }
     }
     func scanSecrets(style: RedactStyle? = nil) {
-        guard !busy else { return }
         canvas?.finishEditing()
         let snapshot = artwork
         let rules = (settings ?? Studio.shared.settings).privateKeywords
+        scanTask?.cancel()
         busy = true
         notify(tr("正在识别文字…"))
-        Task {
-            defer { busy = false }
+        scanTask = Task {
+            defer {
+                if !Task.isCancelled { busy = false }
+            }
             do {
-                let boxes = try await Task.detached(priority: .userInitiated) {
-                    let image = try snapshot.render()
-                    let rows = try TextScan.readRows(image, codeMode: true)
-                    return SecretRedaction.detectBoxes(
-                        rows: rows, mode: .secrets, rules: rules,
-                        bounds: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-                }.value
+                let image = try await TextScan.runOffMain { try snapshot.render() }
+                let rows = try await TextScan.readRows(image, codeMode: true)
+                let boxes = SecretRedaction.detectBoxes(
+                    rows: rows, mode: .secrets, rules: rules,
+                    bounds: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+                try Task.checkCancellation()
                 guard snapshot.edits == edits, canvas?.window != nil else {
                     notify(tr("画布已更新，请重新识别"))
                     return
                 }
                 applyRedactionBoxes(boxes, style: style, emptyMessage: tr("未识别到密钥或敏感令牌"))
-            } catch { Studio.shared.error(error) }
+            } catch is CancellationError {
+                return
+            } catch {
+                if Task.isCancelled { return }
+                Studio.shared.error(error)
+            }
         }
     }
     func applyMasks(_ lines: [RecognizedLine], mode: SecretRedaction.Mode = .contacts, rules: String = "", style: RedactStyle? = nil) {
@@ -296,6 +477,7 @@ final class PinnedImage: ObservableObject {
     private weak var ownerStudio: Studio?
     private var base = CGSize.zero
     private var feedbackTask: Task<Void, Never>?
+    private var ocrTask: Task<Void, Never>?
     var pasteboard: NSPasteboard = .general
     var chooseDestination: (String, UTType) -> ExportDestination? = ExportDestination.choose
     var onClose: (() -> Void)?
@@ -468,17 +650,16 @@ final class PinnedImage: ObservableObject {
         return false
     }
     func ocrText(codeMode: Bool? = nil, pasteboard: NSPasteboard? = nil) {
-        guard !working else { return }
+        ocrTask?.cancel()
         working = true
         let image = image
         let useCodeMode = codeMode ?? Studio.shared.settings.ocrCodeMode
         let request = ClipboardRequest(pasteboard ?? self.pasteboard)
-        Task {
-            defer { working = false }
+        ocrTask = Task {
+            defer { if !Task.isCancelled { working = false } }
             do {
-                let text = try await Task.detached(priority: .userInitiated) {
-                    try TextScan.content(image, qr: false, codeMode: useCodeMode)
-                }.value
+                let text = try await TextScan.content(image, qr: false, codeMode: useCodeMode)
+                try Task.checkCancellation()
                 guard !text.isEmpty else {
                     notify(tr("未识别到内容"))
                     return
@@ -486,7 +667,10 @@ final class PinnedImage: ObservableObject {
                 try request.write([text as NSString])
                 notify(tr("已复制到剪贴板"))
             } catch is CancellationError { return }
-            catch { Studio.shared.error(error) }
+            catch {
+                if Task.isCancelled { return }
+                Studio.shared.error(error)
+            }
         }
     }
     weak var liveTextHost: NSView?
@@ -573,6 +757,9 @@ final class PinnedImage: ObservableObject {
         guard panel != nil || onClose != nil else { return }
         exitLiveText()
         liveTextHost = nil
+        ocrTask?.cancel()
+        ocrTask = nil
+        working = false
         feedbackTask?.cancel()
         panel?.pin = nil
         panel?.contentView = nil

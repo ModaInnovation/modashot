@@ -484,7 +484,7 @@ extension Smoke {
             if live { try await liveScroll(axis, page: full) }
         }
         let page = try page(.down)
-        let lines = try await Task.detached { try TextScan.read(page) }.value
+        let lines = try await TextScan.read(page)
         try check(
             lines.contains { $0.text.contains("本地") } && lines.contains { $0.sensitive && $0.text.contains("@") },
             "中英文文字或邮箱识别失败。")
@@ -660,7 +660,7 @@ extension Smoke {
         let code = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data(payload.utf8)])!.outputImage!
         let large = code.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
         let image = CIContext().createCGImage(large, from: large.extent)!
-        try check(try TextScan.content(image, qr: true) == payload, "未正确读取二维码。")
+        try check(try await TextScan.content(image, qr: true) == payload, "未正确读取二维码。")
         print("冻结选区调整、标注对齐、移除行列、批量拼接、剪贴板、二维码和目标体积导出通过")
     }
 }

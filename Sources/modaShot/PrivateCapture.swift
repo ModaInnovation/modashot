@@ -241,12 +241,10 @@ final class PrivacyReview: ObservableObject {
         let image = image
         let rules = settings.privateKeywords
         do {
-            let detected = try await Task.detached(priority: .userInitiated) {
-                let rows = try TextScan.readRows(image, codeMode: true)
-                return PrivacyMask.detect(
-                    rows: rows, rules: rules,
-                    bounds: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-            }.value
+            let rows = try await TextScan.readRows(image, codeMode: true)
+            let detected = PrivacyMask.detect(
+                rows: rows, rules: rules,
+                bounds: CGRect(x: 0, y: 0, width: image.width, height: image.height))
             guard !Task.isCancelled else { return }
             masks = detected
             previousMasks.removeAll()
