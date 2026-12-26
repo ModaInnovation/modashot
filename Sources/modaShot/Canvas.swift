@@ -259,6 +259,7 @@ final class EditorModel: ObservableObject {
     private var persistedPath: (url: URL, edits: Edits, scale: CGFloat)?
     weak var canvas: DrawingView?
     let liveText = LiveTextController()
+    private var liveTextRecognitionCache: (edits: Edits, image: CGImage)?
 
     init(
         _ art: Artwork, name: String, sample: Bool = false, settings: ScreenshotSettings? = nil,
@@ -338,6 +339,7 @@ final class EditorModel: ObservableObject {
         continuous = coalescing
         next.removeAll()
         edits = updated
+        liveTextRecognitionCache = nil
         onChange(edits)
     }
     func sliderEditingChanged(_ editing: Bool) {
@@ -362,6 +364,7 @@ final class EditorModel: ObservableObject {
             next.append(edits)
             edits = state
         }
+        liveTextRecognitionCache = nil
         onChange(edits)
     }
     func updateInk(_ value: Ink, slider: Bool = false) {
@@ -566,6 +569,15 @@ final class EditorModel: ObservableObject {
         canvas?.needsDisplay = true
     }
 
+    func cachedLiveTextRecognitionImage(for edits: Edits) -> CGImage? {
+        guard let cache = liveTextRecognitionCache, cache.edits == edits else { return nil }
+        return cache.image
+    }
+
+    func storeLiveTextRecognitionImage(_ image: CGImage, edits: Edits) {
+        liveTextRecognitionCache = (edits, image)
+    }
+
     @discardableResult
     func copyLiveTextSelection(pasteboard: NSPasteboard? = nil) -> Bool {
         guard liveTextActive else { return false }
@@ -614,6 +626,12 @@ final class DrawingView: NSView, NSTextViewDelegate {
     private var baseRasterKey: BaseRasterKey?
     private var windowObservers: [NSObjectProtocol] = []
     var cachedBaseRaster: CGImage? { baseRaster }
+    func exportBaseRaster(for artwork: Artwork) -> CGImage? {
+        ensureBaseRaster(for: artwork)
+        let key = BaseRasterKey(crop: artwork.edits.crop, border: artwork.edits.border)
+        guard baseRasterKey == key else { return nil }
+        return baseRaster
+    }
 
     init(model: EditorModel, capture: SelectionView? = nil) {
         self.model = model
@@ -697,8 +715,14 @@ final class DrawingView: NSView, NSTextViewDelegate {
             return
         }
         let snapshot = model.artwork
-        model.liveText.start(in: self, imageRect: artworkRect) {
-            try await Task.detached(priority: .userInitiated) { try snapshot.render() }.value
+        let cached = model.cachedLiveTextRecognitionImage(for: snapshot.edits)
+        model.liveText.start(in: self, imageRect: artworkRect) { [weak model] in
+            if let cached { return cached }
+            let image = try await TextScan.runOffMain { try TextScan.renderForRecognition(snapshot) }
+            await MainActor.run {
+                model?.storeLiveTextRecognitionImage(image, edits: snapshot.edits)
+            }
+            return image
         }
     }
     private var fit: CGFloat {

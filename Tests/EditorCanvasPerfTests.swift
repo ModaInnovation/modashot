@@ -152,6 +152,77 @@ struct EditorCanvasPerfTests {
         canvas.releaseEditorCaches()
         #expect(canvas.cachedBaseRaster == nil)
     }
+
+    @Test("Annotated 5K recognition renders at recognition size instead of a full export bitmap")
+    func annotatedRecognitionUsesRecognitionSize() throws {
+        var art = Artwork(try filledImage(width: 5120, height: 2880))
+        art.edits.marks = [
+            Mark(tool: .rect, a: CGPoint(x: 120, y: 80), b: CGPoint(x: 640, y: 360), ink: Ink(.rect)),
+            Mark(tool: .arrow, a: CGPoint(x: 200, y: 400), b: CGPoint(x: 900, y: 700), ink: Ink(.arrow)),
+        ]
+        let image = try TextScan.renderForRecognition(art)
+        #expect(image.width == 2560 && image.height == 1440)
+        #expect(TextScan.debugLastRecognitionRenderSize?.width == 2560)
+        #expect(TextScan.debugLastRecognitionRenderSize?.height == 1440)
+        let full = try art.render()
+        #expect(full.width == 5120 && full.height == 2880)
+    }
+
+    @Test("Editor OCR of annotated 5K artwork renders at recognition size")
+    @MainActor func editorScanUsesRecognitionSize() async throws {
+        TextScan.debugLastRecognitionRenderSize = nil
+        var art = Artwork(try filledImage(width: 5120, height: 2880))
+        art.edits.marks = [
+            Mark(tool: .rect, a: CGPoint(x: 80, y: 60), b: CGPoint(x: 360, y: 180), ink: Ink(.rect))
+        ]
+        let model = EditorModel(art, name: "scan-5k") { _ in }
+        model.scan(redact: false)
+        for _ in 0..<80 where TextScan.debugLastRecognitionRenderSize == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let size = try #require(TextScan.debugLastRecognitionRenderSize)
+        #expect(size.width == 2560 && size.height == 1440)
+        model.cancelScan()
+    }
+
+    @Test("Annotated recognition boxes map back to the original export coordinates")
+    func annotatedRecognitionBoxesMapToExportCoordinates() throws {
+        let line = RecognizedLine(text: "token", box: CGRect(x: 100, y: 40, width: 80, height: 20))
+        let image = try filledImage(width: 2560, height: 1440)
+        let mapped = TextScan.mapRows([[line]], from: image, to: CGSize(width: 5120, height: 2880))
+        #expect(mapped[0][0].box == CGRect(x: 200, y: 80, width: 160, height: 40))
+        #expect(mapped[0][0].boundingBox(for: mapped[0][0].text.startIndex..<mapped[0][0].text.endIndex).midX == 280)
+    }
+
+    @Test("Full-size export reuses the cached base raster and stays pixel-identical")
+    @MainActor func exportReusesCachedBaseAndMatchesRender() throws {
+        var art = Artwork(try patternedImage(width: 320, height: 200))
+        art.edits.crop = CGRect(x: 10, y: 8, width: 280, height: 170)
+        art.edits.border.index = 2
+        art.edits.border.margin = 16
+        art.edits.marks = [
+            Mark(tool: .rect, a: CGPoint(x: 24, y: 20), b: CGPoint(x: 120, y: 80), ink: Ink(.rect)),
+            Mark(tool: .arrow, a: CGPoint(x: 40, y: 90), b: CGPoint(x: 180, y: 140), ink: Ink(.arrow)),
+        ]
+        let model = EditorModel(art, name: "export-cache") { _ in }
+        let canvas = DrawingView(model: model)
+        canvas.frame = CGRect(x: 0, y: 0, width: 400, height: 280)
+        canvas.refresh()
+        draw(canvas)
+        let cached = try #require(canvas.exportBaseRaster(for: model.artwork))
+        let exported = try model.artwork.render()
+        let reused = try model.artwork.renderForExport(cachedBase: cached)
+        #expect(exported.width == reused.width && exported.height == reused.height)
+        #expect(samePixels(exported, reused))
+
+        let fiveK = Artwork(try patternedImage(width: 640, height: 360, seed: 9))
+        var marked = fiveK
+        marked.edits.marks = [
+            Mark(tool: .rect, a: CGPoint(x: 30, y: 24), b: CGPoint(x: 180, y: 120), ink: Ink(.rect))
+        ]
+        let base = try marked.renderBase()
+        #expect(samePixels(try marked.render(), try marked.render(reusingBase: base)))
+    }
 }
 
 @MainActor
@@ -181,6 +252,15 @@ private func composeBaseAndMarks(_ art: Artwork, dirtyRect: CGRect? = nil) throw
     art.drawMarks(in: g, mosaicCache: nil, dirtyRect: dirtyRect)
     g.restoreGState()
     return try #require(g.makeImage())
+}
+
+private func filledImage(width: Int, height: Int) throws -> CGImage {
+    let context = try #require(Artwork.bitmap(width, height))
+    context.setFillColor(NSColor.white.cgColor)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    context.setFillColor(NSColor.black.cgColor)
+    context.fill(CGRect(x: 40, y: 40, width: 180, height: 48))
+    return try #require(context.makeImage())
 }
 
 private func patternedImage(width: Int, height: Int, seed: Int = 5) throws -> CGImage {

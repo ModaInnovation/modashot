@@ -38,9 +38,11 @@ struct ClipboardRequest {
 }
 
 extension ImageActions {
-    nonisolated static func transferFile(_ art: Artwork, name: String, in directory: URL, scale: CGFloat) throws -> URL {
+    nonisolated static func transferFile(
+        _ art: Artwork, name: String, in directory: URL, scale: CGFloat, cachedBase: CGImage? = nil
+    ) throws -> URL {
         try transferFile(name: name, in: directory) { url in
-            try Artwork.write(try art.render(scale: scale), to: url)
+            try Artwork.write(try art.renderForExport(scale: scale, cachedBase: cachedBase), to: url)
         }
     }
 
@@ -61,9 +63,9 @@ extension ImageActions {
     @discardableResult
     static func deliver(_ art: Artwork, name: String, format: CopyFormat, scale: CGFloat,
         request: ClipboardRequest, directory: URL, existingFile: URL? = nil,
-        png: Task<Data, Error>? = nil) async throws -> URL? {
+        png: Task<Data, Error>? = nil, cachedBase: CGImage? = nil) async throws -> URL? {
         if format == .image {
-            try await copy(art, scale: scale, request: request, png: png)
+            try await copy(art, scale: scale, request: request, png: png, cachedBase: cachedBase)
             return nil
         }
         let file: URL
@@ -81,7 +83,7 @@ extension ImageActions {
             created = true
         } else {
             file = try await Task.detached(priority: .userInitiated) {
-                try transferFile(art, name: name, in: directory, scale: scale)
+                try transferFile(art, name: name, in: directory, scale: scale, cachedBase: cachedBase)
             }.value
             created = true
         }
