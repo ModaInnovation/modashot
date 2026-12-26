@@ -263,6 +263,17 @@ struct Mark: Equatable, Codable {
         default: return CGRect(a, b)
         }
     }
+    // 描边、箭头头部和阴影会超出几何包围盒。脏矩形重绘必须把这些像素算进去。
+    func paintBounds(_ unit: CGFloat) -> CGRect {
+        var pad = (ink.width + 18) * unit
+        if ink.shadow { pad += unit * 6 }
+        if tool == .measure { pad = max(pad, 110 * unit) }
+        if tool == .arrow { pad = max(pad, (ink.width * 6 + 20) * unit) }
+        return bounds(unit).insetBy(dx: -pad, dy: -pad)
+    }
+    func intersectsPaint(_ dirty: CGRect, unit: CGFloat) -> Bool {
+        paintBounds(unit).intersects(dirty)
+    }
     var bend: CGPoint { CGRect(a, b).center.offset(-(b.y - a.y) * 0.24, (b.x - a.x) * 0.24) }
     func path(_ unit: CGFloat) -> CGPath {
         let p = CGMutablePath()
@@ -384,6 +395,12 @@ struct Artwork {
     func draw(in context: CGContext, mosaicCache: NSCache<NSString, CGImage>? = nil) {
         context.saveGState()
         defer { context.restoreGState() }
+        drawBase(in: context)
+        drawMarks(in: context, mosaicCache: mosaicCache)
+    }
+
+    // 裁剪、边框和正向源图像素。编辑器把这一层栅格化后复用，标注变化不必重画 4K/5K 原图。
+    func drawBase(in context: CGContext) {
         let frame = edits.border
         let box = edits.output
         let imageBox = box.insetBy(dx: frame.padding, dy: frame.padding)
@@ -414,21 +431,78 @@ struct Artwork {
         }
         context.translateBy(x: edits.displacement.x, y: edits.displacement.y)
         context.drawUpright(source, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))
-        drawMarks(in: context, mosaicCache: mosaicCache)
     }
 
-    func drawMarks(in context: CGContext, mosaicCache: NSCache<NSString, CGImage>?, livePreview: Bool = false) {
+    func clipMarks(in context: CGContext) {
+        let frame = edits.border
+        let box = edits.output
+        let imageBox = box.insetBy(dx: frame.padding, dy: frame.padding)
+        if frame.index != 0 {
+            let outline = CGPath(
+                roundedRect: imageBox, cornerWidth: frame.radius, cornerHeight: frame.radius, transform: nil)
+            context.addPath(outline)
+            context.clip()
+        } else {
+            context.clip(to: box)
+        }
+        context.translateBy(x: edits.displacement.x, y: edits.displacement.y)
+    }
+
+    func drawMarks(
+        in context: CGContext, mosaicCache: NSCache<NSString, CGImage>?, livePreview: Bool = false,
+        dirtyRect: CGRect? = nil, mosaicPreview: Mark? = nil
+    ) {
         for mark in edits.marks {
+            if let dirtyRect, !mark.intersectsPaint(dirtyRect, unit: unit) { continue }
             if mark.tool == .magnify {
                 drawMagnifier(mark, in: context, live: livePreview)
             } else if livePreview && mark.tool == .mosaic {
                 // 实时和倒计时模式在快门触发后才有像素可采样。
                 context.setFillColor(NSColor(hex: 0x252830).cgColor)
                 context.fill(CGRect(mark.a, mark.b))
+            } else if mosaicPreview == mark, mark.tool == .mosaic, mark.ink.redact != .solid {
+                drawCheapMosaic(mark, in: context)
             } else {
                 draw(mark, in: context, mosaicCache: mosaicCache)
             }
         }
+    }
+
+    private func drawCheapMosaic(_ mark: Mark, in g: CGContext) {
+        let r = CGRect(mark.a, mark.b).integral.intersection(
+            CGRect(x: 0, y: 0, width: source.width, height: source.height))
+        guard !r.isEmpty else { return }
+        g.saveGState()
+        defer { g.restoreGState() }
+        g.setAlpha(1)
+        let maxEdge: CGFloat = 192
+        let factor = min(1, maxEdge / max(r.width, r.height))
+        let w = max(1, Int((r.width * factor).rounded()))
+        let h = max(1, Int((r.height * factor).rounded()))
+        if let fragment = source.cropping(to: r), let small = Self.bitmap(w, h, colorSpace: source.colorSpace) {
+            small.interpolationQuality = .low
+            small.draw(fragment, in: CGRect(x: 0, y: 0, width: w, height: h))
+            if mark.ink.redact == .blur, let scaled = small.makeImage() {
+                let radius = max(1, mark.ink.width * unit * 0.85 * factor)
+                let ci = CIImage(cgImage: scaled)
+                let blurred = ci.clampedToExtent()
+                    .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+                    .cropped(to: ci.extent)
+                let targetSpace = Self.outputColorSpace(for: source.colorSpace)
+                if let image = Self.blurCIContext.createCGImage(
+                    blurred, from: ci.extent, format: .RGBA8, colorSpace: targetSpace)
+                {
+                    g.interpolationQuality = .low
+                    g.drawUpright(image, in: r)
+                }
+            } else if let image = small.makeImage() {
+                g.interpolationQuality = .none
+                g.drawUpright(image, in: r)
+            }
+        }
+        g.setStrokeColor(NSColor.white.withAlphaComponent(0.92).cgColor)
+        g.setLineWidth(max(1, unit))
+        g.stroke(r)
     }
 
     private func draw(_ mark: Mark, in g: CGContext, mosaicCache: NSCache<NSString, CGImage>?) {
@@ -575,6 +649,14 @@ struct Artwork {
         outputColorSpace(for: image.colorSpace)
     }
 
+    static let mosaicCacheCountLimit = 128
+
+    // 4K/5K 文档上单块模糊就可能超过旧的 4 MB 预算。按源图像素给缓存留出多块遮挡的空间。
+    static func mosaicCacheCostLimit(for source: CGImage) -> Int {
+        let bytes = max(1, source.bytesPerRow * source.height)
+        return min(256 * 1024 * 1024, max(32 * 1024 * 1024, bytes))
+    }
+
     static func bitmap(_ width: Int, _ height: Int, colorSpace: CGColorSpace? = nil) -> CGContext? {
         let space = outputColorSpace(for: colorSpace)
         return CGContext(
@@ -612,6 +694,23 @@ struct Artwork {
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSGraphicsContext.current = NSGraphicsContext(cgContext: g, flipped: true)
         draw(in: g)
+        guard let result = g.makeImage() else { throw ShotError(tr("无法生成图片。")) }
+        return result
+    }
+
+    func renderBase() throws -> CGImage {
+        let rect = edits.output
+        guard let g = Self.bitmap(Int(rect.width), Int(rect.height), colorSpace: source.colorSpace) else {
+            throw ShotError(tr("没有足够的内存来处理这张图片。"))
+        }
+        g.translateBy(x: 0, y: rect.height)
+        g.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: g, flipped: true)
+        g.saveGState()
+        drawBase(in: g)
+        g.restoreGState()
         guard let result = g.makeImage() else { throw ShotError(tr("无法生成图片。")) }
         return result
     }

@@ -914,7 +914,7 @@ struct Inspector: View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: 3), spacing: 9) {
             ForEach(BorderStyle.themes.indices, id: \.self) { i in
                 Button {
-                    var frame = model.edits.border
+                    var frame = model.displayedBorder
                     frame.index = i
                     model.updateBorder(frame)
                 } label: {
@@ -929,11 +929,11 @@ struct Inspector: View {
                         }
                     }.frame(height: 43).clipShape(RoundedRectangle(cornerRadius: 8)).overlay(
                         RoundedRectangle(cornerRadius: 8).stroke(
-                            model.edits.border.index == i ? Theme.accent : Theme.rule,
-                            lineWidth: model.edits.border.index == i ? 2 : 1))
+                            model.displayedBorder.index == i ? Theme.accent : Theme.rule,
+                            lineWidth: model.displayedBorder.index == i ? 2 : 1))
                 }.buttonStyle(.plain).help(i == 0 ? tr("无背景") : tr("背景 %ld", i))
                     .accessibilityLabel(i == 0 ? tr("无背景") : tr("背景 %ld", i))
-                    .accessibilityAddTraits(model.edits.border.index == i ? .isSelected : [])
+                    .accessibilityAddTraits(model.displayedBorder.index == i ? .isSelected : [])
             }
         }
         Divider()
@@ -942,8 +942,8 @@ struct Inspector: View {
         borderField(tr("阴影"), \.shadow, 100)
     }
     func borderField(_ title: String, _ key: WritableKeyPath<BorderStyle, CGFloat>, _ max: CGFloat) -> some View {
-        numberField(title, model.edits.border[keyPath: key], 0...max) { value in
-            var style = model.edits.border
+        numberField(title, model.displayedBorder[keyPath: key], 0...max) { value in
+            var style = model.displayedBorder
             if style.index == 0 { style.index = 1 }
             style[keyPath: key] = value
             model.updateBorder(style, slider: true)
