@@ -74,6 +74,7 @@ final class CaptureRecall: BriefHold, ObservableObject {
 
     func keep(_ frame: FrozenFrame, region: CGRect, for id: UUID, lifetime: Duration = .seconds(30)) {
         clear()
+        // 重选只需要这一次实际截取的单屏冻结帧，不保留其他显示器的整屏像素。
         self.frame = frame
         origin = frame.pixelRect(region).origin
         self.id = id
@@ -83,6 +84,7 @@ final class CaptureRecall: BriefHold, ObservableObject {
     override func clear() {
         super.clear()
         frame = nil
+        origin = .zero
         id = nil
     }
 }

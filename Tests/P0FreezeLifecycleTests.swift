@@ -1,0 +1,285 @@
+import AppKit
+import ScreenCaptureKit
+import Testing
+@testable import modaShot
+
+private final class FakeDPIScreen: NSScreen {
+    private let fakeScale: CGFloat
+    private let fakeFrame: CGRect
+
+    init(scale: CGFloat, frame: CGRect) {
+        fakeScale = scale
+        fakeFrame = frame
+        super.init()
+    }
+
+    override var backingScaleFactor: CGFloat { fakeScale }
+    override var frame: NSRect { fakeFrame }
+    override var visibleFrame: NSRect { fakeFrame }
+}
+
+private func makeImage(width: Int, height: Int, rgba: (CGFloat, CGFloat, CGFloat, CGFloat) = (0.2, 0.4, 0.8, 1)) throws -> CGImage {
+    let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    let context = try #require(CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+        space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    context.setFillColor(try #require(CGColor(colorSpace: space, components: [rgba.0, rgba.1, rgba.2, rgba.3])))
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    return try #require(context.makeImage())
+}
+
+private func makeFrame(width: Int, height: Int, size: CGSize) throws -> FrozenFrame {
+    FrozenFrame(image: try makeImage(width: width, height: height), size: size)
+}
+
+@Suite("P0 Freeze lifecycle", .serialized)
+struct P0FreezeLifecycleTests {
+    @Test("Pointer display order prefers the cursor screen")
+    func pointerDisplayIsCapturedFirst() {
+        let ordered = DisplayFreezeLifecycle.orderedDisplayIDs([11, 22, 33], pointerDisplayID: 22)
+        #expect(ordered == [22, 11, 33])
+        #expect(DisplayFreezeLifecycle.orderedDisplayIDs([11, 22], pointerDisplayID: 99) == [11, 22])
+    }
+
+    @Test("Unready secondary panels keep mouse after the pointer display is interactive")
+    func secondaryPlaceholderAcceptsMouseAfterPointerReady() {
+        #expect(DisplayFreezeLifecycle.panelIgnoresMouseEvents(freezingPointer: true, displayHasFrame: false))
+        #expect(!DisplayFreezeLifecycle.panelIgnoresMouseEvents(freezingPointer: true, displayHasFrame: true))
+        #expect(!DisplayFreezeLifecycle.panelIgnoresMouseEvents(freezingPointer: false, displayHasFrame: false))
+        #expect(DisplayFreezeLifecycle.unusedDisplayIDs(stored: [1, 2, 3], keeping: [1]) == [2, 3])
+    }
+
+    @Test("Pointer display stays interactive while a secondary freeze is still pending")
+    @MainActor func pointerDisplayInteractiveBeforeSecondaryFrame() async throws {
+        _ = NSApplication.shared
+        let content = try await SCShareableContent.currentProcess
+        let screen = try #require(NSScreen.main)
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let suite = "modaShot.p0.freeze.pointer.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var delivered: CaptureSource?
+        let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)) {
+            source, _, _, _, _ in delivered = source
+        }
+        defer { session.abandon() }
+
+        session.testingBeginPointerFreeze()
+        let panel = try #require(NSApp.windows.compactMap { $0 as? SelectionPanel }.first {
+            $0.selectionView?.session === session && $0.selectionView?.display.displayID == display.displayID
+        })
+        #expect(panel.ignoresMouseEvents)
+
+        let pointerFrame = try makeFrame(width: 80, height: 50, size: screen.frame.size)
+        session.setFrame(pointerFrame, for: display.displayID)
+        #expect(!panel.ignoresMouseEvents)
+        #expect(session.frame(for: display)?.image === pointerFrame.image)
+
+        session.testingFinishPointerFreeze()
+        session.simulatePendingSecondaryFreeze()
+        let secondaryID = display.displayID &+ 10_000
+        #expect(!session.frozenDisplayIDs.contains(secondaryID))
+        #expect(!panel.ignoresMouseEvents)
+
+        let view = try #require(panel.selectionView)
+        session.activate(view, onClick: true)
+        view.selection = CGRect(x: 12, y: 10, width: 40, height: 24)
+        session.updateArea(view.selection)
+        session.confirm()
+        #expect(delivered?.frozen?.image === pointerFrame.image)
+        #expect(session.frozenDisplayIDs.isEmpty)
+    }
+
+    @Test("Confirm without an in-flight freeze still delivers when no display frame was prepared")
+    @MainActor func confirmWithoutPreparedFrameStillCompletes() async throws {
+        _ = NSApplication.shared
+        let content = try await SCShareableContent.currentProcess
+        let screen = try #require(NSScreen.main)
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let suite = "modaShot.p0.freeze.nofreeze.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var delivered = false
+        let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)) {
+            source, _, _, _, _ in delivered = source != nil
+        }
+        defer { session.abandon() }
+        let view = SelectionView(session: session, display: display, screen: screen)
+        session.activate(view)
+        view.selection = CGRect(x: 20, y: 20, width: 100, height: 80)
+        session.updateArea(view.selection)
+        session.confirm(action: .copyPath)
+        #expect(delivered)
+    }
+
+    @Test("Confirming a selection immediately releases unused display freeze frames")
+    @MainActor func confirmReleasesUnusedDisplayFrames() async throws {
+        _ = NSApplication.shared
+        let content = try await SCShareableContent.currentProcess
+        let screen = try #require(NSScreen.main)
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let suite = "modaShot.p0.freeze.release.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var delivered: CaptureSource?
+        let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)) {
+            source, _, _, _, _ in delivered = source
+        }
+        defer { session.abandon() }
+
+        session.show()
+        let pointerFrame = try makeFrame(width: 64, height: 40, size: screen.frame.size)
+        let secondaryFrame = try makeFrame(width: 48, height: 32, size: CGSize(width: 48, height: 32))
+        let secondaryID = display.displayID &+ 20_000
+        session.setFrame(pointerFrame, for: display.displayID)
+        session.setFrame(secondaryFrame, for: secondaryID)
+        #expect(session.frozenDisplayIDs == [display.displayID, secondaryID])
+
+        session.releaseUnusedDisplayFrames(keeping: [display.displayID])
+        #expect(session.frozenDisplayIDs == [display.displayID])
+        #expect(session.frame(for: display)?.image === pointerFrame.image)
+
+        session.setFrame(secondaryFrame, for: secondaryID)
+        let panel = try #require(NSApp.windows.compactMap { $0 as? SelectionPanel }.first {
+            $0.selectionView?.session === session && $0.selectionView?.display.displayID == display.displayID
+        })
+        let view = try #require(panel.selectionView)
+        session.activate(view, onClick: true)
+        view.selection = CGRect(x: 8, y: 8, width: 30, height: 20)
+        session.updateArea(view.selection)
+        session.simulatePendingSecondaryFreeze()
+        session.confirm()
+        #expect(delivered?.frozen?.image === pointerFrame.image)
+        #expect(session.frozenDisplayIDs.isEmpty)
+    }
+
+    @Test("Cancel immediately releases every display freeze frame")
+    @MainActor func cancelReleasesAllDisplayFrames() async throws {
+        _ = NSApplication.shared
+        let content = try await SCShareableContent.currentProcess
+        let screen = try #require(NSScreen.main)
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let suite = "modaShot.p0.freeze.cancel.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)) {
+            _, _, _, _, _ in
+        }
+        session.show()
+        session.setFrame(try makeFrame(width: 32, height: 20, size: screen.frame.size), for: display.displayID)
+        session.setFrame(try makeFrame(width: 16, height: 10, size: CGSize(width: 16, height: 10)), for: display.displayID &+ 30_000)
+        #expect(session.frozenDisplayIDs.count == 2)
+        session.cancel()
+        #expect(session.frozenDisplayIDs.isEmpty)
+    }
+
+    @Test("FrozenFrame scale follows the frame pixels instead of the main display")
+    @MainActor func mixedDPIFrozenFrameScale() async throws {
+        let oneX = try makeFrame(width: 100, height: 80, size: CGSize(width: 100, height: 80))
+        let twoX = try makeFrame(width: 200, height: 160, size: CGSize(width: 100, height: 80))
+        #expect(oneX.pixelScale == CGSize(width: 1, height: 1))
+        #expect(twoX.pixelScale == CGSize(width: 2, height: 2))
+        #expect(twoX.pixelRect(CGRect(x: 10, y: 8, width: 20, height: 12)) == CGRect(x: 20, y: 16, width: 40, height: 24))
+        let crop = try twoX.cropped(to: CGRect(x: 10, y: 8, width: 20, height: 12))
+        #expect(crop.width == 40 && crop.height == 24)
+
+        let content = try await SCShareableContent.currentProcess
+        let display = try #require(content.displays.first)
+        let suite = "modaShot.p0.freeze.dpi.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)) {
+            _, _, _, _, _ in
+        }
+        defer { session.abandon() }
+        let mainScale = NSScreen.main?.backingScaleFactor ?? 2
+        let fakeScale: CGFloat = mainScale == 1 ? 2 : 1
+        let fakeScreen = FakeDPIScreen(scale: fakeScale, frame: CGRect(x: 0, y: 0, width: 1200, height: 800))
+        let view = SelectionView(session: session, display: display, screen: fakeScreen)
+        let panel = SelectionPanel(
+            contentRect: fakeScreen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let preview = NSView()
+        panel.installContent(selectionView: view, preview: preview)
+        #expect(preview.layer?.contentsScale == fakeScale)
+        panel.contentView = nil
+        panel.close()
+    }
+
+    @Test("Cross-screen window hit testing still uses display coordinates")
+    @MainActor func crossScreenWindowHitTesting() async throws {
+        _ = NSApplication.shared
+        let screen = try #require(NSScreen.main)
+        let window = NSWindow(
+            contentRect: CGRect(x: screen.frame.minX + 60, y: screen.frame.minY + 80, width: 220, height: 140),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "modaShot freeze hit"
+        window.orderFrontRegardless()
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(180))
+
+        let content = try await SCShareableContent.currentProcess
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let suite = "modaShot.p0.freeze.hit.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = SelectionSession(mode: .shot, scope: .window, content: content, settings: ScreenshotSettings(defaults: defaults)) {
+            _, _, _, _, _ in
+        }
+        defer { session.abandon() }
+
+        let cocoaPoint = CGPoint(x: window.frame.midX, y: window.frame.midY)
+        let hit = try #require(session.window(atNSPoint: cocoaPoint))
+        #expect(hit.windowID == CGWindowID(window.windowNumber))
+
+        let local = CGRect(x: 10, y: 12, width: 40, height: 24)
+        let cocoa = session.cocoaRect(for: local, on: screen, display: display)
+        #expect(cocoa.minX == screen.frame.minX + local.minX)
+        #expect(cocoa.maxY == screen.frame.maxY - local.minY)
+
+        if NSScreen.screens.count > 1, let other = NSScreen.screens.first(where: { $0.displayID != screen.displayID }),
+            let otherDisplay = content.displays.first(where: { $0.displayID == other.displayID })
+        {
+            let otherPoint = CGPoint(x: other.frame.midX, y: other.frame.midY)
+            _ = session.window(atNSPoint: otherPoint)
+            let otherCocoa = session.cocoaRect(for: CGRect(x: 4, y: 6, width: 10, height: 8), on: other, display: otherDisplay)
+            #expect(other.frame.contains(CGPoint(x: otherCocoa.midX, y: otherCocoa.midY)))
+        }
+
+        let spanning = CGRect(x: 0, y: 0, width: 80, height: 50)
+        _ = session.externalWindow(in: spanning, on: display)
+    }
+
+    @Test("CaptureRecall keeps one display frame and releases it on timeout, clear, or replacement")
+    @MainActor func captureRecallReleasesSingleDisplayFrame() async throws {
+        let suite = "modaShot.p0.freeze.recall.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = ScreenshotSettings(defaults: defaults)
+        let recall = CaptureRecall(settings: prefs)
+        let first = try makeFrame(width: 120, height: 80, size: CGSize(width: 60, height: 40))
+        let second = try makeFrame(width: 90, height: 60, size: CGSize(width: 90, height: 60))
+        let region = CGRect(x: 10, y: 6, width: 20, height: 12)
+        let firstID = UUID()
+        recall.keep(first, region: region, for: firstID)
+        #expect(recall.frame?.image === first.image)
+        #expect(recall.id == firstID)
+        #expect(recall.origin == CGPoint(x: 20, y: 12))
+
+        let secondID = UUID()
+        recall.keep(second, region: CGRect(x: 4, y: 5, width: 10, height: 8), for: secondID)
+        #expect(recall.frame?.image === second.image)
+        #expect(recall.frame?.image !== first.image)
+        #expect(recall.id == secondID)
+
+        recall.keep(first, region: region, for: firstID, lifetime: .milliseconds(20))
+        for _ in 0..<40 where recall.frame != nil || recall.id != nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(recall.frame == nil && recall.id == nil && recall.origin == .zero)
+
+        recall.keep(second, region: region, for: secondID)
+        recall.clear()
+        #expect(recall.frame == nil && recall.id == nil && recall.origin == .zero)
+    }
+}
