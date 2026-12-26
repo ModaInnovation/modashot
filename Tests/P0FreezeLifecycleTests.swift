@@ -598,6 +598,121 @@ struct P0FreezeLifecycleTests {
         }
     }
 
+    @Test("显示器原点变化后，长图、倒计时和录制使用实时屏内坐标，切回冻结仍用触发帧")
+    @MainActor func refreshedDisplayCoordinates() async throws {
+        _ = NSApplication.shared
+        let screen = try #require(NSScreen.main)
+        let box = CGRect(x: 90, y: 100, width: 320, height: 160)
+        let panel = NSPanel(contentRect: CGRect(x: 90, y: screen.frame.height - box.maxY, width: 320, height: 160),
+            styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false, screen: screen)
+        panel.isReleasedWhenClosed = false
+        defer { panel.close() }
+        let first = try await registeredWindows([panel])
+        let latest = try await registeredWindows([panel])
+        let display = try #require(first.displays.first { $0.displayID == screen.displayID })
+        let moved = try #require(latest.displays.first { $0.displayID == display.displayID })
+        let initial = try #require(first.windows.first { $0.windowID == panel.windowNumber })
+        let document = try #require(latest.windows.first { $0.windowID == initial.windowID })
+        let owner = try #require(initial.owningApplication?.processID)
+        let snapshot = DisplayCaptureCache.WindowSnapshot(first, current: [
+            .init(id: initial.windowID, owner: owner, frame: initial.frame, layer: initial.windowLayer, isOnScreen: true)
+        ])
+        // 只覆盖本次刷新返回的实例。外部文档和显示器同步平移，屏内位置保持不变。
+        final class MovedDisplay: SCDisplay {
+            override var frame: CGRect { super.frame.offsetBy(dx: 400, dy: -40) }
+        }
+        final class MovedWindow: SCWindow {
+            override var frame: CGRect { super.frame.offsetBy(dx: 400, dy: -40) }
+            override var isOnScreen: Bool { true }
+        }
+        final class MissingDisplay: SCShareableContent {
+            override var displays: [SCDisplay] { [] }
+        }
+        try #require(initial !== document && moved !== display && !panel.isVisible)
+        let missing = try await SCShareableContent.currentProcess
+        try #require(missing !== latest && missing !== first)
+        try #require(type(of: missing) == SCShareableContent.self && type(of: moved) == SCDisplay.self
+            && type(of: document) == SCWindow.self)
+        try #require(class_getInstanceSize(MovedDisplay.self) == class_getInstanceSize(SCDisplay.self)
+            && class_getInstanceSize(MovedWindow.self) == class_getInstanceSize(SCWindow.self)
+            && class_getInstanceSize(MissingDisplay.self) == class_getInstanceSize(SCShareableContent.self))
+        object_setClass(missing, MissingDisplay.self)
+        object_setClass(moved, MovedDisplay.self)
+        object_setClass(document, MovedWindow.self)
+        defer {
+            object_setClass(missing, SCShareableContent.self)
+            object_setClass(moved, SCDisplay.self)
+            object_setClass(document, SCWindow.self)
+        }
+        let suite = "modaShot.display.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        settings.freezeScreen = true
+        let bitmap = try #require(Artwork.bitmap(900, 340, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)))
+        bitmap.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+        bitmap.fill(CGRect(x: 0, y: 0, width: 900, height: 340))
+        bitmap.setFillColor(CGColor(srgbRed: 0, green: 1, blue: 0, alpha: 1))
+        bitmap.fill(CGRect(x: box.minX, y: 0, width: box.width, height: 340))
+        let pixels = try #require(bitmap.makeImage())
+        let frame = FrozenFrame(image: pixels, size: screen.frame.size)
+        let point = CGPoint(x: 185, y: 160)
+        enum Scenario: CaseIterable { case scroll, delay, record, pressed, selected, back, missing, resized }
+        for scenario in Scenario.allCases {
+            var results = [SelectionSession.Outcome]()
+            let picker = SelectionSession(mode: .shot, scope: .area, settings: settings, ownPID: -1) {
+                _, outcome in results.append(outcome)
+            }
+            defer { picker.abandon() }
+            picker.attach(first, snapshot: snapshot)
+            for item in first.displays { picker.setFrame(frame, for: item.displayID) }
+            let view = SelectionView(session: picker, display: display, screen: screen)
+            picker.activate(view)
+            view.mouseMoved(with: try view.mouse(.mouseMoved, point))
+            try #require(view.snappedWindow === initial && view.snappedRect == box)
+            if scenario == .scroll { picker.selectCaptureMode(.shot, scroll: .down) }
+            if scenario == .record { picker.selectCaptureMode(.video) }
+            if scenario == .pressed || scenario == .selected {
+                view.mouseDown(with: try view.mouse(.leftMouseDown, point))
+                if scenario == .selected { view.mouseUp(with: try view.mouse(.leftMouseUp, point)) }
+            }
+            if scenario == .resized { view.setFrameSize(CGSize(width: view.bounds.width - 1, height: view.bounds.height)) }
+            picker.latestContent = { scenario == .missing ? missing : latest }
+            let refresh = try #require(picker.refreshWindowList())
+            await refresh.value
+            if scenario != .scroll && scenario != .record { picker.delay = 2 }
+            if scenario == .missing || scenario == .resized {
+                #expect(view.snappedWindow == nil && view.snappedRect.isEmpty)
+                try view.dragBox(x: 90)
+                picker.confirm()
+                guard results.count == 1, case .failed = results.first else {
+                    Issue.record("显示器丢失或尺寸不符时仍能采集。")
+                    continue
+                }
+                continue
+            }
+            if scenario == .back { picker.delay = 0 }
+            let expected = scenario == .back ? initial : document
+            #expect(picker.externalWindow(in: box, on: display) === expected)
+            if scenario != .pressed && scenario != .selected {
+                #expect(view.snappedWindow === expected && view.snappedRect == box)
+                view.mouseDown(with: try view.mouse(.leftMouseDown, point))
+            }
+            if scenario != .selected { view.mouseUp(with: try view.mouse(.leftMouseUp, point)) }
+            if scenario != .scroll { picker.confirm() }
+            let source = try #require(results.first?.source)
+            #expect(results.count == 1 && source.displayID == display.displayID)
+            #expect(picker.clickedWindow === expected && picker.shot.targetPID == owner)
+            #expect(picker.shot.sourceApp == expected.owningApplication?.applicationName)
+            #expect(source.frozen?.image === (scenario == .back ? pixels : nil))
+            let rect = source.configuration().sourceRect
+            #expect(rect == box && rect.contains(point))
+            let crop = try #require(pixels.cropping(to: rect))
+            let color = try #require(NSBitmapImageRep(cgImage: crop).colorAt(x: 160, y: 80)?.usingColorSpace(.sRGB))
+            #expect(color.greenComponent > 0.9 && color.redComponent < 0.1)
+        }
+    }
+
     @Test("冻结时按触发范围遮挡下层，覆盖预热漏窗、放大和缩小", arguments: [nil, 10, 12, 13, 360] as [Int?])
     @MainActor func overlappingWindowRefresh(oldWidth: Int?) async throws {
         _ = NSApplication.shared

@@ -42,11 +42,15 @@ struct OCRPerfTests {
             at: CGPoint(x: 24, y: 64), fontSize: 40)
         let calls = Mutex(0)
         try await TextScan.$debugPerformHook.withValue({ _ in calls.withLock { $0 += 1 } }) {
-            async let plain = TextScan.content(image, qr: false)
-            async let code = TextScan.content(image, qr: false, codeMode: true)
-            let first = try await (plain, code)
-            #expect(try await TextScan.content(image, qr: false) == first.0)
-            #expect(try await TextScan.content(image, qr: false, codeMode: true) == first.1)
+            // 分别做两次真实识别，避免在其他套件启动 Vision 时再同时提交两个冷请求。
+            let plain = try await TextScan.content(image, qr: false)
+            #expect(!TextScan.debugHasCachedRows(for: image, codeMode: true))
+            let code = try await TextScan.content(image, qr: false, codeMode: true)
+            #expect(calls.withLock { $0 } == 2)
+            async let cachedPlain = TextScan.content(image, qr: false)
+            async let cachedCode = TextScan.content(image, qr: false, codeMode: true)
+            let cached = try await (cachedPlain, cachedCode)
+            #expect(cached.0 == plain && cached.1 == code)
         }
         #expect(calls.withLock { $0 } == 2)
     }
