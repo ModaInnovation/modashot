@@ -86,12 +86,45 @@ struct OCRPerfTests {
         let first = try await TextScan.content(image, qr: false, codeMode: true)
         #expect(first.contains("CACHE"))
         #expect(!sawMain)
+        #expect(TextScan.debugHasCachedRows(for: image, codeMode: true))
 
-        TextScan.debugPerformHook = { _ in
-            Issue.record("Cached OCR should not start another Vision request")
-        }
         let second = try await TextScan.content(image, qr: false, codeMode: true)
         #expect(second == first)
+    }
+
+    @Test("OCR cache hits for a live image and does not retain it after release")
+    func cacheHitsLiveImageWithoutRetainingIt() async throws {
+        var image: CGImage? = try Self.renderTextImage(
+            width: 720, height: 180,
+            text: "WEAK-CACHE-7",
+            at: CGPoint(x: 28, y: 64),
+            fontSize: 40
+        )
+        weak let retained = image
+        let first = try await TextScan.content(try #require(image), qr: false, codeMode: true)
+        #expect(first.contains("WEAK"))
+
+        #expect(TextScan.debugHasCachedRows(for: try #require(image), codeMode: true))
+        let second = try await TextScan.content(try #require(image), qr: false, codeMode: true)
+        #expect(second == first)
+        #expect(retained != nil)
+
+        image = nil
+        for _ in 0..<40 where retained != nil {
+            await Task.yield()
+        }
+        #expect(retained == nil)
+
+        let historyImage = try Self.renderTextImage(
+            width: 640, height: 160,
+            text: "FAST-INDEX",
+            at: CGPoint(x: 24, y: 56),
+            fontSize: 36
+        )
+        _ = try await TextScan.content(historyImage, qr: false, recognition: .fast)
+        #expect(!TextScan.debugHasCachedRows(for: historyImage, recognition: .fast))
+        _ = try await TextScan.content(historyImage, qr: false, recognition: .fast)
+        #expect(!TextScan.debugHasCachedRows(for: historyImage, recognition: .fast))
     }
 
     @Test("Cancelling an in-flight OCR task returns promptly")

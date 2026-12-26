@@ -222,7 +222,9 @@ enum TextScan {
     static func readRows(
         _ image: CGImage, codeMode: Bool = false, recognition: Recognition = .accurate
     ) async throws -> [[RecognizedLine]] {
-        if let cached = OCRResultCache.shared.rows(for: image, codeMode: codeMode, recognition: recognition) {
+        if recognition != .fast,
+            let cached = OCRResultCache.shared.rows(for: image, codeMode: codeMode, recognition: recognition)
+        {
             return cached
         }
         let prepared = try await runOffMain { try preparedImage(image) }
@@ -245,7 +247,9 @@ enum TextScan {
             )
         }
         let rows = groupRows(raw)
-        OCRResultCache.shared.store(rows, for: image, codeMode: codeMode, recognition: recognition)
+        if recognition != .fast {
+            OCRResultCache.shared.store(rows, for: image, codeMode: codeMode, recognition: recognition)
+        }
         return rows
     }
 
@@ -267,6 +271,12 @@ enum TextScan {
     {
         try await readRows(image, codeMode: codeMode, recognition: recognition).flatMap { $0 }
     }
+
+    static func debugHasCachedRows(
+        for image: CGImage, codeMode: Bool = false, recognition: Recognition = .accurate
+    ) -> Bool {
+        OCRResultCache.shared.rows(for: image, codeMode: codeMode, recognition: recognition) != nil
+    }
 }
 
 private final class VisionWork: @unchecked Sendable {
@@ -281,25 +291,21 @@ private final class VisionWork: @unchecked Sendable {
 private final class OCRResultCache: @unchecked Sendable {
     static let shared = OCRResultCache()
     private let lock = NSLock()
-    private var entries: [Entry] = []
-    private let limit = 8
+    // Weak keys: the cache must not keep a CGImage alive after the caller releases it.
+    private let table = NSMapTable<AnyObject, Bucket>(
+        keyOptions: [.weakMemory, .objectPointerPersonality],
+        valueOptions: .strongMemory
+    )
 
-    private struct Entry {
-        let image: CGImage
-        let codeMode: Bool
-        let recognition: TextScan.Recognition
-        let rows: [[RecognizedLine]]
+    private final class Bucket {
+        var results: [(codeMode: Bool, recognition: TextScan.Recognition, rows: [[RecognizedLine]])] = []
     }
 
     func rows(for image: CGImage, codeMode: Bool, recognition: TextScan.Recognition) -> [[RecognizedLine]]? {
         lock.lock()
         defer { lock.unlock() }
-        guard let index = entries.firstIndex(where: {
-            $0.image === image && $0.codeMode == codeMode && $0.recognition == recognition
-        }) else { return nil }
-        let entry = entries.remove(at: index)
-        entries.append(entry)
-        return entry.rows
+        guard let bucket = table.object(forKey: image) else { return nil }
+        return bucket.results.first { $0.codeMode == codeMode && $0.recognition == recognition }?.rows
     }
 
     func store(
@@ -307,11 +313,10 @@ private final class OCRResultCache: @unchecked Sendable {
     ) {
         lock.lock()
         defer { lock.unlock() }
-        entries.removeAll {
-            $0.image === image && $0.codeMode == codeMode && $0.recognition == recognition
-        }
-        entries.append(Entry(image: image, codeMode: codeMode, recognition: recognition, rows: rows))
-        if entries.count > limit { entries.removeFirst(entries.count - limit) }
+        let bucket = table.object(forKey: image) ?? Bucket()
+        bucket.results.removeAll { $0.codeMode == codeMode && $0.recognition == recognition }
+        bucket.results.append((codeMode: codeMode, recognition: recognition, rows: rows))
+        table.setObject(bucket, forKey: image)
     }
 }
 
