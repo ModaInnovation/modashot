@@ -407,6 +407,7 @@
 "无法分配长图内存。" = "Not enough memory for a scrolling capture.";
 "无法拼接图片。" = "Could not stitch the images together.";
 "无法生成截图。" = "Could not create a screenshot.";
+"无法确认目标窗口，请重新截图。" = "Could not verify the selected window. Please take another screenshot.";
 "无法裁切冻结画面。" = "Could not crop the frozen frame.";
 "显示指针" = "Show Pointer";
 "未匹配，请稍回滚" = "No match. Scroll back slightly.";

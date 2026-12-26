@@ -667,6 +667,8 @@ final class SelectionSession: ObservableObject {
     // 按下快捷键时的窗口次序。占位遮罩出现后再取列表时，要排除这些遮罩窗。
     private var order: [CGWindowID]?
     private var pendingWindows: [CGWindowID: DisplayCaptureCache.Window] = [:]
+    // 刷新失败的候选仍遮住冻结画面里的下层窗口。旧对象仅用于悬停，不能用于取帧。
+    private var blockedWindows: [CGWindowID: (window: SCWindow, trigger: DisplayCaptureCache.Window)] = [:]
     var overlayWindowIDs: Set<CGWindowID> {
         Set(panels.compactMap { panel in
             let id = CGWindowID(panel.windowNumber)
@@ -743,12 +745,15 @@ final class SelectionSession: ObservableObject {
     func installWindows(_ candidates: [SCWindow], snapshot: DisplayCaptureCache.WindowSnapshot) {
         order = snapshot.order
         pendingWindows = snapshot.changes
-        windows = candidates
+        blockedWindows.removeAll()
+        windows = pendingWindows.isEmpty ? candidates : candidates.filter { window in
+            guard let now = pendingWindows[window.windowID] else { return true }
+            return Self.isSelectable(layer: now.layer, bundleID: window.owningApplication?.bundleIdentifier, frame: now.frame)
+        }
     }
     static func orderedWindows(_ content: SCShareableContent, order: [CGWindowID]? = nil) -> [SCWindow] {
         let available = content.windows.filter {
-            $0.isOnScreen && $0.frame.width > 12 && $0.frame.height > 12
-                && isSelectable(layer: $0.windowLayer, bundleID: $0.owningApplication?.bundleIdentifier)
+            $0.isOnScreen && isSelectable(layer: $0.windowLayer, bundleID: $0.owningApplication?.bundleIdentifier, frame: $0.frame)
         }
         let byID = Dictionary(uniqueKeysWithValues: available.map { ($0.windowID, $0) })
         return (order ?? visibleWindowIDs()).compactMap { byID[$0] }
@@ -766,7 +771,20 @@ final class SelectionSession: ObservableObject {
         guard !closed else { return }
         let target = active?.hovered.flatMap { pendingWindows[$0.windowID] }
         // 只替换触发时已过期的候选。迟到的列表不能覆盖已按正确几何冻结的首帧。
-        windows = pendingWindows.isEmpty ? candidates : candidates.filter { pendingWindows[$0.windowID]?.matches($0) != false }
+        guard !pendingWindows.isEmpty else {
+            windows = candidates
+            active?.updateHover()
+            return
+        }
+        let verified = candidates.filter { pendingWindows[$0.windowID]?.matches($0) != false }
+        let resolved = Set(verified.map(\.windowID))
+        for window in windows ?? [] {
+            let id = window.windowID
+            if let trigger = pendingWindows[id], !resolved.contains(id) {
+                blockedWindows[id] = (window, trigger)
+            }
+        }
+        windows = verified
         pendingWindows.removeAll()
         guard let target, let action = pendingAction else {
             active?.updateHover(replacingWindow: target != nil)
@@ -774,7 +792,7 @@ final class SelectionSession: ObservableObject {
         }
         // 确认早于列表到达，仅恢复同一身份和几何的操作，禁止落到下层窗口。
         guard let window = windows?.first(where: target.matches) else {
-            fail(ShotError(tr("无法生成截图。")))
+            fail(ShotError(tr("无法确认目标窗口，请重新截图。")))
             return
         }
         active?.hovered = window
@@ -782,7 +800,8 @@ final class SelectionSession: ObservableObject {
         pendingAction = action
         consumePendingAction()
     }
-    static func isSelectable(layer: Int, bundleID: String?) -> Bool {
+    static func isSelectable(layer: Int, bundleID: String?, frame: CGRect? = nil) -> Bool {
+        if let frame, !(frame.width > 12 && frame.height > 12) { return false }
         guard layer >= 0, layer < CGWindowLevelForKey(.screenSaverWindow) else { return false }
         // 程序坞在所在屏幕铺了一层整屏透明窗口，层级高于普通窗口，不排除会挡住其下所有窗口的命中。
         return !(bundleID == "com.apple.dock" && layer == CGWindowLevelForKey(.dockWindow))
@@ -877,7 +896,7 @@ final class SelectionSession: ObservableObject {
             pendingAction = nil
             clearWindowFrames()
         }
-        guard pendingWindows[id] == nil else { return }
+        guard pendingWindows[id] == nil, blockedWindows[id] == nil else { return }
         let shot = shot
         let displayID = active?.display.displayID ?? NSScreen.pointerDisplay?.displayID
         windowFrames[id] = captureWindow(window, shot, displayID, windowDisplays)
@@ -1196,7 +1215,7 @@ final class SelectionSession: ObservableObject {
         active?.reset()
     }
     fileprivate func bounds(of window: SCWindow) -> CGRect {
-        pendingWindows[window.windowID]?.frame ?? window.frame
+        pendingWindows[window.windowID]?.frame ?? blockedWindows[window.windowID]?.trigger.frame ?? window.frame
     }
     func window(at point: CGPoint) -> SCWindow? {
         if windows == nil, let content { windows = Self.orderedWindows(content, order: order) }
@@ -1204,6 +1223,15 @@ final class SelectionSession: ObservableObject {
             let selectable = (mode == .shot && shot.scroll == nil) || (window.windowLayer == 0
                 && window.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier)
             return selectable && bounds(of: window).contains(point)
+        }
+        if freezes, !blockedWindows.isEmpty {
+            // 只检查实际命中窗口之前的遮挡，局部重叠时仍可点选下层露出的部分。
+            for id in order ?? [] {
+                if id == hit?.windowID { break }
+                guard let blocked = blockedWindows[id], blocked.trigger.frame.contains(point) else { continue }
+                guard scope == .window, blocked.trigger.owner == blocked.window.owningApplication?.processID else { return nil }
+                return blocked.window
+            }
         }
         if let hit, let now = pendingWindows[hit.windowID], now.owner != hit.owningApplication?.processID { return nil }
         return hit
@@ -1390,6 +1418,10 @@ final class SelectionSession: ObservableObject {
         let allowsOverride = (reviewing && !shot.isPrivate) || canQuickWindowAction
         guard let view = active, !closed, !suspended,
             (action == nil && command == nil) || allowsOverride else { return }
+        if scope == .window, let id = view.hovered?.windowID, blockedWindows[id] != nil {
+            fail(ShotError(tr("无法确认目标窗口，请重新截图。")))
+            return
+        }
         let waitingForWindow = scope == .window && view.hovered.flatMap { pendingWindows[$0.windowID] } != nil
         if waitingForWindow || (freezeCapturePending && frame(for: view.display) == nil) {
             enqueue(.confirm(action, command, windowShadow))
