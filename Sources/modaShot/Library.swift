@@ -421,6 +421,55 @@ final class PreviewPanel: NSPanel {
     }
 }
 
+// 预览卡只常驻缩略图。全分辨率像素在磁盘 PNG 就绪后释放，复制/拖出/保存/编辑时再按需加载。
+final class PreviewRaster: @unchecked Sendable {
+    private let lock = NSLock()
+    private var full: CGImage?
+    let file: URL?
+    let edits: Edits
+    let sourceWidth: Int
+    let sourceHeight: Int
+
+    init(image: CGImage, file: URL?, edits: Edits) {
+        full = image
+        self.file = file
+        self.edits = edits
+        sourceWidth = image.width
+        sourceHeight = image.height
+    }
+
+    var residentFullPixels: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let full else { return 0 }
+        return full.width * full.height
+    }
+
+    var holdsFullRaster: Bool { residentFullPixels > 0 }
+
+    @discardableResult
+    func releaseIfFileReady() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let file, FileManager.default.fileExists(atPath: file.path) else { return false }
+        full = nil
+        return true
+    }
+
+    func loadFull() throws -> CGImage {
+        lock.lock()
+        if let full {
+            lock.unlock()
+            return full
+        }
+        lock.unlock()
+        guard let file else { throw ShotError(tr("这张图片无法打开，请选择 PNG、JPEG 或其他系统支持的图片。")) }
+        var art = Artwork(try Artwork.load(file))
+        art.edits = edits
+        return try art.render()
+    }
+}
+
 @MainActor
 final class PreviewCard: NSObject, ObservableObject {
     enum Result: String {
@@ -432,6 +481,8 @@ final class PreviewCard: NSObject, ObservableObject {
 
     let entry: Recent
     let image: CGImage
+    let sourceWidth: Int
+    let sourceHeight: Int
     let size: CGSize
     let alwaysShowTools: Bool
     private let onLeft: Bool
@@ -456,11 +507,24 @@ final class PreviewCard: NSObject, ObservableObject {
     private var localKeyMonitor: Any?
     private var hoverHotKeys: [UInt32] = []
     private let dragFileCache = DragFileCache()
+    private let raster: PreviewRaster
+    private var rasterRelease: Task<Void, Never>?
     var onClose: (() -> Void)?
+    var residentFullPixels: Int { raster.residentFullPixels }
+    var holdsFullRaster: Bool { raster.holdsFullRaster }
 
     init(_ entry: Recent, image: CGImage, settings: ScreenshotSettings) {
         self.entry = entry
-        self.image = image
+        let photo: PhotoEntry? = {
+            if case .image(let photo) = entry.media { return photo }
+            return nil
+        }()
+        let raster = PreviewRaster(image: image, file: photo?.file, edits: photo?.edits ?? Artwork(image).edits)
+        self.raster = raster
+        sourceWidth = image.width
+        sourceHeight = image.height
+        let display = Self.thumbnail(image, maxEdge: 480)
+        self.image = display
         onLeft = settings.onLeft
         duration = settings.duration
         alwaysShowTools = settings.alwaysShowTools
@@ -484,13 +548,48 @@ final class PreviewCard: NSObject, ObservableObject {
             size = CGSize(width: previewWidth, height: max(minimumHeight, (height * scale).rounded()))
         }
         super.init()
+        raster.releaseIfFileReady()
+        scheduleRasterRelease()
         if let longAxis {
             let cross = Int(longAxis == .vertical ? size.width : size.height) * 2
+            // 分块只短暂读取全图，完成后预览卡只保留缩小后的条带。
             Task { [weak self] in
                 let tiles = await Task.detached(priority: .userInitiated) {
                     LongImage.tiles(image, axis: longAxis, cross: cross)
                 }.value
                 self?.tiles = tiles
+            }
+        }
+    }
+
+    static func thumbnail(_ image: CGImage, maxEdge: Int) -> CGImage {
+        let edge = max(image.width, image.height)
+        guard edge > maxEdge, maxEdge > 0 else { return image }
+        let scale = CGFloat(maxEdge) / CGFloat(edge)
+        let width = max(1, Int((CGFloat(image.width) * scale).rounded()))
+        let height = max(1, Int((CGFloat(image.height) * scale).rounded()))
+        guard let context = Artwork.bitmap(width, height, colorSpace: image.colorSpace) else { return image }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage() ?? image
+    }
+
+    func fullResolutionImage() throws -> CGImage {
+        try raster.loadFull()
+    }
+
+    @discardableResult
+    func releaseResidentRaster() -> Bool {
+        raster.releaseIfFileReady()
+    }
+
+    private func scheduleRasterRelease() {
+        rasterRelease?.cancel()
+        rasterRelease = Task { [weak self] in
+            for _ in 0..<80 {
+                guard let self, !Task.isCancelled else { return }
+                if self.raster.releaseIfFileReady() { return }
+                try? await Task.sleep(for: .milliseconds(50))
             }
         }
     }
@@ -517,12 +616,12 @@ final class PreviewCard: NSObject, ObservableObject {
         let provider = NSItemProvider()
         let name = CaptureName.sanitized(entry.name, fallback: "modaShot")
         provider.suggestedName = name
-        let image = image
+        let raster = raster
         let scale = saveScale
         let cache = dragFileCache
         let resolveFile: @Sendable () throws -> URL = {
             try cache.resolve(in: targetDirectory) {
-                try ImageActions.transferFile(Artwork(image), name: name, in: targetDirectory, scale: scale)
+                try ImageActions.transferFile(Artwork(try raster.loadFull()), name: name, in: targetDirectory, scale: scale)
             }
         }
         provider.registerFileRepresentation(forTypeIdentifier: UTType.png.identifier, fileOptions: [], visibility: .all) { done in
@@ -570,7 +669,6 @@ final class PreviewCard: NSObject, ObservableObject {
         working = true
         notice = nil
         timer?.cancel()
-        let art = Artwork(image)
         let request = ClipboardRequest(pasteboard ?? self.pasteboard)
         let existing = persistedFile.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
         let targetDir = directory ?? transferDirectory
@@ -580,6 +678,7 @@ final class PreviewCard: NSObject, ObservableObject {
                 schedule()
             }
             do {
+                let art = Artwork(try fullResolutionImage())
                 if let file = try await ImageActions.deliver(art, name: entry.name, format: .path, scale: copyScale,
                     request: request, directory: targetDir, existingFile: existing) {
                     persistedFile = file
@@ -648,6 +747,8 @@ final class PreviewCard: NSObject, ObservableObject {
     }
 
     func close() {
+        rasterRelease?.cancel()
+        rasterRelease = nil
         scanTask?.cancel()
         scanTask = nil
         working = false
@@ -692,8 +793,10 @@ final class PreviewCard: NSObject, ObservableObject {
     }
     func pin() {
         guard let screen = panel?.screen ?? NSScreen.main else { return }
-        Studio.shared.showPin(image, on: screen)
-        close()
+        do {
+            Studio.shared.showPin(try fullResolutionImage(), on: screen)
+            close()
+        } catch { Studio.shared.error(error) }
     }
     func scan(qr: Bool, codeMode: Bool? = nil, pasteboard: NSPasteboard = .general) {
         scanTask?.cancel()
@@ -701,7 +804,6 @@ final class PreviewCard: NSObject, ObservableObject {
         notice = nil
         timer?.cancel()
         let request = ClipboardRequest(pasteboard)
-        let image = image
         let useCodeMode = codeMode ?? Studio.shared.settings.ocrCodeMode
         scanTask = Task {
             defer {
@@ -711,6 +813,7 @@ final class PreviewCard: NSObject, ObservableObject {
                 }
             }
             do {
+                let image = try fullResolutionImage()
                 let text = try await TextScan.content(image, qr: qr, codeMode: useCodeMode)
                 try Task.checkCancellation()
                 guard panel != nil else { return }
@@ -732,7 +835,6 @@ final class PreviewCard: NSObject, ObservableObject {
         working = true
         notice = nil
         timer?.cancel()
-        let art = Artwork(image)
         let request = copy ? ClipboardRequest(pasteboard ?? .general) : nil
         Task {
             defer {
@@ -740,6 +842,7 @@ final class PreviewCard: NSObject, ObservableObject {
                 schedule()
             }
             do {
+                let art = Artwork(try fullResolutionImage())
                 if let request {
                     try await ImageActions.deliver(art, name: entry.name, format: format, scale: copyScale,
                         request: request, directory: Studio.shared.sessionURL)
@@ -778,7 +881,7 @@ struct PreviewView: View {
             .background(Color(nsColor: Theme.workspace))
             .overlay(alignment: .top) {
                 if card.longAxis != nil {
-                    Text(verbatim: "\(card.image.width) × \(card.image.height)")
+                    Text(verbatim: "\(card.sourceWidth) × \(card.sourceHeight)")
                         .font(.caption.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
                         .foregroundStyle(Theme.ink)
                         .padding(.horizontal, 8).frame(height: 22)

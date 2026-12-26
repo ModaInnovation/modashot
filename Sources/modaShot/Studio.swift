@@ -617,6 +617,14 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         if !pins.contains(where: { $0 === pin }) {
             pins.append(pin)
         }
+        convergePinMemory()
+    }
+    func convergePinMemory() {
+        let limit = PinnedImage.residentLimit
+        guard pins.count > limit else { return }
+        for pin in pins.dropLast(limit) {
+            pin.degradeRaster(directory: sessionURL)
+        }
     }
     func unregisterPin(_ pin: PinnedImage) {
         pins.removeAll { $0 === pin }
