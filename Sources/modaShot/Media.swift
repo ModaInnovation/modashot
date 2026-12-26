@@ -113,8 +113,15 @@ struct FrozenFrame {
     let image: CGImage
     let size: CGSize
 
+    // 倍率只由本帧像素和点尺寸决定，避免 mixed-DPI 时误用主屏 scale。
+    var pixelScale: CGSize {
+        CGSize(
+            width: size.width > 0 ? CGFloat(image.width) / size.width : 1,
+            height: size.height > 0 ? CGFloat(image.height) / size.height : 1)
+    }
+
     func pixelRect(_ region: CGRect) -> CGRect {
-        region.applying(CGAffineTransform(scaleX: CGFloat(image.width) / size.width, y: CGFloat(image.height) / size.height)).integral
+        region.applying(CGAffineTransform(scaleX: pixelScale.width, y: pixelScale.height)).integral
     }
 
     func cropped(to region: CGRect?) throws -> CGImage {

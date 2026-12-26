@@ -1766,8 +1766,9 @@ extension Studio {
             return
         }
         dismissScanNotice()
+        // 新截屏开始即释放 30 秒重选用的整屏冻结帧，避免与本轮多屏冻结叠在一起。
+        recall.clear()
         if shortcut == .privateShot {
-            recall.clear()
             discarded.clear()
         }
         keys.cancel()
