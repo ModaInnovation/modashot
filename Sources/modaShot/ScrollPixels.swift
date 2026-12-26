@@ -9,13 +9,16 @@ final class ScrollPixels: @unchecked Sendable {
     let rowBytes: Int
     let colorSpace: CGColorSpace
     let isFileBacked: Bool
+    // 测试探针：本实例是否走过二次整图 draw。
+    let usedFullFrameDraw: Bool
     private let release: () -> Void
     static var defaultColorSpace: CGColorSpace { Artwork.defaultColorSpace }
     private static let info = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
     private init(
         _ base: UnsafeMutableRawPointer, _ width: Int, _ height: Int, _ rowBytes: Int,
-        colorSpace: CGColorSpace, isFileBacked: Bool, release: @escaping () -> Void
+        colorSpace: CGColorSpace, isFileBacked: Bool, usedFullFrameDraw: Bool = false,
+        release: @escaping () -> Void
     ) {
         self.base = base
         self.width = width
@@ -23,7 +26,13 @@ final class ScrollPixels: @unchecked Sendable {
         self.rowBytes = rowBytes
         self.colorSpace = colorSpace
         self.isFileBacked = isFileBacked
+        self.usedFullFrameDraw = usedFullFrameDraw
         self.release = release
+    }
+
+    // 稀疏采样指纹，尺寸或内容变化时先短路，避免立刻做整图 memcmp。画布会持续写入，因此每次按当前像素计算。
+    var fingerprint: UInt64 {
+        Self.fingerprint(base: base, width: width, height: height, bytesPerRow: rowBytes)
     }
     deinit { release() }
 
@@ -48,7 +57,8 @@ final class ScrollPixels: @unchecked Sendable {
     convenience init?(
         width: Int, height: Int, onDisk: Bool,
         colorSpace: CGColorSpace = ScrollPixels.defaultColorSpace,
-        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory,
+        usedFullFrameDraw: Bool = false
     ) {
         guard width > 0, height > 0 else { return nil }
         let bytes = width.multipliedReportingOverflow(by: 4)
@@ -71,15 +81,81 @@ final class ScrollPixels: @unchecked Sendable {
         guard let base, base != MAP_FAILED else { return nil }
         self.init(
             base, width, height, rowBytes,
-            colorSpace: Artwork.outputColorSpace(for: colorSpace), isFileBacked: onDisk
+            colorSpace: Artwork.outputColorSpace(for: colorSpace), isFileBacked: onDisk,
+            usedFullFrameDraw: usedFullFrameDraw
         ) { munmap(base, count) }
     }
 
     convenience init?(_ image: CGImage) {
-        self.init(width: image.width, height: image.height, onDisk: false, colorSpace: Artwork.outputColorSpace(for: image))
+        // 截图已是 32BGRA 且色域可直接输出时，按原行跨距包装像素，避免二次整图绘制和匿名位图。
+        if let wrap = Self.directBGRAWrap(image) {
+            self.init(
+                wrap.base, wrap.width, wrap.height, wrap.rowBytes,
+                colorSpace: wrap.colorSpace, isFileBacked: false, release: wrap.release)
+            return
+        }
+        self.init(
+            width: image.width, height: image.height, onDisk: false,
+            colorSpace: Artwork.outputColorSpace(for: image), usedFullFrameDraw: true)
         guard let g = context else { return nil }
         g.setBlendMode(.copy)
         g.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    }
+
+    // 仅包装已经是 BGRA、且色域无需转换的图；Display P3 与 bytesPerRow 原样保留。
+    static func isDirectBGRA(_ image: CGImage) -> Bool {
+        guard image.bitsPerComponent == 8, image.bitsPerPixel == 32, image.width > 0, image.height > 0,
+            image.bytesPerRow >= image.width * 4,
+            image.bitmapInfo.contains(.byteOrder32Little)
+        else { return false }
+        switch image.alphaInfo {
+        case .premultipliedFirst, .first, .noneSkipFirst: break
+        default: return false
+        }
+        let output = Artwork.outputColorSpace(for: image)
+        guard let space = image.colorSpace, space.name == output.name else { return false }
+        return true
+    }
+
+    private static func directBGRAWrap(_ image: CGImage) -> (
+        base: UnsafeMutableRawPointer, width: Int, height: Int, rowBytes: Int,
+        colorSpace: CGColorSpace, release: () -> Void
+    )? {
+        guard isDirectBGRA(image), let data = image.dataProvider?.data else { return nil }
+        let needed = (image.height - 1) * image.bytesPerRow + image.width * 4
+        guard CFDataGetLength(data) >= needed, let bytes = CFDataGetBytePtr(data) else { return nil }
+        let retainedData = Unmanaged.passRetained(data)
+        let retainedImage = Unmanaged.passRetained(image)
+        return (
+            UnsafeMutableRawPointer(mutating: bytes), image.width, image.height, image.bytesPerRow,
+            Artwork.outputColorSpace(for: image),
+            {
+                retainedData.release()
+                retainedImage.release()
+            }
+        )
+    }
+
+    static func fingerprint(base: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        @inline(__always) func mix(_ word: UInt64) {
+            hash ^= word
+            hash &*= 1_099_511_628_211
+        }
+        mix(UInt64(bitPattern: Int64(width)))
+        mix(UInt64(bitPattern: Int64(height)))
+        let sampleRows = min(height, 24)
+        let sampleCols = min(width, 24)
+        guard sampleRows > 0, sampleCols > 0, bytesPerRow >= width * 4 else { return hash }
+        for ry in 0..<sampleRows {
+            let y = min(height - 1, (ry * height + height / 2) / sampleRows)
+            let rowOffset = y * bytesPerRow
+            for cx in 0..<sampleCols {
+                let x = min(width - 1, (cx * width + width / 2) / sampleCols)
+                mix(UInt64(base.loadUnaligned(fromByteOffset: rowOffset + x * 4, as: UInt32.self)))
+            }
+        }
+        return hash
     }
 
     private static func temporaryFile(_ count: Int, in folder: URL) -> Int32? {
@@ -136,6 +212,7 @@ final class ScrollPixels: @unchecked Sendable {
     // 尺寸一致时直接比像素，静止帧可以跳过亮度采样和位移搜索。
     func hasSamePixels(as other: ScrollPixels) -> Bool {
         guard width == other.width, height == other.height else { return false }
+        if fingerprint != other.fingerprint { return false }
         if rowBytes == other.rowBytes {
             return memcmp(base, other.base, rowBytes * height) == 0
         }

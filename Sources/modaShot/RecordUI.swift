@@ -237,6 +237,7 @@ final class Recorder: ObservableObject {
                 let captureSource: CaptureSource
                 let overlayIDs = ScrollCapture.validOverlayIDs([borderPanel?.windowNumber, panel?.windowNumber])
                 if initialSource.filter.style == .display, let displayID = screen?.displayID, !overlayIDs.isEmpty {
+                    // 录屏启动与滚动截图共用 overlay 排除：窗口已可见时复用快照，只在尚未出现时短重试。
                     captureSource = await ScrollCapture.excludingOwnOverlays(
                         from: initialSource, displayID: displayID, overlayIDs: overlayIDs,
                         hideDesktopIcons: false, excludeOwnApp: Self.excludeOwnAppForRecording
