@@ -47,6 +47,11 @@ struct BoxDrag {
 
 let selectionDim = NSColor(calibratedRed: 0.08, green: 0.10, blue: 0.14, alpha: 0.42)
 
+private struct BaseRasterKey: Equatable {
+    var crop: CGRect
+    var border: BorderStyle
+}
+
 @MainActor
 private struct CanvasVisualState: Equatable {
     var edits: Edits
@@ -56,7 +61,7 @@ private struct CanvasVisualState: Equatable {
     var zoom: CGFloat
     var fitted: CGFloat
     init(_ model: EditorModel) {
-        edits = model.edits
+        edits = model.displayedEdits
         tool = model.tool
         selection = model.selection
         cropping = model.cropping
@@ -211,8 +216,20 @@ final class EditorModel: ObservableObject {
     let name: String
     let onChange: (Edits) -> Void
     @Published private(set) var edits: Edits
+    @Published private(set) var liveInk: Ink?
+    @Published private(set) var liveBorder: BorderStyle?
     var savedEdits: Edits
-    var hasPendingEdits: Bool { edits != savedEdits || canvas?.isEditingText == true }
+    var displayedEdits: Edits {
+        var state = edits
+        if let liveBorder { state.border = liveBorder }
+        if let liveInk, let selection, state.marks.indices.contains(selection) {
+            state.marks[selection].ink = liveInk
+        }
+        return state
+    }
+    var displayedBorder: BorderStyle { liveBorder ?? edits.border }
+    var isSliding: Bool { sliding }
+    var hasPendingEdits: Bool { displayedEdits != savedEdits || canvas?.isEditingText == true }
     @Published var tool: DrawingTool = .arrow
     @Published var selection: Int?
     @Published var cropping: CGRect?
@@ -259,13 +276,13 @@ final class EditorModel: ObservableObject {
     }
     var artwork: Artwork {
         var a = Artwork(source)
-        a.edits = edits
+        a.edits = displayedEdits
         return a
     }
-    var selected: Mark? { selection.flatMap { edits.marks.indices.contains($0) ? edits.marks[$0] : nil } }
+    var selected: Mark? { selection.flatMap { displayedEdits.marks.indices.contains($0) ? displayedEdits.marks[$0] : nil } }
     var activeTool: DrawingTool { selected?.tool ?? tool }
     var newInk: Ink { presets[tool.key] ?? Ink(tool) }
-    var ink: Ink { selected?.ink ?? newInk }
+    var ink: Ink { liveInk ?? selected?.ink ?? newInk }
     var autoRedactInk: Ink {
         if let saved = presets[DrawingTool.mosaic.key] { return saved }
         var ink = Ink(.mosaic)
@@ -287,6 +304,7 @@ final class EditorModel: ObservableObject {
     }
     func choose(_ value: DrawingTool) {
         canvas?.finishEditing()
+        discardLivePreview()
         tool = value
         selection = nil
         background = false
@@ -294,6 +312,7 @@ final class EditorModel: ObservableObject {
         canvas?.window?.makeFirstResponder(canvas)
     }
     func replace(_ updated: Edits, coalescing: Bool = false) {
+        discardLivePreview()
         guard edits != updated else { return }
         if !continuous || !coalescing {
             previous.append(edits)
@@ -307,12 +326,14 @@ final class EditorModel: ObservableObject {
     func sliderEditingChanged(_ editing: Bool) {
         sliding = editing
         guard !editing else { return }
+        commitLivePreview()
         continuous = false
         if let key = slidingTool?.key, let ink = presets[key] { settings?.store(ink, for: key) }
         slidingTool = nil
     }
     func undo(_ redo: Bool = false) {
         canvas?.finishEditing()
+        discardLivePreview()
         continuous = false
         selection = nil
         cropping = nil
@@ -326,25 +347,54 @@ final class EditorModel: ObservableObject {
         onChange(edits)
     }
     func updateInk(_ value: Ink, slider: Bool = false) {
+        if slider && sliding {
+            liveInk = value
+            slidingTool = activeTool
+            presets[activeTool.key] = value
+            canvas?.refreshFromModel()
+            return
+        }
         if let selection, selected != nil {
             var state = edits
             state.marks[selection].ink = value
             replace(state, coalescing: slider)
         }
         let key = activeTool.key
-        if slider && sliding {
-            slidingTool = activeTool
-            presets[key] = value
-        } else if let settings, settings.rememberStyles {
+        if let settings, settings.rememberStyles {
             settings.store(value, for: key)
         } else {
             presets[key] = value
         }
     }
     func updateBorder(_ value: BorderStyle, slider: Bool = false) {
+        if slider && sliding {
+            liveBorder = value
+            canvas?.refreshFromModel()
+            return
+        }
         var state = edits
         state.border = value
         replace(state, coalescing: slider)
+    }
+    private func commitLivePreview() {
+        let pendingInk = liveInk
+        let pendingBorder = liveBorder
+        liveInk = nil
+        liveBorder = nil
+        if let pendingBorder {
+            var state = edits
+            state.border = pendingBorder
+            replace(state, coalescing: true)
+        }
+        if let pendingInk, let selection, edits.marks.indices.contains(selection) {
+            var state = edits
+            state.marks[selection].ink = pendingInk
+            replace(state, coalescing: pendingBorder != nil)
+        }
+    }
+    private func discardLivePreview() {
+        liveInk = nil
+        liveBorder = nil
     }
     enum EscapeOutcome: Equatable {
         case exitedTextEdit
@@ -500,21 +550,62 @@ final class DrawingView: NSView, NSTextViewDelegate {
     private let mosaicCache = NSCache<NSString, CGImage>()
     private weak var capture: SelectionView?
     private var lastVisual: CanvasVisualState?
+    private var baseRaster: CGImage?
+    private var baseRasterKey: BaseRasterKey?
+    private var windowObservers: [NSObjectProtocol] = []
+    var cachedBaseRaster: CGImage? { baseRaster }
 
     init(model: EditorModel, capture: SelectionView? = nil) {
         self.model = model
         self.capture = capture
         super.init(frame: .zero)
-        mosaicCache.totalCostLimit = 4 * 1024 * 1024
-        mosaicCache.countLimit = 64
+        mosaicCache.totalCostLimit = Artwork.mosaicCacheCostLimit(for: model.source)
+        mosaicCache.countLimit = Artwork.mosaicCacheCountLimit
         model.canvas = self
         wantsLayer = true
         if capture == nil { registerForDraggedTypes([.fileURL, .png, .tiff]) }
     }
     required init?(coder: NSCoder) { nil }
+    deinit {
+        let center = NotificationCenter.default
+        for observer in windowObservers { center.removeObserver(observer) }
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.makeFirstResponder(self)
+        unobserveWindow()
+        guard let window else {
+            releaseEditorCaches()
+            return
+        }
+        let center = NotificationCenter.default
+        windowObservers.append(
+            center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) {
+                [weak self] _ in
+                MainActor.assumeIsolated { self?.releaseEditorCaches() }
+            })
+        windowObservers.append(
+            center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main)
+            { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let window = self.window, !window.occlusionState.contains(.visible) else { return }
+                    self.releaseEditorCaches()
+                }
+            })
+    }
+    override func viewDidHide() {
+        super.viewDidHide()
+        releaseEditorCaches()
+    }
+    private func unobserveWindow() {
+        let center = NotificationCenter.default
+        for observer in windowObservers { center.removeObserver(observer) }
+        windowObservers.removeAll()
+    }
+    func releaseEditorCaches() {
+        mosaicCache.removeAllObjects()
+        baseRaster = nil
+        baseRasterKey = nil
     }
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
@@ -531,7 +622,7 @@ final class DrawingView: NSView, NSTextViewDelegate {
         addCursorRect(bounds, cursor: cursor)
     }
     private var fit: CGFloat {
-        let size = model.edits.output.size
+        let size = model.displayedEdits.output.size
         let inset = min(24, max(12, bounds.width * 0.018))
         return max(0.01, min((bounds.width - 2 * inset) / size.width, (bounds.height - 2 * inset) / size.height, 2))
     }
@@ -542,17 +633,36 @@ final class DrawingView: NSView, NSTextViewDelegate {
     // 选区只改变可见范围。标注和撤销记录始终使用显示器左上角为原点的像素坐标。
     private var drawingBounds: CGRect {
         if capture != nil { return frame.applying(CGAffineTransform(scaleX: model.sourceScale, y: model.sourceScale)) }
-        return model.edits.crop
+        return model.displayedEdits.crop
     }
     private var artworkRect: CGRect {
-        let w = model.edits.output.width * scale
-        let h = model.edits.output.height * scale
+        let w = model.displayedEdits.output.width * scale
+        let h = model.displayedEdits.output.height * scale
         return CGRect(x: (bounds.width - w) / 2 + pan.x, y: (bounds.height - h) / 2 + pan.y, width: w, height: h)
     }
     private var imageOffset: CGPoint {
         if capture != nil { return CGPoint(x: -frame.minX, y: -frame.minY) }
-        let d = model.edits.displacement
+        let d = model.displayedEdits.displacement
         return artworkRect.origin.offset(d.x * scale, d.y * scale)
+    }
+    private func sourceDirtyRect(_ dirtyRect: NSRect) -> CGRect {
+        CGRect(
+            x: (dirtyRect.minX - imageOffset.x) / scale,
+            y: (dirtyRect.minY - imageOffset.y) / scale,
+            width: dirtyRect.width / scale,
+            height: dirtyRect.height / scale
+        ).insetBy(dx: -2, dy: -2)
+    }
+    private func ensureBaseRaster(for artwork: Artwork) {
+        let key = BaseRasterKey(crop: artwork.edits.crop, border: artwork.edits.border)
+        if baseRaster != nil, baseRasterKey == key { return }
+        baseRaster = try? artwork.renderBase()
+        baseRasterKey = key
+    }
+    private var mosaicPreviewMark: Mark? {
+        if let draft, draft.tool == .mosaic { return draft }
+        if model.isSliding, let selected = model.selected, selected.tool == .mosaic { return selected }
+        return nil
     }
     private func toScreen(_ r: CGRect) -> CGRect {
         CGRect(
@@ -595,6 +705,8 @@ final class DrawingView: NSView, NSTextViewDelegate {
     }
     func refreshCapture() {
         mosaicCache.removeAllObjects()
+        baseRaster = nil
+        baseRasterKey = nil
         needsDisplay = true
     }
     private func drawWorkspace(_ dirtyRect: NSRect, in g: CGContext) {
@@ -637,21 +749,34 @@ final class DrawingView: NSView, NSTextViewDelegate {
         if let editingIndex = editing?.index, artwork.edits.marks.indices.contains(editingIndex) {
             artwork.edits.marks.remove(at: editingIndex)
         }
+        let dirty = sourceDirtyRect(dirtyRect)
+        let preview = mosaicPreviewMark
         if let capture {
             if let frame = capture.session?.frame(for: capture.display) {
                 var frozen = Artwork(frame.image)
                 frozen.edits = artwork.edits
                 frozen.edits.crop = drawingBounds
-                frozen.drawMarks(in: g, mosaicCache: mosaicCache)
+                frozen.drawMarks(
+                    in: g, mosaicCache: mosaicCache, dirtyRect: dirty, mosaicPreview: preview)
             } else {
                 artwork.edits.crop = drawingBounds
-                artwork.drawMarks(in: g, mosaicCache: nil, livePreview: true)
+                artwork.drawMarks(in: g, mosaicCache: nil, livePreview: true, dirtyRect: dirty)
             }
         } else {
-            artwork.draw(in: g, mosaicCache: mosaicCache)
+            ensureBaseRaster(for: artwork)
+            if let baseRaster {
+                g.drawUpright(baseRaster, in: CGRect(origin: .zero, size: artwork.edits.output.size))
+                g.saveGState()
+                artwork.clipMarks(in: g)
+                artwork.drawMarks(
+                    in: g, mosaicCache: mosaicCache, dirtyRect: dirty, mosaicPreview: preview)
+                g.restoreGState()
+            } else {
+                artwork.draw(in: g, mosaicCache: mosaicCache)
+            }
         }
         g.restoreGState()
-        if let box = model.cropping { drawSelection(toScreen(box), within: toScreen(model.edits.crop)) }
+        if let box = model.cropping { drawSelection(toScreen(box), within: toScreen(model.displayedEdits.crop)) }
         if editing == nil, model.tool == .select, let mark = draft ?? model.selected {
             switch mark.handleKind {
             case .endpoints:
