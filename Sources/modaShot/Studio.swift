@@ -1832,6 +1832,7 @@ extension Studio {
                 var snapshot: DisplayCaptureCache.WindowSnapshot?
                 let content = try await displayCache.content(mode: mode, scope: scope, shortcut: shortcut,
                     scroll: scroll, settings: settings, excluding: picker.overlayWindowIDs) { snapshot = $0 }
+                let generation = displayCache.generation
                 await identified
                 try Task.checkCancellation()
                 guard selection === picker, !picker.isClosed else { return }
@@ -1850,7 +1851,7 @@ extension Studio {
                     return
                 }
                 picker.latestContent = { [displayCache, weak picker] in
-                    try await displayCache.latest(excluding: picker?.overlayWindowIDs ?? [])
+                    try await displayCache.latest(excluding: picker?.overlayWindowIDs ?? [], for: generation)
                 }
                 try await picker.present()
                 if selection === picker { endOverlayCancelKeys() }

@@ -391,9 +391,9 @@ struct P0FreezeLifecycleTests {
         let a = windows[0], b = windows[1]
         let owner = try #require(a.owningApplication?.processID)
         func needsRefresh(_ bounds: CGRect, pid: pid_t) -> Bool {
-            let current = DisplayCaptureCache.Window(id: a.windowID, owner: pid, frame: bounds, layer: a.windowLayer)
+            let current = DisplayCaptureCache.Window(id: a.windowID, owner: pid, frame: bounds, layer: a.windowLayer, isOnScreen: true)
             let snapshot = DisplayCaptureCache.WindowSnapshot(content, current: [current])
-            return snapshot.needsWindowRefresh(content, at: a.frame.center)
+            return snapshot.needsWindowRefresh(at: a.frame.center)
         }
         #expect(!needsRefresh(a.frame, pid: owner))
         #expect(needsRefresh(a.frame.insetBy(dx: 60, dy: 40), pid: owner))
@@ -485,15 +485,15 @@ struct P0FreezeLifecycleTests {
         for scenario in Scenario.allCases {
             let expected = scenario == .afterTrigger ? cached : small
             let current = DisplayCaptureCache.Window(id: id, owner: scenario == .reusedID ? owner + 1 : owner,
-                frame: expected.frame, layer: expected.windowLayer)
+                frame: expected.frame, layer: expected.windowLayer, isOnScreen: true)
             let snapshot = DisplayCaptureCache.WindowSnapshot(content, current: [current])
-            #expect(!snapshot.needsWindowRefresh(content, at: CGPoint(x: cached.frame.minX - 10, y: cached.frame.minY)))
+            #expect(!snapshot.needsWindowRefresh(at: CGPoint(x: cached.frame.minX - 10, y: cached.frame.minY)))
             let scale = CGFloat(SCContentFilter(desktopIndependentWindow: expected).pointPixelScale)
             let image = try makeImage(width: Int(expected.frame.width * scale) + 16, height: Int(expected.frame.height * scale) + 16)
             var requests: [CGRect] = []
             var results: [SelectionSession.Outcome] = []
             let picker = SelectionSession(mode: .shot, scope: scenario == .tab ? .area : .window,
-                content: content, settings: settings, windowOrder: []) { _, outcome in results.append(outcome) }
+                settings: settings) { _, outcome in results.append(outcome) }
             picker.captureWindow = { window, shot, _, _ in
                 requests.append(window.frame)
                 let filter = SCContentFilter(desktopIndependentWindow: window)
@@ -502,7 +502,7 @@ struct P0FreezeLifecycleTests {
             }
             let view = SelectionView(session: picker, display: display, screen: screen)
             defer { withExtendedLifetime(view) { picker.abandon() } }
-            picker.installWindows([cached], snapshot: snapshot)
+            picker.attach(content, snapshot: snapshot)
             picker.activate(view)
             if scenario == .reusedID {
                 #expect(picker.window(at: small.frame.center) == nil && requests.isEmpty)
@@ -536,8 +536,8 @@ struct P0FreezeLifecycleTests {
         }
     }
 
-    @Test("冻结缩窗刷新失配时保留遮挡顺序，只允许点击下层真正露出的部分")
-    @MainActor func overlappingWindowRefresh() async throws {
+    @Test("冻结时按触发范围遮挡下层，覆盖预热漏窗、放大和缩小", arguments: [nil, 10, 12, 13, 360] as [Int?])
+    @MainActor func overlappingWindowRefresh(oldWidth: Int?) async throws {
         _ = NSApplication.shared
         let screen = try #require(NSScreen.main)
         final class PointerPanel: NSPanel {
@@ -546,28 +546,39 @@ struct P0FreezeLifecycleTests {
         }
         let host = PointerPanel(contentRect: screen.frame, styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered, defer: false)
-        let front = NSPanel(contentRect: CGRect(x: screen.frame.minX + 80, y: screen.frame.minY + 100,
-            width: 360, height: 200), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
-        let lower = NSPanel(contentRect: front.frame.offsetBy(dx: 80, dy: 0),
+        let size = CGSize(width: 180, height: 100)
+        let rect = CGRect(origin: CGPoint(x: screen.frame.minX + 80, y: screen.frame.minY + 100), size: size)
+        let lower = NSPanel(contentRect: rect.offsetBy(dx: 80, dy: 0),
             styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
-        for panel in [front, lower, host] {
+        lower.isReleasedWhenClosed = false
+        defer { lower.close() }
+        let justBack = try await registeredWindows([lower])
+        let front = NSPanel(contentRect: rect, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        for panel in [front, host] {
             panel.isReleasedWhenClosed = false
             panel.alphaValue = 0
         }
-        defer { front.close(); lower.close(); host.close() }
-        let size = CGSize(width: 180, height: 100)
-        lower.setContentSize(size)
-        let content = try await registeredWindows([front, lower])
+        defer { front.close(); host.close() }
+        let content: SCShareableContent
+        if let oldWidth {
+            front.setContentSize(CGSize(width: oldWidth, height: oldWidth == 10 ? 10 : 100))
+            content = try await registeredWindows([front, lower])
+        } else {
+            content = justBack
+        }
         let display = try #require(content.displays.first { $0.displayID == screen.displayID })
-        let cached = try #require(content.windows.first { $0.windowID == CGWindowID(front.windowNumber) })
+        let frontID = CGWindowID(front.windowNumber)
+        let cached = content.windows.first { $0.windowID == frontID }
+        try #require(cached.map { Int($0.frame.width) } == oldWidth)
         let back = try #require(content.windows.first { $0.windowID == CGWindowID(lower.windowNumber) })
         front.setContentSize(size)
         let latest = try await registeredWindows([front])
-        let small = try #require(latest.windows.first { $0.windowID == cached.windowID })
+        let small = try #require(latest.windows.first { $0.windowID == frontID })
         let owner = try #require(small.owningApplication?.processID)
         let overlap = small.frame.intersection(back.frame)
         let exposed = CGPoint(x: back.frame.maxX - 10, y: back.frame.midY)
-        try #require(!overlap.isEmpty && cached.frame.contains(exposed) && !small.frame.contains(exposed))
+        try #require(!overlap.isEmpty && !small.frame.contains(exposed))
+        if oldWidth == 360 { try #require(cached?.frame.contains(exposed) == true) }
         let suite = "modaShot.pending.overlap.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -577,24 +588,35 @@ struct P0FreezeLifecycleTests {
         let frame = try makeFrame(width: 64, height: 64, size: screen.frame.size)
         let frontImage = try makeImage(width: 196, height: 116)
         let backImage = try makeImage(width: 196, height: 116, rgba: (0.8, 0.2, 0.4, 1))
+        let cache = DisplayCaptureCache()
+        cache.readContent = { content }
         enum Timing: CaseIterable { case beforeHover, beforeClick, afterClick }
         func check(_ scope: Scope, _ timing: Timing, refreshed: [SCWindow], expected: SCWindow?,
-            at point: CGPoint, backFirst: Bool = false) async throws {
-            let current = (backFirst ? [back, small] : [small, back]).map {
-                DisplayCaptureCache.Window(id: $0.windowID, owner: owner, frame: $0.frame, layer: $0.windowLayer)
+            at point: CGPoint, backFirst: Bool = false, tiny: Bool = false, toggleDelay: Bool = false) async throws {
+            var current = (backFirst ? [back, small] : [small, back]).map {
+                DisplayCaptureCache.Window(id: $0.windowID, owner: owner, frame: $0.frame, layer: $0.windowLayer, isOnScreen: true)
             }
+            if tiny {
+                current[0] = .init(id: frontID, owner: owner, frame: CGRect(x: point.x - 5, y: point.y - 5,
+                    width: 10, height: 10), layer: small.windowLayer, isOnScreen: true)
+            }
+            cache.snapshot = { _ in current }
+            var trigger: DisplayCaptureCache.WindowSnapshot?
+            let reused = try await cache.content(mode: .shot, scope: .area, shortcut: nil, scroll: nil,
+                settings: settings) { trigger = $0 }
+            let snapshot = try #require(trigger)
+            #expect(reused === content && snapshot.order == current.map(\.id))
             var requests: [CGWindowID] = []
             var results: [SelectionSession.Outcome] = []
-            let picker = SelectionSession(mode: .shot, scope: scope, content: content, settings: settings,
-                windowOrder: []) { _, outcome in results.append(outcome) }
+            let picker = SelectionSession(mode: .shot, scope: scope, settings: settings) { _, outcome in results.append(outcome) }
             picker.captureWindow = { window, shot, _, _ in
                 requests.append(window.windowID)
                 let image = window.windowID == back.windowID ? backImage : frontImage
                 return FrozenWindow(id: window.windowID, owner: owner, bounds: window.frame, scale: 1,
                     shadow: shot.windowShadow, task: Task { image })
             }
-            picker.installWindows(backFirst ? [back, cached] : [cached, back], snapshot: .init(content, current: current))
-            picker.setFrame(frame, for: display.displayID)
+            picker.attach(reused, snapshot: snapshot)
+            for item in reused.displays { picker.setFrame(frame, for: item.displayID) }
             let view = SelectionView(session: picker, display: display, screen: screen)
             picker.activate(view)
             host.contentView = view
@@ -605,9 +627,21 @@ struct P0FreezeLifecycleTests {
             if scope == .area { try view.press("\t") }
             else { view.mouseMoved(with: try view.mouse(.mouseMoved, local)) }
             if timing == .beforeClick { picker.replaceWindows(refreshed) }
-            #expect(view.hovered?.windowID == (expected ?? small).windowID)
+            if cached != nil || expected === back || (expected === small && timing != .afterClick) {
+                #expect(view.hovered?.windowID == (expected ?? small).windowID)
+            } else {
+                #expect(view.hovered == nil && requests.isEmpty)
+            }
             #expect(view.selection.size == size && picker.window(at: exposed) === back)
-            view.mouseDown(with: try view.mouse(.leftMouseDown, local))
+            if toggleDelay {
+                picker.delay = 1
+                view.mouseMoved(with: try view.mouse(.mouseMoved, local))
+                #expect(view.hovered === back)
+                picker.delay = 0
+                try view.press("\r")
+            } else {
+                view.mouseDown(with: try view.mouse(.leftMouseDown, local))
+            }
             if timing == .afterClick {
                 #expect(results.isEmpty && requests.isEmpty)
                 picker.replaceWindows(refreshed)
@@ -627,13 +661,93 @@ struct P0FreezeLifecycleTests {
         for scope in [Scope.window, .area] {
             for timing in Timing.allCases {
                 try await check(scope, timing, refreshed: [small, back], expected: small, at: overlap.center)
-                try await check(scope, timing, refreshed: [cached, back], expected: nil, at: overlap.center)
+                if let cached { try await check(scope, timing, refreshed: [cached, back], expected: nil, at: overlap.center) }
                 try await check(scope, timing, refreshed: [back], expected: nil, at: overlap.center)
             }
             try await check(scope, .beforeHover, refreshed: [back], expected: back, at: exposed)
             try await check(scope, .beforeHover, refreshed: [back], expected: back, at: overlap.center, backFirst: true)
+            try await check(scope, .beforeHover, refreshed: [back], expected: back, at: overlap.center, tiny: true)
+            try await check(scope, .beforeClick, refreshed: [back], expected: nil, at: overlap.center, toggleDelay: true)
         }
         #expect(!front.isVisible && !lower.isVisible && !host.isVisible)
+    }
+
+    @Test("取消或替换后才返回的窗口列表不能覆盖下一轮缓存")
+    @MainActor func windowCacheLateRefresh() async throws {
+        _ = NSApplication.shared
+        let missing = try await SCShareableContent.currentProcess
+        let panel = NSPanel(contentRect: CGRect(x: 80, y: 100, width: 12, height: 100),
+            styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        defer { panel.close() }
+        let old = try await registeredWindows([panel])
+        panel.setContentSize(CGSize(width: 180, height: 100))
+        let fresh = try await registeredWindows([panel])
+        let id = CGWindowID(panel.windowNumber)
+        let window = try #require(fresh.windows.first { $0.windowID == id })
+        let owner = try #require(window.owningApplication?.processID)
+        let current = DisplayCaptureCache.Window(id: id, owner: owner, frame: window.frame,
+            layer: window.windowLayer, isOnScreen: true)
+        let suite = "modaShot.late.window.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        settings.freezeScreen = true
+        enum Timing: CaseIterable { case beforeRetry, afterRetry, replaced }
+        for timing in Timing.allCases {
+            let cache = DisplayCaptureCache()
+            cache.snapshot = { _ in [current] }
+            cache.readContent = { old }
+            var trigger: DisplayCaptureCache.WindowSnapshot?
+            func start() async throws -> SCShareableContent {
+                try await cache.content(mode: .shot, scope: .area, shortcut: nil, scroll: nil,
+                    settings: settings) { trigger = $0 }
+            }
+            let first = try await start()
+            let generation = cache.generation
+            var ends = 0
+            let prior = SelectionSession(mode: .shot, scope: .window, settings: settings) { _, outcome in
+                guard case .dismissed = outcome else { Issue.record("旧会话误交付"); return }
+                ends += 1
+            }
+            try #require(trigger?.needsRefresh == true)
+            prior.attach(first, snapshot: trigger)
+            // 模拟系统已在处理且不会跟随 Swift 任务取消的请求。
+            let (started, signal) = AsyncStream<Void>.makeStream()
+            var finish: CheckedContinuation<SCShareableContent, Never>?
+            cache.readContent = {
+                await withCheckedContinuation { finish = $0; signal.finish() }
+            }
+            prior.latestContent = {
+                defer { signal.finish() }
+                return try await cache.latest(for: generation)
+            }
+            let late = try #require(prior.refreshWindowList())
+            for await _ in started { break }
+            let release = try #require(finish)
+            if timing != .replaced { prior.cancel() }
+            if timing == .beforeRetry {
+                release.resume(returning: missing)
+                await late.value
+            }
+            var retryReads = 0
+            cache.readContent = {
+                retryReads += 1
+                return fresh
+            }
+            #expect(try await start() === old)
+            #expect(try await cache.latest() === fresh)
+            if timing != .beforeRetry {
+                release.resume(returning: missing)
+                await late.value
+            }
+            prior.cancel()
+            #expect(ends == 1 && prior.isClosed && !panel.isVisible)
+            #expect(try await start() === fresh)
+            #expect(trigger?.needsRefresh == false)
+            #expect(try await cache.latest() == nil)
+            #expect(retryReads == 1)
+        }
     }
 
     @Test("等待副屏时，核对遮挡优先于普通确认和收集，编辑后须重新确认")
