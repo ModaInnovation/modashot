@@ -194,6 +194,12 @@ struct LiveTextTests {
         _ = LiveTextSupport.isSupported
         let image = try Self.makeImage(width: 80, height: 40, text: "OCR")
         let model = EditorModel(Artwork(image), name: "live-text-ocr") { _ in }
+        let board = NSPasteboard.withUniqueName()
+        defer {
+            model.cancelScan()
+            board.releaseGlobally()
+        }
+        model.pasteboard = board
         model.scan(redact: false)
         #expect(model.busy)
         model.busy = false

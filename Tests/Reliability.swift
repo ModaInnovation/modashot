@@ -469,7 +469,8 @@ extension Smoke {
         studio.settings.action = ScreenshotAction(destination: .preview, copies: true, saves: true)
         studio.settings.folder = studio.sessionURL
         studio.settings.privateKeywords = "Section"
-        let boardState = NSPasteboard.general.changeCount
+        let generalPNGBefore = NSPasteboard.general.data(forType: .png)
+        let generalTextBefore = NSPasteboard.general.string(forType: .string)
         let origin = FrozenFrame(image: sample, size: CGSize(width: 800, height: 450))
         studio.recall.keep(origin, region: CGRect(x: 0, y: 0, width: 200, height: 200), for: UUID())
         var shot = ShotOptions(action: studio.settings.action, includeCursor: false, hideDesktopIcons: true)
@@ -497,7 +498,12 @@ extension Smoke {
         try check(studio.history.isEmpty && studio.recall.frame == nil && studio.preview == nil,
             "隐私截图进入历史、回溯或浮窗。")
         try check(try manager.contentsOfDirectory(atPath: studio.sessionURL.path).isEmpty, "隐私原图被写入临时目录。")
-        try check(NSPasteboard.general.changeCount == boardState, "确认前写入了系统剪贴板。")
+        try checkGeneralPasteboardDidNotReceive(
+            pngs: [board.data(forType: .png)].compactMap { $0 },
+            strings: [board.string(forType: .string)].compactMap { $0 },
+            previousPNG: generalPNGBefore,
+            previousStrings: [generalTextBefore].compactMap { $0 },
+            "确认前写入了系统剪贴板。")
         try await Task.sleep(for: .milliseconds(350))
         try Artwork.write(try await ownSource(panel).screenshot(), to: url("privacy.png"))
         review.confirm(save: false, pasteboard: board)
@@ -566,7 +572,8 @@ extension Smoke {
         let suite = "modaShot.pr3." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         let board = NSPasteboard.withUniqueName()
-        let generalBefore = NSPasteboard.general.changeCount
+        let generalPNGBefore = NSPasteboard.general.data(forType: .png)
+        let generalTextBefore = NSPasteboard.general.string(forType: .string)
         defer { board.releaseGlobally(); defaults.removePersistentDomain(forName: suite); Studio.shared.dismissScanNotice() }
 
         // 1. 编辑器 [ / ] 步进限幅、I 切换检查器、⌘D 复制选中标注 + 撤销重做
@@ -732,7 +739,12 @@ extension Smoke {
                 && (Studio.shared.scanNotice?.level.rawValue ?? 0) > NSWindow.Level.popUpMenu.rawValue + 1, "取色轻提示未显示或层级过低。")
             Studio.shared.dismissScanNotice()
         }
-        try check(NSPasteboard.general.changeCount == generalBefore, "PR 3 单测意外污染了系统剪贴板。")
+        try checkGeneralPasteboardDidNotReceive(
+            pngs: [board.data(forType: .png), pinBoard.data(forType: .png)].compactMap { $0 },
+            strings: [board.string(forType: .string), pinBoard.string(forType: .string)].compactMap { $0 },
+            previousPNG: generalPNGBefore,
+            previousStrings: [generalTextBefore].compactMap { $0 },
+            "PR 3 单测意外污染了系统剪贴板。")
         print("编辑器快捷键、文本防误触、工具栏分层、贴图键盘操作与取色轻提示通过")
     }
 

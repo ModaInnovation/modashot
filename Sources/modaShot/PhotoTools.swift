@@ -172,13 +172,18 @@ enum TextScan {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    debugPerformHook?(Thread.isMainThread)
-                    do {
-                        try work.handler.perform([work.request])
-                        continuation.resume()
-                    } catch {
-                        continuation.resume(throwing: error)
+                    // Vision 会留下大量 ObjC 临时对象；先排空再 resume，避免调用方已返回时仍拖住 CGImage。
+                    let outcome: Result<Void, Error> = autoreleasepool {
+                        debugPerformHook?(Thread.isMainThread)
+                        defer { work.releaseImage() }
+                        do {
+                            try work.perform()
+                            return .success(())
+                        } catch {
+                            return .failure(error)
+                        }
                     }
+                    continuation.resume(with: outcome)
                 }
             }
         } onCancel: {
@@ -316,31 +321,48 @@ enum TextScan {
 }
 
 private final class VisionWork: @unchecked Sendable {
-    let handler: VNImageRequestHandler
+    private var handler: VNImageRequestHandler?
     let request: VNRequest
     init(image: CGImage, request: VNRequest) {
         handler = VNImageRequestHandler(cgImage: image, options: [:])
         self.request = request
+    }
+
+    func perform() throws {
+        guard let handler else { throw CancellationError() }
+        try handler.perform([request])
+    }
+
+    func releaseImage() {
+        handler = nil
     }
 }
 
 private final class OCRResultCache: @unchecked Sendable {
     static let shared = OCRResultCache()
     private let lock = NSLock()
-    // Weak keys: the cache must not keep a CGImage alive after the caller releases it.
-    private let table = NSMapTable<AnyObject, Bucket>(
-        keyOptions: [.weakMemory, .objectPointerPersonality],
-        valueOptions: .strongMemory
-    )
+    // NSMapTable weak keys do not reliably zero CGImage; keep a Swift weak ref so the
+    // cache cannot pin a screenshot after the caller releases it.
+    private var buckets: [UInt: Bucket] = [:]
 
     private final class Bucket {
+        weak var image: CGImage?
         var results: [(codeMode: Bool, recognition: TextScan.Recognition, rows: [[RecognizedLine]])] = []
+    }
+
+    private func key(for image: CGImage) -> UInt {
+        UInt(bitPattern: Unmanaged.passUnretained(image).toOpaque())
+    }
+
+    private func compactLocked() {
+        buckets = buckets.filter { $0.value.image != nil }
     }
 
     func rows(for image: CGImage, codeMode: Bool, recognition: TextScan.Recognition) -> [[RecognizedLine]]? {
         lock.lock()
         defer { lock.unlock() }
-        guard let bucket = table.object(forKey: image) else { return nil }
+        compactLocked()
+        guard let bucket = buckets[key(for: image)], bucket.image === image else { return nil }
         return bucket.results.first { $0.codeMode == codeMode && $0.recognition == recognition }?.rows
     }
 
@@ -349,10 +371,18 @@ private final class OCRResultCache: @unchecked Sendable {
     ) {
         lock.lock()
         defer { lock.unlock() }
-        let bucket = table.object(forKey: image) ?? Bucket()
+        compactLocked()
+        let slot = key(for: image)
+        let bucket: Bucket
+        if let existing = buckets[slot], existing.image === image {
+            bucket = existing
+        } else {
+            bucket = Bucket()
+            bucket.image = image
+            buckets[slot] = bucket
+        }
         bucket.results.removeAll { $0.codeMode == codeMode && $0.recognition == recognition }
         bucket.results.append((codeMode: codeMode, recognition: recognition, rows: rows))
-        table.setObject(bucket, forKey: image)
     }
 }
 
@@ -368,7 +398,7 @@ extension EditorModel {
         let useCodeMode = !redact && (codeMode ?? settings?.ocrCodeMode ?? Studio.shared.settings.ocrCodeMode)
         scanTask?.cancel()
         busy = true
-        let request = redact ? nil : ClipboardRequest()
+        let request = redact ? nil : ClipboardRequest(pasteboard)
         notify(tr("正在识别文字…"))
         scanTask = Task {
             defer {

@@ -176,6 +176,12 @@ struct EditorCanvasPerfTests {
             Mark(tool: .rect, a: CGPoint(x: 80, y: 60), b: CGPoint(x: 360, y: 180), ink: Ink(.rect))
         ]
         let model = EditorModel(art, name: "scan-5k") { _ in }
+        let board = NSPasteboard.withUniqueName()
+        defer {
+            model.cancelScan()
+            board.releaseGlobally()
+        }
+        model.pasteboard = board
         model.scan(redact: false)
         for _ in 0..<80 where TextScan.debugLastRecognitionRenderSize == nil {
             try await Task.sleep(for: .milliseconds(25))

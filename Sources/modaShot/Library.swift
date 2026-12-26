@@ -798,12 +798,12 @@ final class PreviewCard: NSObject, ObservableObject {
             close()
         } catch { Studio.shared.error(error) }
     }
-    func scan(qr: Bool, codeMode: Bool? = nil, pasteboard: NSPasteboard = .general) {
+    func scan(qr: Bool, codeMode: Bool? = nil, pasteboard: NSPasteboard? = nil) {
         scanTask?.cancel()
         working = true
         notice = nil
         timer?.cancel()
-        let request = ClipboardRequest(pasteboard)
+        let request = ClipboardRequest(pasteboard ?? self.pasteboard)
         let useCodeMode = codeMode ?? Studio.shared.settings.ocrCodeMode
         scanTask = Task {
             defer {
@@ -835,7 +835,7 @@ final class PreviewCard: NSObject, ObservableObject {
         working = true
         notice = nil
         timer?.cancel()
-        let request = copy ? ClipboardRequest(pasteboard ?? .general) : nil
+        let request = copy ? ClipboardRequest(pasteboard ?? self.pasteboard) : nil
         Task {
             defer {
                 working = false
