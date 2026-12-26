@@ -1810,7 +1810,7 @@ extension Studio {
             picker.reveal()
             beginOverlayCancelKeys()
         }
-        loading = Task {
+        loading = Task { [picker] in
             do {
                 async let identified: Void = DisplayCaptureCache.identify()
                 let content = try await displayCache.content(mode: mode, scope: scope, shortcut: shortcut,
@@ -1833,8 +1833,8 @@ extension Studio {
                 }
                 loading = nil
                 selection = picker
-                picker.latestContent = { [displayCache, picker] in
-                    try await displayCache.latest(excluding: picker.overlayWindowIDs)
+                picker.latestContent = { [displayCache, weak picker] in
+                    try await displayCache.latest(excluding: picker?.overlayWindowIDs ?? [])
                 }
                 do {
                     try await picker.present()

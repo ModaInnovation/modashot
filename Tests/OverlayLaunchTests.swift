@@ -127,4 +127,20 @@ struct OverlayLaunchTests {
         second.cancel()
         #expect(second.visiblePanelCount == 0)
     }
+
+    @Test @MainActor func teardownClearsLatestContentHandler() throws {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.accessory)
+        let cancelled = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _, _, _, _ in }
+        cancelled.latestContent = { nil }
+        cancelled.reveal()
+        cancelled.cancel()
+        #expect(cancelled.latestContent == nil)
+
+        let abandoned = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _, _, _, _ in }
+        abandoned.latestContent = { nil }
+        abandoned.reveal()
+        abandoned.abandon()
+        #expect(abandoned.latestContent == nil)
+    }
 }

@@ -989,6 +989,7 @@ final class SelectionSession: ObservableObject {
         inlineEditor = nil
         refresh?.cancel()
         refresh = nil
+        latestContent = nil
         clearWindowFrames()
         frames.removeAll()
         discardPanels()
