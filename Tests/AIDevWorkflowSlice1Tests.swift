@@ -131,7 +131,7 @@ struct AIDevWorkflowSlice1Tests {
     }
 
     @Test("OCR groups observations into rows/columns and toggles language correction in Code Mode")
-    @MainActor func ocrSpatialGroupingAndCodeMode() throws {
+    @MainActor func ocrSpatialGroupingAndCodeMode() async throws {
         let suite = "com.modashot.slice1.ocr.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -172,7 +172,7 @@ struct AIDevWorkflowSlice1Tests {
             .foregroundColor: NSColor.black,
         ])
         NSGraphicsContext.restoreGraphicsState()
-        let text = try TextScan.content(try #require(ctx.makeImage()), qr: false, codeMode: true)
+        let text = try await TextScan.content(try #require(ctx.makeImage()), qr: false, codeMode: true)
         #expect(text.contains("strict"))
     }
 

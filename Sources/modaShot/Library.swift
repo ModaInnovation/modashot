@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import ImageIO
 import ModaDesign
 import SwiftUI
 import UniformTypeIdentifiers
@@ -128,6 +129,36 @@ final class PhotoEntry {
     var archivePreview: CGImage? {
         guard edits == Edits(crop: CGRect(origin: .zero, size: originalSize)) else { return nil }
         return cache.object(forKey: thumbnailKey)
+    }
+
+    func recognitionImage() async throws -> CGImage {
+        let original = loaded
+        let file = file
+        let snapshot = edits
+        let size = originalSize
+        let target = TextScan.recognitionSize(width: Int(size.width.rounded()), height: Int(size.height.rounded()))
+        let thumbMax = max(target.width, target.height)
+        if original == nil, snapshot.marks.isEmpty, snapshot.border.index == 0,
+            snapshot.crop == CGRect(origin: .zero, size: size),
+            max(size.width, size.height) > CGFloat(thumbMax)
+        {
+            let image = try await Task.detached(priority: .userInitiated) {
+                guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+                    let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceThumbnailMaxPixelSize: thumbMax,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceShouldCacheImmediately: true,
+                    ] as CFDictionary)
+                else { throw ShotError(tr("这张图片无法打开，请选择 PNG、JPEG 或其他系统支持的图片。")) }
+                return thumb
+            }.value
+            try Task.checkCancellation()
+            guard snapshot == edits else { throw CancellationError() }
+            return image
+        }
+        let art = try await artwork()
+        return try await TextScan.runOffMain { try TextScan.renderForRecognition(art) }
     }
 
     func thumbnail(maxEdge: Int, storage: HistoryStorage? = nil, limits: OutputPreferences? = nil) async throws -> CGImage {
@@ -414,6 +445,7 @@ final class PreviewCard: NSObject, ObservableObject {
     private(set) var persistedFile: URL?
     private var timer: Task<Void, Never>?
     private var feedback: Task<Void, Never>?
+    private var scanTask: Task<Void, Never>?
     private var localKeyMonitor: Any?
     private var hoverHotKeys: [UInt32] = []
     private let dragFileCache = DragFileCache()
@@ -609,6 +641,9 @@ final class PreviewCard: NSObject, ObservableObject {
     }
 
     func close() {
+        scanTask?.cancel()
+        scanTask = nil
+        working = false
         timer?.cancel()
         feedback?.cancel()
         if let localKeyMonitor {
@@ -654,22 +689,23 @@ final class PreviewCard: NSObject, ObservableObject {
         close()
     }
     func scan(qr: Bool, codeMode: Bool? = nil, pasteboard: NSPasteboard = .general) {
-        guard !working else { return }
+        scanTask?.cancel()
         working = true
         notice = nil
         timer?.cancel()
         let request = ClipboardRequest(pasteboard)
         let image = image
         let useCodeMode = codeMode ?? Studio.shared.settings.ocrCodeMode
-        Task {
+        scanTask = Task {
             defer {
-                working = false
-                schedule()
+                if !Task.isCancelled {
+                    working = false
+                    schedule()
+                }
             }
             do {
-                let text = try await Task.detached(priority: .userInitiated) {
-                    try TextScan.content(image, qr: qr, codeMode: useCodeMode)
-                }.value
+                let text = try await TextScan.content(image, qr: qr, codeMode: useCodeMode)
+                try Task.checkCancellation()
                 guard panel != nil else { return }
                 guard !text.isEmpty else {
                     confirm(.empty)
@@ -678,7 +714,10 @@ final class PreviewCard: NSObject, ObservableObject {
                 try request.write([text as NSString])
                 if dismissAfterAction { close() } else { confirm(.copied) }
             } catch is CancellationError { return }
-            catch { Studio.shared.error(error) }
+            catch {
+                if Task.isCancelled { return }
+                Studio.shared.error(error)
+            }
         }
     }
     func action(copy: Bool, pasteboard: NSPasteboard? = nil, format: CopyFormat = .image) {
