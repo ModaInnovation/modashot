@@ -50,6 +50,22 @@ struct Smoke {
     }()
     static func url(_ name: String) -> URL { dir.appendingPathComponent(name) }
     static func check(_ test: Bool, _ why: String) throws { if !test { throw ShotError(why) } }
+    /// 系统剪贴板可能被并行测试或跑机环境改写。只在本测试写入的内容出现在 general 时判失败。
+    static func checkGeneralPasteboardDidNotReceive(
+        pngs: [Data] = [], strings: [String] = [],
+        previousPNG: Data?, previousStrings: [String],
+        _ why: String
+    ) throws {
+        let general = NSPasteboard.general
+        let currentPNG = general.data(forType: .png)
+        for png in pngs where png != previousPNG {
+            try check(currentPNG != png, why)
+        }
+        let current = general.string(forType: .string)
+        for text in strings where !text.isEmpty && !previousStrings.contains(text) {
+            try check(current != text, why)
+        }
+    }
     @MainActor static func ownSource(_ window: NSWindow) async throws -> CaptureSource {
         let shareable = try await SCShareableContent.currentProcess
         guard

@@ -110,7 +110,10 @@ struct OCRPerfTests {
         #expect(retained != nil)
 
         image = nil
-        for _ in 0..<40 where retained != nil {
+        // Task.yield 不会排空 autoreleasepool；等到弱引用真正归零，超时仍视为泄漏。
+        let deadline = ContinuousClock.now + .seconds(2)
+        while retained != nil && ContinuousClock.now < deadline {
+            autoreleasepool {}
             await Task.yield()
         }
         #expect(retained == nil)
