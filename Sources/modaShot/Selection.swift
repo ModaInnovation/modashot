@@ -1127,7 +1127,7 @@ final class SelectionView: NSView {
         canvas.frame = selection
         addSubview(canvas, positioned: .below, relativeTo: bar)
         editorChanges = model.objectWillChange.receive(on: DispatchQueue.main).sink { [weak canvas] in
-            canvas?.refresh()
+            canvas?.refreshFromModel()
         }
     }
     override func layout() {

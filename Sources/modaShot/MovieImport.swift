@@ -78,9 +78,11 @@ enum MovieImport {
         var time = CMTime.zero
         for i in 0..<CGImageSourceGetCount(source) {
             try Task.checkCancellation()
+            var wait = 4
             while !input.isReadyForMoreMediaData {
                 guard writer.status == .writing else { throw writer.error ?? failure }
-                try await Task.sleep(for: .milliseconds(4))
+                try await Task.sleep(for: .milliseconds(wait))
+                wait = min(32, wait * 2)
             }
             try autoreleasepool {
                 var pixel: CVPixelBuffer?

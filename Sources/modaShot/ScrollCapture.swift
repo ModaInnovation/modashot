@@ -774,6 +774,20 @@ actor ScrollMosaic {
     }
     // 连续跟踪画面位置。往回看不会报错，超出末端四分之一屏才落一块，避免产生大量细碎接缝。
     func track(_ frame: ScrollPixels, exact: Bool = true, recovering: Bool = false) throws -> Tracking {
+        // 画面未变时复用上一帧采样，避免静止阶段重复做全图亮度统计。
+        if last != nil, previous != nil, let current = cursor,
+            current.frame.hasSamePixels(as: frame)
+        {
+            let position = current.position
+            let extent = current.sample.length
+            if current.position > offset, position - offset > (current.exact ? extent / 2 : extent * 9 / 10) {
+                try settle()
+            }
+            cursor = (frame, current.sample, position, exact)
+            isLost = false
+            if exact, position - offset >= extent / 4 { try settle() }
+            return .aligned
+        }
         var sample = try StripSamples(frame, horizontal: horizontal)
         guard let last, let previous, let current = cursor else {
             try begin(frame, sample)
