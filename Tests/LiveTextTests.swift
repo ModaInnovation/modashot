@@ -88,6 +88,7 @@ struct LiveTextTests {
 
         #expect(model.liveTextActive)
         #expect(model.resolveEscape(isEditingText: false, hasDraftOrDrag: false) == .exitedLiveText)
+        #expect(model.liveText.isOverlayMounted)
         canvas.refresh()
         #expect(model.liveText.isOverlayMounted)
         let expected = LiveTextLayout.editorArtworkRect(
@@ -210,5 +211,87 @@ struct LiveTextTests {
         #expect(liveItem.action != nil && liveItem.label == tr("划词取字"))
         win.editor = nil
         win.contentView = nil
+    }
+
+    @Test("start() mounts the overlay immediately and a follow-up sync does not restart analysis")
+    @MainActor func startMountsOverlayWithoutDuplicateAnalysis() async throws {
+        let image = try Self.makeImage()
+        let parent = DrawingView(model: EditorModel(Artwork(image), name: "live-text-start") { _ in })
+        parent.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let controller = LiveTextController()
+        var providerCalls = 0
+        let imageRect = CGRect(x: 180, y: 140, width: 420, height: 220)
+
+        controller.start(in: parent, imageRect: imageRect) {
+            providerCalls += 1
+            return image
+        }
+        if !LiveTextSupport.isSupported {
+            #expect(controller.phase == .unsupported && !controller.isOverlayMounted)
+            return
+        }
+
+        #expect(controller.isOverlayMounted)
+        #expect(controller.host?.superview === parent)
+        #expect(controller.phase == .analyzing || controller.phase == .ready)
+        let mountedFrame = try #require(controller.host?.frame)
+        #expect(mountedFrame == LiveTextLayout.hostFrame(
+            for: imageRect, in: parent.bounds, superviewIsFlipped: parent.isFlipped))
+        #expect(mountedFrame.origin != .zero)
+
+        let generation = controller.generation
+        controller.updateLayout(in: parent, imageRect: imageRect)
+        for _ in 0..<40 where providerCalls == 0 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(providerCalls == 1)
+        controller.updateLayout(in: parent, imageRect: imageRect)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(providerCalls == 1)
+        #expect(controller.generation == generation)
+        #expect(controller.isOverlayMounted)
+        controller.teardown()
+        #expect(!controller.isOverlayMounted && controller.host == nil)
+
+        let model = EditorModel(Artwork(image), name: "live-text-sync") { _ in }
+        let canvas = DrawingView(model: model)
+        canvas.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+        model.setZoom(1)
+        canvas.refresh()
+        model.enterLiveText()
+        #expect(model.liveText.isOverlayMounted)
+        let editorGeneration = model.liveText.generation
+        canvas.syncLiveTextOverlay()
+        #expect(model.liveText.generation == editorGeneration)
+        #expect(model.liveText.isOverlayMounted)
+        model.exitLiveText()
+    }
+
+    @Test("Overlay hitTest converts superview coordinates when host origin is not zero")
+    @MainActor func overlayHitTestUsesLocalCoordinates() throws {
+        let parent = NSView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        let host = LiveTextOverlayHost(frame: .zero)
+        parent.addSubview(host)
+        host.frame = CGRect(x: 200, y: 180, width: 300, height: 140)
+        host.layoutSubtreeIfNeeded()
+        #expect(host.frame.origin != .zero)
+        #expect(host.overlay.frame == host.bounds)
+
+        let marker = NSView(frame: host.overlay.bounds)
+        host.overlay.addSubview(marker)
+
+        // 该点落在 host 内，但若误把 superview 坐标直接交给 overlay.hitTest，会落到 overlay.bounds 之外。
+        let insideParent = NSPoint(x: host.frame.minX + 24, y: host.frame.minY + 20)
+        #expect(host.bounds.contains(host.convert(insideParent, from: parent)))
+        #expect(!host.overlay.bounds.contains(insideParent))
+
+        let local = host.convert(insideParent, from: parent)
+        let expected = host.overlay.hitTest(local) ?? host.overlay
+        let hit = host.hitTest(insideParent)
+        #expect(hit === expected)
+        #expect(hit === marker || hit === host.overlay || hit?.isDescendant(of: host.overlay) == true)
+
+        #expect(host.hitTest(NSPoint(x: 12, y: 12)) == nil)
+        host.teardown()
     }
 }

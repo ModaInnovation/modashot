@@ -113,8 +113,11 @@ final class LiveTextOverlayHost: NSView, ImageAnalysisOverlayViewDelegate {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isHidden, alphaValue > 0, bounds.contains(convert(point, from: superview)) else { return nil }
-        return overlay.hitTest(point) ?? overlay
+        guard !isHidden, alphaValue > 0, let superview else { return nil }
+        // hitTest 的 point 在 superview 坐标系；overlay.hitTest 需要 host 自身坐标系。
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        return overlay.hitTest(local) ?? overlay
     }
 
     func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect {
@@ -180,6 +183,8 @@ final class LiveTextController {
             return
         }
         self.imageProvider = imageProvider
+        // 先进入 analyzing，mountHost / updateLayout 才能立刻把 overlay 挂上父视图。
+        setPhase(.analyzing)
         mountHost(in: parent, imageRect: imageRect)
         analyzeCurrentImage()
     }
