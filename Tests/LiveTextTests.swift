@@ -294,4 +294,153 @@ struct LiveTextTests {
         #expect(host.hitTest(NSPoint(x: 12, y: 12)) == nil)
         host.teardown()
     }
+
+    @Test("5K Live Text analyzes a recognition-size image and keeps the overlay aligned")
+    @MainActor func fiveKLiveTextDownsamplesAndStaysAligned() async throws {
+        LiveTextAnalyzer.debugReset()
+        let image = try Self.makeImage(width: 5120, height: 2880, text: "LIVE TEXT 5K")
+        var art = Artwork(image)
+        art.edits.marks = [
+            Mark(tool: .rect, a: CGPoint(x: 80, y: 80), b: CGPoint(x: 420, y: 220), ink: Ink(.rect))
+        ]
+        let model = EditorModel(art, name: "live-text-5k") { _ in }
+        let canvas = DrawingView(model: model)
+        canvas.frame = CGRect(x: 0, y: 0, width: 960, height: 640)
+        model.setZoom(1)
+        canvas.refresh()
+        canvas.drawForTest()
+
+        let prepared = try LiveTextAnalyzer.preparedImage(image)
+        #expect(max(prepared.width, prepared.height) <= TextScan.maxRecognitionEdge)
+        #expect(prepared.width == 2560 && prepared.height == 1440)
+
+        let recognition = try TextScan.renderForRecognition(model.artwork)
+        #expect(max(recognition.width, recognition.height) <= TextScan.maxRecognitionEdge)
+        #expect(recognition.width < image.width && recognition.height < image.height)
+
+        model.enterLiveText()
+        if !LiveTextSupport.isSupported {
+            #expect(model.liveTextPhase == .unsupported)
+            return
+        }
+
+        for _ in 0..<80 where model.liveText.phase == .analyzing {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(model.liveText.phase == .ready)
+        let analyzed = try #require(LiveTextAnalyzer.debugLastAnalyzedSize)
+        #expect(max(analyzed.width, analyzed.height) <= TextScan.maxRecognitionEdge)
+        #expect(LiveTextAnalyzer.debugAnalyzePassCount >= 1)
+
+        canvas.refresh()
+        let expected = canvas.displayedArtworkRect
+        let hostFrame = try #require(model.liveText.host?.frame)
+        let aligned = LiveTextLayout.hostFrame(
+            for: expected, in: canvas.bounds, superviewIsFlipped: canvas.isFlipped)
+        #expect(abs(hostFrame.minX - aligned.minX) <= 1)
+        #expect(abs(hostFrame.minY - aligned.minY) <= 1)
+        #expect(abs(hostFrame.width - aligned.width) <= 1)
+        #expect(abs(hostFrame.height - aligned.height) <= 1)
+        #expect(abs(hostFrame.width - expected.width) <= 1)
+        #expect(abs(hostFrame.height - expected.height) <= 1)
+
+        let firstPasses = LiveTextAnalyzer.debugAnalyzePassCount
+        let analyzer = model.liveText.analyzerIdentity
+        model.exitLiveText()
+        model.enterLiveText()
+        for _ in 0..<80 where model.liveText.phase == .analyzing {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(model.liveText.analyzerIdentity == analyzer)
+        #expect(LiveTextAnalyzer.debugAnalyzePassCount == firstPasses)
+        #expect(LiveTextAnalyzer.debugCacheHitCount >= 1)
+        if let cached = model.cachedLiveTextRecognitionImage(for: model.artwork.edits) {
+            #expect(LiveTextAnalyzer.debugHasCachedAnalysis(for: cached))
+        }
+        model.exitLiveText()
+    }
+
+    @Test("Pinned 5K Live Text downsamples before VisionKit and reuses the analysis cache")
+    @MainActor func pinFiveKLiveTextDownsamplesAndCaches() async throws {
+        LiveTextAnalyzer.debugReset()
+        let image = try Self.makeImage(width: 5120, height: 2880, text: "PIN LIVE TEXT")
+        let parent = NSView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        let controller = LiveTextController()
+        let imageRect = LiveTextLayout.pinImageRect(
+            imageSize: CGSize(width: image.width, height: image.height), viewSize: parent.bounds.size)
+        controller.start(in: parent, imageRect: imageRect) { image }
+        if !LiveTextSupport.isSupported {
+            #expect(controller.phase == .unsupported)
+            return
+        }
+        for _ in 0..<80 where controller.phase == .analyzing {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(controller.phase == .ready)
+        let analyzed = try #require(LiveTextAnalyzer.debugLastAnalyzedSize)
+        #expect(max(analyzed.width, analyzed.height) <= TextScan.maxRecognitionEdge)
+        #expect(analyzed.width == 2560 && analyzed.height == 1440)
+        #expect(LiveTextAnalyzer.debugHasCachedAnalysis(for: image))
+        let hostFrame = try #require(controller.host?.frame)
+        let aligned = LiveTextLayout.hostFrame(
+            for: imageRect, in: parent.bounds, superviewIsFlipped: parent.isFlipped)
+        #expect(abs(hostFrame.minX - aligned.minX) <= 1)
+        #expect(abs(hostFrame.minY - aligned.minY) <= 1)
+        #expect(abs(hostFrame.width - aligned.width) <= 1)
+        #expect(abs(hostFrame.height - aligned.height) <= 1)
+
+        let passes = LiveTextAnalyzer.debugAnalyzePassCount
+        controller.teardown()
+        controller.start(in: parent, imageRect: imageRect) { image }
+        for _ in 0..<80 where controller.phase == .analyzing {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(controller.phase == .ready)
+        #expect(LiveTextAnalyzer.debugAnalyzePassCount == passes)
+        #expect(LiveTextAnalyzer.debugCacheHitCount >= 1)
+        controller.teardown()
+    }
+
+    @Test("Repeat Live Text analysis of the same image hits the cache")
+    @MainActor func repeatAnalysisHitsCache() async throws {
+        LiveTextAnalyzer.debugReset()
+        let image = try Self.makeImage(width: 640, height: 360)
+        let parent = NSView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        let controller = LiveTextController()
+        let analyzer = controller.analyzerIdentity
+        controller.start(in: parent, imageRect: CGRect(x: 40, y: 40, width: 320, height: 180)) { image }
+        if !LiveTextSupport.isSupported {
+            #expect(controller.phase == .unsupported)
+            return
+        }
+        for _ in 0..<80 where controller.phase == .analyzing {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(controller.phase == .ready)
+        #expect(LiveTextAnalyzer.debugAnalyzePassCount == 1)
+        #expect(LiveTextAnalyzer.debugHasCachedAnalysis(for: image))
+
+        controller.teardown()
+        controller.start(in: parent, imageRect: CGRect(x: 40, y: 40, width: 320, height: 180)) { image }
+        for _ in 0..<80 where controller.phase == .analyzing {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(controller.analyzerIdentity == analyzer)
+        #expect(LiveTextAnalyzer.debugAnalyzePassCount == 1)
+        #expect(LiveTextAnalyzer.debugCacheHitCount >= 1)
+        controller.teardown()
+    }
+}
+
+private extension DrawingView {
+    func drawForTest() {
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: max(1, Int(bounds.width)), pixelsHigh: max(1, Int(bounds.height)),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        draw(bounds)
+        NSGraphicsContext.restoreGraphicsState()
+    }
 }

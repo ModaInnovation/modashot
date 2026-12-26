@@ -698,6 +698,39 @@ struct Artwork {
         return result
     }
 
+    // 全尺寸导出复用编辑器缓存底图，只叠标注，像素与 render() 保持一致。
+    func render(reusingBase cachedBase: CGImage) throws -> CGImage {
+        let rect = edits.output
+        guard cachedBase.width == Int(rect.width), cachedBase.height == Int(rect.height) else {
+            return try render()
+        }
+        if edits.marks.isEmpty && edits.border.index == 0 {
+            return try render()
+        }
+        guard let g = Self.bitmap(Int(rect.width), Int(rect.height), colorSpace: source.colorSpace) else {
+            throw ShotError(tr("没有足够的内存来处理这张图片。"))
+        }
+        g.translateBy(x: 0, y: rect.height)
+        g.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: g, flipped: true)
+        g.drawUpright(cachedBase, in: CGRect(origin: .zero, size: rect.size))
+        g.saveGState()
+        clipMarks(in: g)
+        drawMarks(in: g, mosaicCache: nil)
+        g.restoreGState()
+        guard let result = g.makeImage() else { throw ShotError(tr("无法生成图片。")) }
+        return result
+    }
+
+    func renderForExport(scale: CGFloat = 1, cachedBase: CGImage? = nil) throws -> CGImage {
+        if scale == 1, let cachedBase {
+            return try render(reusingBase: cachedBase)
+        }
+        return try render(scale: scale)
+    }
+
     func renderBase() throws -> CGImage {
         let rect = edits.output
         guard let g = Self.bitmap(Int(rect.width), Int(rect.height), colorSpace: source.colorSpace) else {

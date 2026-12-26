@@ -80,9 +80,86 @@ enum LiveTextAnalyzer {
         return configuration
     }
 
-    static func analyze(_ image: CGImage) async throws -> ImageAnalysis {
+    static func preparedImage(_ image: CGImage) throws -> CGImage {
+        try TextScan.preparedImage(image)
+    }
+
+    static func analyze(_ image: CGImage, analyzer: ImageAnalyzer) async throws -> ImageAnalysis {
         try Task.checkCancellation()
-        return try await ImageAnalyzer().analyze(image, orientation: .up, configuration: configuration)
+        if let cached = LiveTextAnalysisCache.shared.entry(for: image) {
+            debugRecordCacheHit(preparedSize: cached.preparedSize)
+            return cached.analysis
+        }
+        let prepared = try preparedImage(image)
+        debugRecordAnalysisInput(prepared)
+        try Task.checkCancellation()
+        let analysis = try await analyzer.analyze(prepared, orientation: .up, configuration: configuration)
+        try Task.checkCancellation()
+        LiveTextAnalysisCache.shared.store(
+            analysis, preparedSize: (prepared.width, prepared.height), for: image)
+        return analysis
+    }
+
+    static func debugHasCachedAnalysis(for image: CGImage) -> Bool {
+        LiveTextAnalysisCache.shared.entry(for: image) != nil
+    }
+
+    static func debugReset() {
+        debugLastAnalyzedSize = nil
+        debugAnalyzePassCount = 0
+        debugCacheHitCount = 0
+        debugAnalyzerCreateCount = 0
+    }
+
+    // 测试用来确认送入 VisionKit 的图像尺寸、缓存命中和 ImageAnalyzer 复用。
+    nonisolated(unsafe) static var debugLastAnalyzedSize: (width: Int, height: Int)?
+    nonisolated(unsafe) static var debugAnalyzePassCount = 0
+    nonisolated(unsafe) static var debugCacheHitCount = 0
+    nonisolated(unsafe) static var debugAnalyzerCreateCount = 0
+
+    private static func debugRecordCacheHit(preparedSize: (width: Int, height: Int)) {
+        debugCacheHitCount += 1
+        debugLastAnalyzedSize = preparedSize
+    }
+
+    private static func debugRecordAnalysisInput(_ prepared: CGImage) {
+        debugAnalyzePassCount += 1
+        debugLastAnalyzedSize = (prepared.width, prepared.height)
+    }
+}
+
+private final class LiveTextAnalysisCache: @unchecked Sendable {
+    static let shared = LiveTextAnalysisCache()
+    private let lock = NSLock()
+    // Weak keys: the cache must not keep a CGImage alive after the caller releases it.
+    private let table = NSMapTable<AnyObject, Entry>(
+        keyOptions: [.weakMemory, .objectPointerPersonality],
+        valueOptions: .strongMemory
+    )
+
+    final class Entry {
+        let analysis: ImageAnalysis
+        let preparedSize: (width: Int, height: Int)
+        init(analysis: ImageAnalysis, preparedSize: (width: Int, height: Int)) {
+            self.analysis = analysis
+            self.preparedSize = preparedSize
+        }
+    }
+
+    func analysis(for image: CGImage) -> ImageAnalysis? {
+        entry(for: image)?.analysis
+    }
+
+    func entry(for image: CGImage) -> Entry? {
+        lock.lock()
+        defer { lock.unlock() }
+        return table.object(forKey: image)
+    }
+
+    func store(_ analysis: ImageAnalysis, preparedSize: (width: Int, height: Int), for image: CGImage) {
+        lock.lock()
+        defer { lock.unlock() }
+        table.setObject(Entry(analysis: analysis, preparedSize: preparedSize), forKey: image)
     }
 }
 
@@ -163,6 +240,7 @@ final class LiveTextController {
     private(set) var host: LiveTextOverlayHost?
     private var analysisTask: Task<Void, Never>?
     private var imageProvider: (() async throws -> CGImage)?
+    private let imageAnalyzer: ImageAnalyzer
     var onPhaseChange: ((LiveTextPhase) -> Void)?
     var onNotice: ((String) -> Void)?
     var onEscape: (() -> Void)?
@@ -171,6 +249,12 @@ final class LiveTextController {
     var isOverlayMounted: Bool { host?.superview != nil }
     var selectedText: String { host?.overlay.selectedText ?? "" }
     var hasActiveTextSelection: Bool { host?.overlay.hasActiveTextSelection == true }
+    var analyzerIdentity: ObjectIdentifier { ObjectIdentifier(imageAnalyzer) }
+
+    init() {
+        imageAnalyzer = ImageAnalyzer()
+        LiveTextAnalyzer.debugAnalyzerCreateCount += 1
+    }
 
     func start(
         in parent: NSView,
@@ -248,15 +332,20 @@ final class LiveTextController {
             do {
                 let image = try await imageProvider()
                 try Task.checkCancellation()
-                let analysis = try await LiveTextAnalyzer.analyze(image)
+                guard let self else { return }
+                let analysis = try await self.analyzePrepared(image)
                 try Task.checkCancellation()
-                self?.finish(analysis, token: token)
+                self.finish(analysis, token: token)
             } catch is CancellationError {
                 return
             } catch {
                 self?.fail(error, token: token)
             }
         }
+    }
+
+    private func analyzePrepared(_ image: CGImage) async throws -> ImageAnalysis {
+        try await LiveTextAnalyzer.analyze(image, analyzer: imageAnalyzer)
     }
 
     private func finish(_ analysis: ImageAnalysis, token: UInt64) {
