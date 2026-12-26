@@ -44,6 +44,7 @@ final class MainWindow: NSWindow {
         guard mods == .command else { return super.performKeyEquivalent(with: event) }
         switch Int(event.keyCode) {
         case kVK_ANSI_C:
+            if editor?.copyLiveTextSelection() == true { return true }
             editor?.copyImage()
             clip?.export(copy: true)
         case kVK_ANSI_S:
@@ -73,6 +74,8 @@ final class MainWindow: NSWindow {
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 49, let clip {
             clip.play()
+        } else if event.keyCode == 53, editor?.liveTextActive == true {
+            editor?.exitLiveText()
         } else if let canvas = editor?.canvas, !isTextInputActive, canvas.handleEditorKey(event) {
             return
         } else {
@@ -944,6 +947,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }
         guard let win = notification.object as? MainWindow else { return }
         win.editor?.canvas?.finishEditing()
+        win.editor?.exitLiveText()
         // 关闭未导出的录制窗口不会删除或标记缓存：片段保留在「最近捕捉」并可跨重启恢复，
         // 不阻塞应用更新，直到用户导出、复制/拖出（markConsumed）或在设置中显式清空。
         win.clip?.close()
