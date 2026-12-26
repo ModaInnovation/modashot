@@ -130,8 +130,7 @@ struct AIDevWorkflowSlice1Tests {
         #expect(board.string(forType: .string) == "newer")
     }
 
-    @Test("OCR groups observations into rows/columns and toggles language correction in Code Mode")
-    @MainActor func ocrSpatialGroupingAndCodeMode() async throws {
+    @MainActor static func checkOCRSpatialGroupingAndCodeMode() async throws {
         let suite = "com.modashot.slice1.ocr.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }

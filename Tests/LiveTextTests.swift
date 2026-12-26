@@ -2,7 +2,9 @@ import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
+import Synchronization
 import Testing
+import VisionKit
 @testable import modaShot
 
 @Suite("Live Text selection", .serialized)
@@ -302,9 +304,52 @@ struct LiveTextTests {
         host.teardown()
     }
 
+    private struct AnalysisStats {
+        var lastSize: CGSize?
+        var passes = 0
+        var hits = 0
+    }
+
+    @MainActor private func observeAnalysis(_ run: (() -> AnalysisStats) async throws -> Void) async throws {
+        let stats = Mutex(AnalysisStats())
+        try await LiveTextAnalyzer.$debugAnalysis.withValue({ size, hit in
+            stats.withLock {
+                $0.lastSize = size
+                if hit { $0.hits += 1 } else { $0.passes += 1 }
+            }
+        }) {
+            try await run { stats.withLock { $0 } }
+        }
+    }
+
+    @Test("并发 Live Text 观测按任务隔离，存活的分析结果不持有原图")
+    @MainActor func independentAnalyses() async throws {
+        guard LiveTextSupport.isSupported else { return }
+        @MainActor @Sendable func check(width: Int) async throws {
+            try await observeAnalysis { stats in
+                var image: CGImage? = try Self.makeImage(width: width)
+                weak let original = image
+                let analyzer = ImageAnalyzer()
+                let analysis = try await LiveTextAnalyzer.analyze(try #require(image), analyzer: analyzer)
+                let cached = try await LiveTextAnalyzer.analyze(try #require(image), analyzer: analyzer)
+                #expect(cached === analysis)
+                #expect(stats().passes == 1 && stats().hits == 1)
+                #expect(stats().lastSize == CGSize(width: width, height: 180))
+                image = nil
+                withExtendedLifetime(analysis) { #expect(original == nil) }
+            }
+        }
+        async let first: Void = check(width: 640)
+        async let second: Void = check(width: 800)
+        _ = try await (first, second)
+    }
+
     @Test("5K Live Text analyzes a recognition-size image and keeps the overlay aligned")
     @MainActor func fiveKLiveTextDownsamplesAndStaysAligned() async throws {
-        LiveTextAnalyzer.debugReset()
+        try await observeAnalysis(checkEditorAnalysis)
+    }
+
+    @MainActor private func checkEditorAnalysis(_ stats: () -> AnalysisStats) async throws {
         let image = try Self.makeImage(width: 5120, height: 2880, text: "LIVE TEXT 5K")
         var art = Artwork(image)
         art.edits.marks = [
@@ -335,9 +380,9 @@ struct LiveTextTests {
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect(model.liveText.phase == .ready)
-        let analyzed = try #require(LiveTextAnalyzer.debugLastAnalyzedSize)
-        #expect(max(analyzed.width, analyzed.height) <= TextScan.maxRecognitionEdge)
-        #expect(LiveTextAnalyzer.debugAnalyzePassCount >= 1)
+        let analyzed = try #require(stats().lastSize)
+        #expect(max(analyzed.width, analyzed.height) <= CGFloat(TextScan.maxRecognitionEdge))
+        #expect(stats().passes >= 1)
 
         canvas.refresh()
         let expected = canvas.displayedArtworkRect
@@ -351,7 +396,7 @@ struct LiveTextTests {
         #expect(abs(hostFrame.width - expected.width) <= 1)
         #expect(abs(hostFrame.height - expected.height) <= 1)
 
-        let firstPasses = LiveTextAnalyzer.debugAnalyzePassCount
+        let firstPasses = stats().passes
         let analyzer = model.liveText.analyzerIdentity
         model.exitLiveText()
         model.enterLiveText()
@@ -359,8 +404,8 @@ struct LiveTextTests {
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect(model.liveText.analyzerIdentity == analyzer)
-        #expect(LiveTextAnalyzer.debugAnalyzePassCount == firstPasses)
-        #expect(LiveTextAnalyzer.debugCacheHitCount >= 1)
+        #expect(stats().passes == firstPasses)
+        #expect(stats().hits >= 1)
         if let cached = model.cachedLiveTextRecognitionImage(for: model.artwork.edits) {
             #expect(LiveTextAnalyzer.debugHasCachedAnalysis(for: cached))
         }
@@ -369,7 +414,10 @@ struct LiveTextTests {
 
     @Test("Pinned 5K Live Text downsamples before VisionKit and reuses the analysis cache")
     @MainActor func pinFiveKLiveTextDownsamplesAndCaches() async throws {
-        LiveTextAnalyzer.debugReset()
+        try await observeAnalysis(checkPinAnalysis)
+    }
+
+    @MainActor private func checkPinAnalysis(_ stats: () -> AnalysisStats) async throws {
         let image = try Self.makeImage(width: 5120, height: 2880, text: "PIN LIVE TEXT")
         let parent = NSView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
         let controller = LiveTextController()
@@ -384,8 +432,8 @@ struct LiveTextTests {
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect(controller.phase == .ready)
-        let analyzed = try #require(LiveTextAnalyzer.debugLastAnalyzedSize)
-        #expect(max(analyzed.width, analyzed.height) <= TextScan.maxRecognitionEdge)
+        let analyzed = try #require(stats().lastSize)
+        #expect(max(analyzed.width, analyzed.height) <= CGFloat(TextScan.maxRecognitionEdge))
         #expect(analyzed.width == 2560 && analyzed.height == 1440)
         #expect(LiveTextAnalyzer.debugHasCachedAnalysis(for: image))
         let hostFrame = try #require(controller.host?.frame)
@@ -396,21 +444,24 @@ struct LiveTextTests {
         #expect(abs(hostFrame.width - aligned.width) <= 1)
         #expect(abs(hostFrame.height - aligned.height) <= 1)
 
-        let passes = LiveTextAnalyzer.debugAnalyzePassCount
+        let passes = stats().passes
         controller.teardown()
         controller.start(in: parent, imageRect: imageRect) { image }
         for _ in 0..<80 where controller.phase == .analyzing {
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect(controller.phase == .ready)
-        #expect(LiveTextAnalyzer.debugAnalyzePassCount == passes)
-        #expect(LiveTextAnalyzer.debugCacheHitCount >= 1)
+        #expect(stats().passes == passes)
+        #expect(stats().hits >= 1)
         controller.teardown()
     }
 
     @Test("Repeat Live Text analysis of the same image hits the cache")
     @MainActor func repeatAnalysisHitsCache() async throws {
-        LiveTextAnalyzer.debugReset()
+        try await observeAnalysis(checkRepeatAnalysis)
+    }
+
+    @MainActor private func checkRepeatAnalysis(_ stats: () -> AnalysisStats) async throws {
         let image = try Self.makeImage(width: 640, height: 360)
         let parent = NSView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
         let controller = LiveTextController()
@@ -424,7 +475,7 @@ struct LiveTextTests {
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect(controller.phase == .ready)
-        #expect(LiveTextAnalyzer.debugAnalyzePassCount == 1)
+        #expect(stats().passes == 1)
         #expect(LiveTextAnalyzer.debugHasCachedAnalysis(for: image))
 
         controller.teardown()
@@ -433,8 +484,8 @@ struct LiveTextTests {
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect(controller.analyzerIdentity == analyzer)
-        #expect(LiveTextAnalyzer.debugAnalyzePassCount == 1)
-        #expect(LiveTextAnalyzer.debugCacheHitCount >= 1)
+        #expect(stats().passes == 1)
+        #expect(stats().hits >= 1)
         controller.teardown()
     }
 }

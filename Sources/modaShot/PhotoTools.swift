@@ -119,9 +119,9 @@ enum TextScan {
         )
     }
 
-    static func preparedImage(_ image: CGImage) throws -> CGImage {
+    static func preparedImage(_ image: CGImage, copyOriginal: Bool = false) throws -> CGImage {
         let target = recognitionSize(width: image.width, height: image.height)
-        if target.width == image.width, target.height == image.height { return image }
+        if !copyOriginal, target.width == image.width, target.height == image.height { return image }
         guard let context = Artwork.bitmap(target.width, target.height, colorSpace: image.colorSpace) else {
             throw ShotError(tr("没有足够的内存来处理这张图片。"))
         }
@@ -337,49 +337,23 @@ private final class VisionWork: @unchecked Sendable {
 
 private final class OCRResultCache: @unchecked Sendable {
     static let shared = OCRResultCache()
-    private let lock = NSLock()
-    // NSMapTable weak keys do not reliably zero CGImage; keep a Swift weak ref so the
-    // cache cannot pin a screenshot after the caller releases it.
-    private var buckets: [UInt: Bucket] = [:]
-
-    private final class Bucket {
-        weak var image: CGImage?
-        var results: [(codeMode: Bool, recognition: TextScan.Recognition, rows: [[RecognizedLine]])] = []
-    }
-
-    private func key(for image: CGImage) -> UInt {
-        UInt(bitPattern: Unmanaged.passUnretained(image).toOpaque())
-    }
-
-    private func compactLocked() {
-        buckets = buckets.filter { $0.value.image != nil }
-    }
+    private typealias Result = (codeMode: Bool, recognition: TextScan.Recognition, rows: [[RecognizedLine]])
+    // 覆盖历史记录允许保留的最大张数。快速索引仍跳过缓存。
+    private let cache = WeakImageCache<[Result]>(capacity: 200)
 
     func rows(for image: CGImage, codeMode: Bool, recognition: TextScan.Recognition) -> [[RecognizedLine]]? {
-        lock.lock()
-        defer { lock.unlock() }
-        compactLocked()
-        guard let bucket = buckets[key(for: image)], bucket.image === image else { return nil }
-        return bucket.results.first { $0.codeMode == codeMode && $0.recognition == recognition }?.rows
+        cache.value(for: image)?.first { $0.codeMode == codeMode && $0.recognition == recognition }?.rows
     }
 
     func store(
         _ rows: [[RecognizedLine]], for image: CGImage, codeMode: Bool, recognition: TextScan.Recognition
     ) {
-        lock.lock()
-        defer { lock.unlock() }
-        compactLocked()
-        let slot = key(for: image)
-        let bucket: Bucket
-        if let existing = buckets[slot], existing.image === image {
-            bucket = existing
-        } else {
-            bucket = Bucket()
-            bucket.image = image
-            buckets[slot] = bucket
+        cache.update(for: image) { cached in
+            var results = cached ?? []
+            results.removeAll { $0.codeMode == codeMode && $0.recognition == recognition }
+            results.append((codeMode: codeMode, recognition: recognition, rows: rows))
+            return results
         }
-        bucket.results.removeAll { $0.codeMode == codeMode && $0.recognition == recognition }
-        bucket.results.append((codeMode: codeMode, recognition: recognition, rows: rows))
     }
 }
 

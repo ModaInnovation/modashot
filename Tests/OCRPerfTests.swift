@@ -8,6 +8,53 @@ import Vision
 
 @Suite("OCR performance and mapping", .serialized)
 struct OCRPerfTests {
+    @Test("弱图像缓存有容量上限，释放原图后通过后续访问逐步清理结果")
+    func boundedImageCache() throws {
+        final class Value {}
+        let cache = WeakImageCache<Value>(capacity: 3)
+        var images = try (0..<4).map { _ in try #require(Artwork.bitmap(32, 32)?.makeImage()) }
+        weak let releasedImage = images[1]
+        for image in images { cache.update(for: image) { _ in Value() } }
+        #expect(cache.value(for: images[0]) == nil)
+        weak let releasedValue = cache.value(for: images[1])
+        #expect(releasedValue != nil)
+        let kept = images[3]
+        let expected = try #require(cache.value(for: kept))
+        images.removeAll()
+        #expect(releasedImage == nil)
+        for _ in 0..<3 { #expect(cache.value(for: kept) === expected) }
+        #expect(releasedValue == nil)
+    }
+
+    @Test("并发读取和更新按图像隔离，普通与代码识别分别命中")
+    func independentRecognitionModes() async throws {
+        let images = try (0..<50).map { _ in try #require(Artwork.bitmap(32, 32)?.makeImage()) }
+        let cache = WeakImageCache<Int>(capacity: images.count)
+        DispatchQueue.concurrentPerform(iterations: 3) { _ in
+            for index in images.indices {
+                cache.update(for: images[index]) { ($0 ?? index) + 1 }
+                #expect(cache.value(for: images[index]) != nil)
+            }
+        }
+        for index in images.indices { #expect(cache.value(for: images[index]) == index + 3) }
+
+        let image = try Self.renderTextImage(width: 720, height: 180, text: "MODES-42",
+            at: CGPoint(x: 24, y: 64), fontSize: 40)
+        let calls = Mutex(0)
+        try await TextScan.$debugPerformHook.withValue({ _ in calls.withLock { $0 += 1 } }) {
+            // 分别做两次真实识别，避免在其他套件启动 Vision 时再同时提交两个冷请求。
+            let plain = try await TextScan.content(image, qr: false)
+            #expect(!TextScan.debugHasCachedRows(for: image, codeMode: true))
+            let code = try await TextScan.content(image, qr: false, codeMode: true)
+            #expect(calls.withLock { $0 } == 2)
+            async let cachedPlain = TextScan.content(image, qr: false)
+            async let cachedCode = TextScan.content(image, qr: false, codeMode: true)
+            let cached = try await (cachedPlain, cachedCode)
+            #expect(cached.0 == plain && cached.1 == code)
+        }
+        #expect(calls.withLock { $0 } == 2)
+    }
+
     @Test("Recognition size caps Retina/4K/5K screenshots and preserves long-image text width")
     func recognitionSizeCapsOversizedCaptures() {
         #expect(TextScan.recognitionSize(width: 1920, height: 1080) == (1920, 1080))
@@ -193,6 +240,23 @@ struct OCRPerfTests {
         #expect(text.localizedCaseInsensitiveContains("Save"))
         #expect(text.contains("设置") || text.contains("完成") || text.contains("main"))
         #expect(elapsed < .seconds(8))
+    }
+
+    // 这三项也会真正调用准确识别。放在同一串行套件，避免脱敏、5K 编辑器和
+    // 坐标映射同时启动 Vision。历史索引、Live Text 和缓存的并发验证仍各自运行。
+    @Test("Editor OCR of annotated 5K artwork renders at recognition size")
+    @MainActor func editorScanUsesRecognitionSize() async throws {
+        try await EditorCanvasPerfTests.checkEditorScanUsesRecognitionSize()
+    }
+
+    @Test("OCR groups observations into rows/columns and toggles language correction in Code Mode")
+    @MainActor func ocrSpatialGroupingAndCodeMode() async throws {
+        try await AIDevWorkflowSlice1Tests.checkOCRSpatialGroupingAndCodeMode()
+    }
+
+    @Test("Token-level ModaSecretRedactor maps to Vision boundingBox(for:), preserves surrounding text and Display P3, and supports undo/redo")
+    @MainActor func tokenLevelSecretRedactionAndUndo() async throws {
+        try await Wave3BSlice2Tests.checkTokenLevelSecretRedactionAndUndo()
     }
 
     private static func renderTextImage(

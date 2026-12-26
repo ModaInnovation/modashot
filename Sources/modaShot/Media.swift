@@ -700,7 +700,7 @@ enum MediaExport {
     private static let gifContext = CIContext(options: [.cacheIntermediates: false])
     // automatic：界面/截图走全局 256 色；照片或渐变过多时退回逐帧局部调色板。
     // global / local 可强制指定，便于对照体积与画质。
-    static var gifPaletteMode: GIFPaletteMode = GIFPaletteMode(
+    @TaskLocal static var gifPaletteMode: GIFPaletteMode = GIFPaletteMode(
         rawValue: UserDefaults.standard.string(forKey: "gifPaletteMode") ?? "") ?? .automatic
 
     enum GIFPaletteMode: String {
@@ -938,7 +938,7 @@ enum MediaExport {
         guard CGImageDestinationFinalize(writer) else { throw ShotError(tr("GIF 写入失败，请检查可用空间。")) }
     }
 
-    private static func forEachGIFFrame(
+    static func forEachGIFFrame(
         asset: AVAsset, range: CMTimeRange, fps: Int, count: Int, scale: CGFloat, sampleStep: Int = 1,
         body: (Int, CGImage, Double) throws -> Void
     ) async throws {
@@ -958,23 +958,24 @@ enum MediaExport {
         guard reader.startReading() else { throw reader.error ?? ShotError(tr("无法读取录制片段。")) }
         defer { reader.cancelReading() }
         var next = frames.copyNextSampleBuffer()
+        // 非采样点也会推进解码器。只暂存最新的有效像素，等下个采样点再栅格化一次。
+        var pending: CVPixelBuffer?
         var image: CGImage?
         for index in 0..<count {
             try Task.checkCancellation()
             try autoreleasepool {
                 let time = range.start.seconds + Double(index) / Double(fps)
-                var current: CMSampleBuffer?
                 while let sample = next,
-                    sample.presentationTimeStamp.seconds <= time + 0.0005 || (current == nil && image == nil)
+                    sample.presentationTimeStamp.seconds <= time + 0.0005 || (pending == nil && image == nil)
                 {
-                    current = sample
+                    if let pixel = sample.imageBuffer { pending = pixel }
                     next = frames.copyNextSampleBuffer()
                 }
-                let sampled = sampleStep <= 1 || index % sampleStep == 0 || index == count - 1
-                if sampled, let pixel = current?.imageBuffer {
+                guard sampleStep <= 1 || index % sampleStep == 0 || index == count - 1 else { return }
+                if let pixel = pending {
                     image = try rasterizeGIFFrame(pixel, orientation: orientation, scale: scale)
+                    pending = nil
                 }
-                guard sampled else { return }
                 guard let image else { throw reader.error ?? ShotError(tr("没有可用的视频画面。")) }
                 let tick = 100.0 / Double(fps)
                 let delay = ((Double(index + 1) * tick).rounded() - (Double(index) * tick).rounded()) / 100
