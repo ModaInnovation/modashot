@@ -148,6 +148,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private(set) var scanNotice: NSPanel?
     private(set) var scanNoticeText: String?
     private var cancelKeys: [UInt32] = []
+    private var overlayCancelKeys: [UInt32] = []
     private var recorder: Recorder?
     let recordings: RecordingStore
     let drafts: DraftLibrary
@@ -1581,6 +1582,7 @@ extension Studio {
         active.session.done = true
         loading?.cancel()
         loading = nil
+        endOverlayCancelKeys()
         restoreWindows()
         failPendingIntent(CancellationError())
     }
@@ -1592,6 +1594,7 @@ extension Studio {
         loading?.cancel()
         loading = nil
         endCountdown()
+        endOverlayCancelKeys()
         restoreWindows()
         failPendingIntent(CancellationError())
     }
@@ -1765,37 +1768,57 @@ extension Studio {
         keys.cancel()
         previousApp = NSWorkspace.shared.frontmostApplication
         if mode.isMovie || scroll != nil { hideOwnWindowsForLiveCapture() }
-        loading = Task {
+        Task { await DisplayCaptureCache.identify() }
+        let quickCommand: SelectionCommand? = switch shortcut {
+        case .captureText: .text
+        case .pinArea: .pin
+        default: nil
+        }
+        let picker = SelectionSession(
+            mode: mode, scope: scope, content: nil, settings: settings, quickCommand: quickCommand,
+            multiArea: shortcut == .multiArea, allowsRecording: pendingIntent == nil || mode.isMovie, plan: plan
+        ) {
+            source, mode, screen, delay, shot in
+            let picker = self.selection
+            self.selection = nil
+            self.endOverlayCancelKeys()
+            if !shot.regions.isEmpty {
+                self.restoreWindows()
+                self.deliverRegions(shot.regions)
+                return
+            }
+            guard let source, let screen else {
+                self.handleSelectionDismissed(picker: picker, screen: screen)
+                return
+            }
+            self.capture(mode, source: source, screen: screen, delay: delay, shot: shot)
+        }
+        picker.shot.sourceApp = previousApp?.localizedName
+        picker.shot.scroll = scroll
+        picker.onLiveCapture = { [weak studio = self] in studio?.hideOwnWindowsForLiveCapture() }
+        if shortcut == .privateShot {
+            picker.shot.isPrivate = true
+            picker.shot.action = .annotate
+            picker.shot.scroll = nil
+        } else if let shortcut, shortcut != .repeatArea {
+            picker.shot.action = settings.workflow(shortcut)
+            picker.shot.folder = settings.saveFolder(shortcut)
+        }
+        // 重复上次选区不需要遮罩；其余捕捉先按当前屏幕几何铺上暗色层，再去取窗口列表和画面。
+        if shortcut != .repeatArea {
+            selection = picker
+            picker.reveal()
+            beginOverlayCancelKeys()
+        }
+        loading = Task { [picker] in
             do {
+                async let identified: Void = DisplayCaptureCache.identify()
                 let content = try await displayCache.content(mode: mode, scope: scope, shortcut: shortcut,
-                    scroll: scroll, settings: settings)
+                    scroll: scroll, settings: settings, excluding: picker.overlayWindowIDs)
+                await identified
                 try Task.checkCancellation()
-                let quickCommand: SelectionCommand? = switch shortcut {
-                case .captureText: .text
-                case .pinArea: .pin
-                default: nil
-                }
-                let picker = SelectionSession(
-                    mode: mode, scope: scope, content: content, settings: settings, quickCommand: quickCommand,
-                    multiArea: shortcut == .multiArea, allowsRecording: pendingIntent == nil || mode.isMovie, plan: plan
-                ) {
-                    source, mode, screen, delay, shot in
-                    let picker = self.selection
-                    self.selection = nil
-                    if !shot.regions.isEmpty {
-                        self.restoreWindows()
-                        self.deliverRegions(shot.regions)
-                        return
-                    }
-                    guard let source, let screen else {
-                        self.handleSelectionDismissed(picker: picker, screen: screen)
-                        return
-                    }
-                    self.capture(mode, source: source, screen: screen, delay: delay, shot: shot)
-                }
-                picker.shot.sourceApp = previousApp?.localizedName
-                picker.shot.scroll = scroll
-                picker.onLiveCapture = { [weak studio = self] in studio?.hideOwnWindowsForLiveCapture() }
+                guard !picker.isClosed else { return }
+                picker.attach(content)
                 if shortcut == .repeatArea {
                     guard let (id, box) = lastRegion,
                         let screen = NSScreen.screens.first(where: { $0.displayID == id }),
@@ -1808,26 +1831,25 @@ extension Studio {
                     capture(.shot, source: source, screen: screen, delay: 0, shot: picker.shot)
                     return
                 }
-                if shortcut == .privateShot {
-                    picker.shot.isPrivate = true
-                    picker.shot.action = .annotate
-                    picker.shot.scroll = nil
-                } else if let shortcut {
-                    picker.shot.action = settings.workflow(shortcut)
-                    picker.shot.folder = settings.saveFolder(shortcut)
-                }
                 loading = nil
                 selection = picker
-                picker.latestContent = { [displayCache] in try await displayCache.latest() }
+                picker.latestContent = { [displayCache, weak picker] in
+                    try await displayCache.latest(excluding: picker?.overlayWindowIDs ?? [])
+                }
                 do {
                     try await picker.present()
+                    endOverlayCancelKeys()
                 } catch {
                     picker.abandon()
+                    endOverlayCancelKeys()
                     guard selection === picker else { return }
                     selection = nil
                     throw error
                 }
             } catch {
+                endOverlayCancelKeys()
+                if !picker.isClosed { picker.abandon() }
+                if selection === picker { selection = nil }
                 if !Task.isCancelled {
                     displayCache.clear()
                     loading = nil
@@ -1844,6 +1866,8 @@ extension Studio {
                         fields: ["mode": mode.diagnosticKey, "scope": scope.diagnosticKey]
                     )
                 } else {
+                    loading = nil
+                    restoreWindows()
                     failPendingIntent(CancellationError())
                 }
             }
@@ -1936,12 +1960,24 @@ extension Studio {
         loading?.cancel()
         loading = nil
         endCountdown()
+        endOverlayCancelKeys()
         selection?.cancel()
         if pendingIntent != nil, let privacyWindow, privacy?.exporting != true {
             privacyWindow.close()
         }
         restoreWindows()
         failPendingIntent(CancellationError())
+    }
+    private func beginOverlayCancelKeys() {
+        endOverlayCancelKeys()
+        overlayCancelKeys = keys.registerTemporary([
+            .init(code: UInt32(kVK_Escape), modifiers: 0) { [weak self] in self?.cancelCapture() }
+        ])
+    }
+    private func endOverlayCancelKeys() {
+        guard !overlayCancelKeys.isEmpty else { return }
+        keys.unregisterTemporary(overlayCancelKeys)
+        overlayCancelKeys = []
     }
     private func endCountdown() {
         countdown?.close()
