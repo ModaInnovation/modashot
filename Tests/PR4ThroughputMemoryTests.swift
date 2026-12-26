@@ -144,7 +144,8 @@ struct PR4ThroughputMemoryTests {
         let full = try card.fullResolutionImage()
         #expect(full.width == 1600 && full.height == 1000)
 
-        let board = NSPasteboard(name: .init("modaShot.pr4.preview.\(UUID().uuidString)"))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
         board.clearContents()
         card.action(copy: true, pasteboard: board)
         for _ in 0..<80 where card.working { try await Task.sleep(for: .milliseconds(25)) }

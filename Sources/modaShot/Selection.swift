@@ -223,8 +223,10 @@ final class DisplayCaptureCache {
             if ownApp != nil { return }
         }
     }
-    nonisolated static func windowSnapshot(excluding: Set<CGWindowID> = []) -> [Window] {
-        SelectionSession.visibleWindows().compactMap { info in
+    nonisolated static func windowSnapshot(
+        excluding: Set<CGWindowID> = [], from visible: [[String: Any]] = SelectionSession.visibleWindows()
+    ) -> [Window] {
+        visible.compactMap { info in
             guard let owner = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                 let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                 let bounds = info[kCGWindowBounds as String] as? NSDictionary,
@@ -310,6 +312,23 @@ enum CapturePhase: Equatable {
         case .recording:
             return next == .idle || next == .picking
         }
+    }
+}
+
+// 两套全局坐标都以点为单位。只在配对的显示器内翻转纵轴，副屏原点可以为负。
+struct SelectionCoordinates {
+    let screen: CGRect
+    let display: CGRect
+
+    func capturePoint(_ point: CGPoint) -> CGPoint {
+        CGPoint(x: display.minX + (point.x - screen.minX), y: display.minY + (screen.maxY - point.y))
+    }
+
+    func cocoaRect(_ rect: CGRect) -> CGRect {
+        CGRect(
+            x: screen.minX + (rect.minX - display.minX),
+            y: screen.maxY - (rect.maxY - display.minY),
+            width: rect.width, height: rect.height)
     }
 }
 
@@ -555,7 +574,7 @@ final class SelectionSession: ObservableObject {
     private var content: SCShareableContent?
     private var windows: [SCWindow]?
     // 按下快捷键时的窗口次序。占位遮罩出现后再取列表时，要排除这些遮罩窗。
-    private var order: [CGWindowID]
+    private var order: [CGWindowID]?
     var overlayWindowIDs: Set<CGWindowID> {
         Set(panels.compactMap { panel in
             let id = CGWindowID(panel.windowNumber)
@@ -582,7 +601,7 @@ final class SelectionSession: ObservableObject {
     init(
         mode: Mode, scope: Scope, content: SCShareableContent? = nil, settings: ScreenshotSettings,
         quickCommand: SelectionCommand? = nil, multiArea: Bool = false, allowsRecording: Bool = true,
-        plan: CapturePlan? = nil,
+        plan: CapturePlan? = nil, windowOrder: [CGWindowID]? = nil,
         completion: @escaping (CaptureSource?, Mode, NSScreen?, Int, ShotOptions) -> Void
     ) {
         self.mode = mode
@@ -601,7 +620,7 @@ final class SelectionSession: ObservableObject {
         self.scope = scope
         self.content = content
         self.completion = completion
-        order = content == nil ? [] : Self.visibleWindowIDs()
+        order = windowOrder ?? content.map { _ in Self.visibleWindowIDs() }
         windows = content.flatMap { content in
             (scope == .window || scope == .area) ? Self.orderedWindows(content, order: order) : nil
         }
@@ -609,7 +628,7 @@ final class SelectionSession: ObservableObject {
     func attach(_ latest: SCShareableContent) {
         guard !closed else { return }
         content = latest
-        if order.isEmpty {
+        if order == nil {
             order = Self.visibleWindowIDs(excluding: overlayWindowIDs)
         }
         windows = (scope == .window || scope == .area) ? Self.orderedWindows(latest, order: order) : nil
@@ -634,7 +653,7 @@ final class SelectionSession: ObservableObject {
         // 程序坞在所在屏幕铺了一层整屏透明窗口，层级高于普通窗口，不排除会挡住其下所有窗口的命中。
         return !(bundleID == "com.apple.dock" && layer == CGWindowLevelForKey(.dockWindow))
     }
-    nonisolated fileprivate static func visibleWindows() -> [[String: Any]] {
+    nonisolated static func visibleWindows() -> [[String: Any]] {
         let ordered = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         return ordered.filter { ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0 }
@@ -1091,21 +1110,11 @@ final class SelectionSession: ObservableObject {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }),
             let display = content?.displays.first(where: { $0.displayID == screen.displayID })
         else { return nil }
-        return window(at: scPoint(forCocoaPoint: point, on: screen, display: display))
+        let coordinates = SelectionCoordinates(screen: screen.frame, display: display.frame)
+        return window(at: coordinates.capturePoint(point))
     }
-    private func scPoint(forCocoaPoint point: CGPoint, on screen: NSScreen, display: SCDisplay) -> CGPoint {
-        CGPoint(
-            x: display.frame.minX + point.x - screen.frame.minX,
-            y: display.frame.minY + screen.frame.height - (point.y - screen.frame.minY))
-    }
-    func cocoaRect(for screenRect: CGRect, on screen: NSScreen, display: SCDisplay? = nil) -> CGRect {
-        let displayOrigin = display?.frame.origin ?? .zero
-        let localOrigin = CGPoint(x: screenRect.minX - displayOrigin.x, y: screenRect.minY - displayOrigin.y)
-        return CGRect(
-            x: screen.frame.minX + localOrigin.x,
-            y: screen.frame.minY + screen.frame.height - (localOrigin.y + screenRect.height),
-            width: screenRect.width,
-            height: screenRect.height)
+    func cocoaRect(for screenRect: CGRect, on screen: NSScreen, display: SCDisplay) -> CGRect {
+        SelectionCoordinates(screen: screen.frame, display: display.frame).cocoaRect(screenRect)
     }
     // cursorPoint 和选框都在翻转的 SelectionView 局部坐标中。通过 AppKit 的窗口
     // 转换链还原 Cocoa 全局坐标，保证窗口命中和选框绘制使用互逆变换。

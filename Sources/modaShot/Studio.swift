@@ -1140,12 +1140,13 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
 
     @discardableResult
     func addImage(
-        _ image: CGImage, name: String, exampleURL: URL? = nil, capture: (NSScreen, ShotOptions)? = nil,
+        _ image: CGImage, name: String, exampleURL: URL? = nil,
+        capture: (screen: NSScreen, shot: ShotOptions, pasteboard: NSPasteboard)? = nil,
         scale: CGFloat = 1, edits: Edits? = nil, source: CaptureSource? = nil, rendered: CGImage? = nil
     ) -> Task<(url: URL, scale: CGFloat)?, Never>? {
         let file = exampleURL ?? sessionURL.appendingPathComponent(UUID().uuidString + ".png")
         let photo = PhotoEntry(name: name, source: image, example: exampleURL != nil, url: file,
-            capture: capture != nil || edits != nil, sourceApp: capture?.1.sourceApp)
+            capture: capture != nil || edits != nil, sourceApp: capture?.shot.sourceApp)
         if let edits { photo.edits = edits }
         photo.scale = scale
         let entry = Recent(media: .image(photo))
@@ -1159,13 +1160,15 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         var png: Task<Data, Error>?
         var persistedTask: Task<(url: URL, scale: CGFloat)?, Never>?
         let keep = capture != nil && settings.output.days > 0
-        if let (screen, shot) = capture {
+        if let (screen, shot, pasteboard) = capture {
             let output = rendered ?? image
             // 原始分辨率的 PNG 在剪贴板、自动保存和历史之间只编码一次。
             let nativeCopy = shot.action.copies && (!settings.output.copyAtOne || scale == 1)
             let nativeSave = shot.action.saves && settings.format.type == .png && (!settings.output.saveAtOne || scale == 1)
             if nativeCopy || nativeSave || (rendered != nil && keep) { png = ImageActions.encodePNG(Artwork(output)) }
-            persistedTask = presentScreenshot(entry, image: output, screen: screen, action: shot.action, folder: shot.folder, png: png)
+            persistedTask = presentScreenshot(
+                entry, image: output, screen: screen, action: shot.action, folder: shot.folder,
+                pasteboard: pasteboard, png: png)
         } else {
             reopen(entry)
         }
@@ -1207,7 +1210,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     @discardableResult
     func presentScreenshot(
         _ entry: Recent, image: CGImage, screen: NSScreen, action: ScreenshotAction, folder: URL? = nil,
-        pasteboard: NSPasteboard? = nil, png: Task<Data, Error>? = nil
+        pasteboard: NSPasteboard, png: Task<Data, Error>? = nil
     ) -> Task<(url: URL, scale: CGFloat)?, Never>? {
         if !settings.output.stack { closeCards() }
         let output = settings.output
@@ -1239,6 +1242,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         if action.destination == .editor { reopen(entry) }
         if action.showsPreview {
             let card = PreviewCard(entry, image: image, settings: settings)
+            card.pasteboard = pasteboard
             previews.append(card)
             card.closeAll = { [weak self] in self?.closePreviews() }
             card.onClose = { [weak self, weak card] in
@@ -1253,7 +1257,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         if action.copies {
             let card = action.showsPreview ? preview : nil
             let copyFormat = action.copyFormat
-            let request = ClipboardRequest(pasteboard ?? .general)
+            let request = ClipboardRequest(pasteboard)
             let copyScale = output.copyAtOne ? entry.scale : 1
             let directory = sessionURL
             let savedIsPNG = saveType == .png && saveScale == copyScale
@@ -2062,8 +2066,9 @@ extension Studio {
         }
         if let region = source?.region, let id = screen.displayID { lastRegion = (id, region) }
         let shouldNotifyIntent = pendingIntent != nil
-        let persistedTask = addImage(image, name: settings.fileName(tr("截屏")), capture: (screen, shot), scale: scale,
-            edits: shot.annotations, source: source, rendered: rendered)
+        let persistedTask = addImage(
+            image, name: settings.fileName(tr("截屏")), capture: (screen, shot, pasteboard),
+            scale: scale, edits: shot.annotations, source: source, rendered: rendered)
         if shouldNotifyIntent {
             let targetEntry = lastScreenshot
             let name = settings.fileName(tr("截屏"))

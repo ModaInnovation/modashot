@@ -596,11 +596,11 @@ struct Smoke {
     // 不直接设置 hovered 或 selection。
     @MainActor static func checkWindowMouseCoordinates(screen: NSScreen, display: SCDisplay) async throws {
         let topWindow = NSWindow(
-            contentRect: CGRect(x: screen.frame.minX + 80, y: screen.frame.maxY - 320, width: 300, height: 200),
-            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            contentRect: CGRect(x: 80, y: screen.frame.height - 320, width: 300, height: 200),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false, screen: screen)
         let bottomWindow = NSWindow(
-            contentRect: CGRect(x: screen.frame.minX + 440, y: screen.frame.minY + 100, width: 300, height: 200),
-            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            contentRect: CGRect(x: 440, y: 100, width: 300, height: 200),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false, screen: screen)
         topWindow.title = "modaShot A"
         bottomWindow.title = "modaShot B"
         topWindow.isReleasedWhenClosed = false
@@ -608,6 +608,7 @@ struct Smoke {
         topWindow.hasShadow = true
         bottomWindow.hasShadow = true
         for (window, color) in [(topWindow, NSColor.systemRed), (bottomWindow, NSColor.systemBlue)] {
+            window.animationBehavior = .none
             let content = NSView(frame: window.contentView?.bounds ?? .zero)
             content.wantsLayer = true
             content.layer?.backgroundColor = color.cgColor
@@ -620,8 +621,8 @@ struct Smoke {
             topWindow.close()
             bottomWindow.close()
         }
-        try await Task.sleep(for: .milliseconds(180))
-        let content = try await SCShareableContent.currentProcess
+        let snapshot = try await WindowFixtureSnapshot([topWindow, bottomWindow])
+        let content = snapshot.content
         guard let top = content.windows.first(where: { $0.windowID == topWindow.windowNumber }),
             let bottom = content.windows.first(where: { $0.windowID == bottomWindow.windowNumber })
         else { throw ShotError("没有找到真实鼠标坐标回归的受控窗口。") }
@@ -630,7 +631,9 @@ struct Smoke {
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = ScreenshotSettings(defaults: defaults)
         settings.freezeScreen = false
-        let session = SelectionSession(mode: .shot, scope: .window, content: content, settings: settings) {
+        let session = SelectionSession(
+            mode: .shot, scope: .window, content: content, settings: settings, windowOrder: snapshot.order
+        ) {
             _, _, _, _, _ in
         }
         defer { session.abandon() }
@@ -681,7 +684,9 @@ struct Smoke {
         }
         var hoverResults: [(CGWindowID?, ShotOptions)] = []
         func makeHoverSession(_ mode: Mode = .shot) -> (SelectionSession, SelectionView) {
-            let s = SelectionSession(mode: mode, scope: .window, content: content, settings: settings) { source, _, _, _, shot in
+            let s = SelectionSession(
+                mode: mode, scope: .window, content: content, settings: settings, windowOrder: snapshot.order
+            ) { source, _, _, _, shot in
                 hoverResults.append((source?.window?.windowID, shot))
             }
             let v = SelectionView(session: s, display: display, screen: screen)
@@ -689,12 +694,14 @@ struct Smoke {
             return (s, v)
         }
         let (noHover, noHoverView) = makeHoverSession()
+        defer { noHover.abandon() }
         noHoverView.hovered = nil
         for ev in [keyEv(kVK_ANSI_P, "p"), keyEv(kVK_ANSI_O, "o"), keyEv(kVK_ANSI_C, "c", flags: .command)] {
             noHoverView.keyDown(with: ev)
         }
         try check(hoverResults.isEmpty && !noHover.canQuickWindowAction, "无悬停窗口时应安全忽略 P / O / ⌘C。")
         let (recHover, recHoverView) = makeHoverSession(.video)
+        defer { recHover.abandon() }
         recHoverView.hovered = top
         for ev in [keyEv(kVK_ANSI_P, "p"), keyEv(kVK_ANSI_O, "o"), keyEv(kVK_ANSI_C, "c", flags: .command)] {
             recHoverView.keyDown(with: ev)
@@ -1142,19 +1149,21 @@ struct Smoke {
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         popup.level = .popUpMenu
         popup.isReleasedWhenClosed = false
-        popup.backgroundColor = .systemBlue
+        popup.animationBehavior = .none
+        popup.backgroundColor = NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1)
         popup.orderFrontRegardless()
         defer { popup.close() }
-        try await Task.sleep(for: .milliseconds(180))
-        let content = try await SCShareableContent.currentProcess
-        let candidates = SelectionSession.orderedWindows(content)
+        let snapshot = try await WindowFixtureSnapshot([window, popup])
+        let content = snapshot.content
+        let candidates = SelectionSession.orderedWindows(content, order: snapshot.order)
         guard let top = candidates.first(where: { $0.windowID == popup.windowNumber }),
             let base = candidates.first(where: { $0.windowID == window.windowNumber }) else {
             throw ShotError("缺少测试弹窗或底层窗口。")
         }
         let point = CGPoint(x: top.frame.midX, y: top.frame.midY)
         let picker = SelectionSession(mode: .shot, scope: .window, content: content,
-            settings: Studio.shared.settings) { _, _, _, _, _ in }
+            settings: Studio.shared.settings, windowOrder: snapshot.order) { _, _, _, _, _ in }
+        defer { picker.abandon() }
         try check(picker.window(at: point)?.windowID == top.windowID, "本应用弹窗被窗口截图跳过。")
         let cocoaPoint = CGPoint(x: popup.frame.midX, y: popup.frame.midY)
         try check(picker.window(atNSPoint: cocoaPoint)?.windowID == top.windowID, "Cocoa 鼠标坐标未命中顶层弹窗。")
@@ -1183,7 +1192,7 @@ struct Smoke {
         try check(base.frame.contains(point) && candidates.first(where: { $0.frame.contains(point) }) === top,
                   "窗口选择未命中顶层弹窗。")
         var source = try await ownSource(popup)
-        let shot = ShotOptions(action: .preview, includeCursor: false, hideDesktopIcons: false)
+        let shot = ShotOptions(action: .preview, includeCursor: false, hideDesktopIcons: false, windowShadow: false)
         let frame = SelectionSession.freezeWindow(top, shot: shot)
         guard let frozen = await frame.value else { throw ShotError("冻结弹窗失败。") }
         try check(

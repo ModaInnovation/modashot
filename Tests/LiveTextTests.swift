@@ -208,6 +208,7 @@ struct LiveTextTests {
             contentRect: CGRect(x: 0, y: 0, width: 960, height: 640),
             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         win.isReleasedWhenClosed = false
+        defer { win.close() }
         win.editor = model
         win.configureToolbar()
         let toolbar = try #require(win.toolbar)
