@@ -17,6 +17,7 @@ enum CopyFormat: String, Codable, CaseIterable, Hashable {
 @MainActor
 struct ClipboardRequest {
     private static var latest: [NSPasteboard.Name: UUID] = [:]
+    @TaskLocal static var didWrite: (@MainActor (NSPasteboard) -> Void)?
     private let id = UUID()
     private let board: NSPasteboard
     private let changeCount: Int
@@ -33,7 +34,12 @@ struct ClipboardRequest {
         guard !objects.isEmpty else { throw ShotError(tr("没有可用的截图。")) }
         board.clearContents()
         guard board.writeObjects(objects) else { throw ShotError(tr("剪贴板不可用，请重试。")) }
-        Self.latest.removeValue(forKey: board.name)
+        discard()
+        Self.didWrite?(board)
+    }
+
+    func discard() {
+        if Self.latest[board.name] == id { Self.latest.removeValue(forKey: board.name) }
     }
 }
 

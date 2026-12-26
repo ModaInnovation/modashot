@@ -3,6 +3,13 @@ import ScreenCaptureKit
 import Testing
 @testable import modaShot
 
+extension SelectionSession.Outcome {
+    var source: CaptureSource? {
+        if case .capture(let source, _) = self { return source }
+        return nil
+    }
+}
+
 private final class FakeDPIScreen: NSScreen {
     private let fakeScale: CGFloat
     private let fakeFrame: CGRect
@@ -60,7 +67,7 @@ struct P0FreezeLifecycleTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         var delivered: CaptureSource?
         let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)) {
-            source, _, _, _, _ in delivered = source
+            _, outcome in delivered = outcome.source
         }
         defer { session.abandon() }
 
@@ -101,7 +108,7 @@ struct P0FreezeLifecycleTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         var delivered = false
         let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)) {
-            source, _, _, _, _ in delivered = source != nil
+            _, outcome in delivered = outcome.source != nil
         }
         defer { session.abandon() }
         let view = SelectionView(session: session, display: display, screen: screen)
@@ -123,7 +130,7 @@ struct P0FreezeLifecycleTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         var delivered: CaptureSource?
         let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)) {
-            source, _, _, _, _ in delivered = source
+            _, outcome in delivered = outcome.source
         }
         defer { session.abandon() }
 
@@ -163,7 +170,7 @@ struct P0FreezeLifecycleTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)) {
-            _, _, _, _, _ in
+            _, _ in
         }
         session.show()
         session.setFrame(try makeFrame(width: 32, height: 20, size: screen.frame.size), for: display.displayID)
@@ -189,7 +196,7 @@ struct P0FreezeLifecycleTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)) {
-            _, _, _, _, _ in
+            _, _ in
         }
         defer { session.abandon() }
         let mainScale = NSScreen.main?.backingScaleFactor ?? 2
@@ -203,6 +210,208 @@ struct P0FreezeLifecycleTests {
         #expect(preview.layer?.contentsScale == fakeScale)
         panel.contentView = nil
         panel.close()
+    }
+
+    @Test("首屏与副屏异常只结束所属会话，后到的回调不能撤销新选区")
+    @MainActor func freezeFailureAndReentry() async throws {
+        _ = NSApplication.shared
+        let suite = "modaShot.start.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let studio = Studio(defaults: defaults)
+        studio.settings.freezeScreen = true
+        let content = try await SCShareableContent.currentProcess
+        let screen = try #require(NSScreen.pointerDisplay)
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let image = try makeImage(width: 80, height: 50)
+        typealias Job = SelectionSession.DisplayFreezeJob
+        let first = Job(id: display.displayID, size: screen.frame.size) { image }
+        struct BrokenDisplay: Error {}
+        var completions = 0
+        var failures = 0
+        func start() -> SelectionSession {
+            let picker = SelectionSession(mode: .shot, scope: .area, content: content, settings: studio.settings) { picker, outcome in
+                completions += 1
+                studio.finishSelection(picker, outcome) { error in
+                    #expect(error is BrokenDisplay)
+                    failures += 1
+                }
+            }
+            studio.setSelectionForTest(picker)
+            return picker
+        }
+
+        let early = start()
+        await #expect(throws: BrokenDisplay.self) {
+            try await early.present(freezeJobs: [Job(id: first.id, size: first.size) { throw BrokenDisplay() }])
+        }
+        #expect(early.isClosed && !studio.hasActiveSelection && !studio.hasActiveLoading)
+        #expect(completions == 1 && failures == 1)
+
+        let picker = start()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let late = Job(id: first.id &+ 10_000, size: first.size) {
+            for await _ in gate { break }
+            throw BrokenDisplay()
+        }
+        try await picker.present(freezeJobs: [first, late])
+        let refresh = try #require(picker.refresh)
+        #expect(studio.hasActiveSelection && picker.frame(for: display)?.image === image)
+        #expect(picker.visiblePanelCount > 0)
+        release.finish()
+        await refresh.value
+        #expect(picker.isClosed && !studio.hasActiveSelection && !studio.hasActiveLoading)
+        #expect(picker.frozenDisplayIDs.isEmpty && picker.visiblePanelCount == 0)
+        #expect(completions == 2 && failures == 2)
+
+        let (waiting, finish) = AsyncStream<Void>.makeStream()
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let cancelled = start()
+        let presenting = Task {
+            try await cancelled.present(freezeJobs: [Job(id: first.id, size: first.size) {
+                signal.finish()
+                for await _ in waiting { break }
+                throw BrokenDisplay()
+            }])
+        }
+        for await _ in started { break }
+        let oldTask = try #require(cancelled.refresh)
+        cancelled.cancel()
+        let next = start()
+        defer { next.abandon() }
+        finish.finish()
+        try await presenting.value
+        await oldTask.value
+        picker.cancel()
+        studio.finishSelection(cancelled, .failed(BrokenDisplay())) { _ in Issue.record("迟到的回调清除了新会话") }
+        #expect(studio.hasActiveSelection && !next.isClosed)
+        #expect(cancelled.isClosed && cancelled.visiblePanelCount == 0)
+        #expect(completions == 3 && failures == 2)
+        next.cancel()
+        #expect(!studio.hasActiveSelection && completions == 4)
+    }
+
+    @Test("冻结期间保留焦点优先级，已撤销的选区在恢复后才能交付")
+    @MainActor func suspendedSelectionAndFocus() async throws {
+        #expect(Studio.activationTargetPID(targetPID: 20, previousPID: 10, ownPID: 30, preferTarget: false) == 10)
+        #expect(Studio.activationTargetPID(targetPID: 20, previousPID: 10, ownPID: 30, preferTarget: true) == 20)
+        #expect(Studio.activationTargetPID(targetPID: 30, previousPID: 10, ownPID: 30, preferTarget: true) == nil)
+        let suite = "modaShot.suspend.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let content = try await SCShareableContent.currentProcess
+        let screen = try #require(NSScreen.main)
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let frame = try makeFrame(width: 64, height: 64, size: screen.frame.size)
+        var dismissals = 0
+        var failures = 0
+        var delivered: [FrozenRegion] = []
+        func collectRegion() -> (SelectionSession, SelectionView) {
+            let picker = SelectionSession(mode: .shot, scope: .area, content: content,
+                settings: ScreenshotSettings(defaults: defaults), multiArea: true) { _, outcome in
+                switch outcome {
+                case .dismissed: dismissals += 1
+                case .batch(let regions): delivered.append(contentsOf: regions)
+                case .failed: failures += 1
+                default: Issue.record("连续截图交付类型错误")
+                }
+            }
+            let view = SelectionView(session: picker, display: display, screen: screen)
+            picker.setFrame(frame, for: display.displayID)
+            picker.activate(view)
+            view.selection = CGRect(x: 0, y: 0, width: 240, height: 120)
+            picker.updateArea(view.selection)
+            picker.collect()
+            return (picker, view)
+        }
+        let (picker, view) = collectRegion()
+        picker.cancel()
+        picker.cancel()
+        picker.confirm()
+        #expect(dismissals == 1 && picker.suspended && !picker.isClosed && delivered.isEmpty)
+        withExtendedLifetime(view) {
+            picker.resume()
+            picker.confirm()
+            picker.confirm()
+        }
+        #expect(delivered.count == 1 && delivered.first?.frame.image === frame.image)
+        #expect(picker.isClosed && picker.frozenDisplayIDs.isEmpty && picker.collected.isEmpty)
+
+        let (paused, _) = collectRegion()
+        paused.cancel()
+        paused.fail(ShotError("副屏冻结失败"))
+        #expect(paused.suspended && failures == 0 && dismissals == 2)
+        paused.resume()
+        paused.resume()
+        #expect(paused.isClosed && failures == 1 && delivered.count == 1)
+        #expect(paused.frozenDisplayIDs.isEmpty && paused.collected.isEmpty)
+    }
+
+    @Test("跨屏确认按完整窗口和触发倍率取图，拒绝整屏、错误窗口和失败的冻结任务")
+    @MainActor func spanningWindowRetainsTriggerFrame() async throws {
+        _ = NSApplication.shared
+        let screen = try #require(NSScreen.main)
+        let panel = NSPanel(contentRect: CGRect(x: 96, y: 92, width: 240, height: 140),
+            styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false, screen: screen)
+        panel.isReleasedWhenClosed = false
+        panel.ignoresMouseEvents = true
+        panel.animationBehavior = .none
+        panel.orderFrontRegardless()
+        defer { panel.close() }
+        let snapshot = try await WindowFixtureSnapshot([panel])
+        let window = try #require(snapshot.content.windows.first { $0.windowID == panel.windowNumber })
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let bounds = CGRect(x: -180, y: 20, width: 240, height: 140)
+        let display = try makeFrame(width: 640, height: 400, size: CGSize(width: 640, height: 400))
+        let visible = bounds.intersection(CGRect(origin: .zero, size: display.size))
+        #expect(visible.width == 60)
+        let plain = try makeImage(width: 480, height: 280)
+        let padded = try makeImage(width: 572, height: 372)
+        let actual = try #require(snapshot.content.displays.first { $0.displayID == screen.displayID })
+        var recording: CaptureSource?
+        let suite = "modaShot.span.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        settings.freezeScreen = true
+        let picker = SelectionSession(mode: .shot, scope: .window, content: snapshot.content,
+            settings: settings, windowOrder: snapshot.order) { _, outcome in recording = outcome.source }
+        let view = SelectionView(session: picker, display: actual, screen: screen)
+        picker.activate(view)
+        view.hovered = window
+        picker.prepareWindowFrame(for: window)
+        picker.selectCaptureMode(.video)
+        picker.confirm()
+        #expect(recording?.filter.style == .window && recording?.windowFrame == nil)
+
+        func source(_ image: CGImage?, shadow: Bool, id: CGWindowID? = nil) -> CaptureSource {
+            let frame = FrozenWindow(id: id ?? window.windowID, bounds: bounds, scale: 2, shadow: shadow,
+                task: Task { image })
+            return CaptureSource(filter: filter, region: nil, frozen: display, windowFrame: frame,
+                windowBounds: visible, window: window)
+        }
+        let original = source(plain, shadow: false)
+        let withShadow = source(padded, shadow: true)
+        panel.setContentSize(CGSize(width: 180, height: 90))
+        panel.backgroundColor = .blue
+        #expect(original.screenshotScale == 2 && display.pixelScale.width == 1)
+        #expect(try await original.screenshot() === plain)
+        panel.orderOut(nil)
+        #expect(try await original.screenshot() === plain)
+        #expect(try await withShadow.screenshot(shadow: true) === padded)
+        let desktop = try makeImage(width: 640, height: 400)
+        await #expect(throws: ShotError.self) { _ = try await source(desktop, shadow: true).screenshot(shadow: true) }
+        await #expect(throws: ShotError.self) { _ = try await source(display.image, shadow: true).screenshot(shadow: true) }
+        await #expect(throws: ShotError.self) { _ = try await source(padded, shadow: false).screenshot() }
+        await #expect(throws: ShotError.self) { _ = try await source(plain, shadow: false, id: 0).screenshot() }
+        await #expect(throws: ShotError.self) { _ = try await source(nil, shadow: false).screenshot() }
+        var missing = original
+        missing.window = nil
+        await #expect(throws: ShotError.self) { _ = try await missing.screenshot(shadow: true) }
+        let small = FrozenWindow(id: 1, bounds: CGRect(x: -30, y: -80, width: 32, height: 32), scale: 1,
+            shadow: true, task: Task { nil })
+        #expect(small.accepts(try makeImage(width: 78, height: 78), display: display))
+        #expect(!small.accepts(plain, display: display))
     }
 
     @Test("Cross-screen window hit testing still uses display coordinates")
@@ -244,14 +453,14 @@ struct P0FreezeLifecycleTests {
             try #require(frame.contains(center))
             let otherID = CGWindowID(other.windowNumber)
             let all = SelectionSession(mode: .shot, scope: .window, content: snapshot.content,
-                settings: settings, windowOrder: snapshot.order) { _, _, _, _, _ in }
+                settings: settings, windowOrder: snapshot.order) { _, _ in }
             defer { all.abandon() }
             #expect(all.window(atNSPoint: center)?.windowID == otherID)
 
             let scoped = try await WindowFixtureSnapshot([window, popup])
             #expect(scoped.order == [CGWindowID(popup.windowNumber), CGWindowID(window.windowNumber)])
             let session = SelectionSession(mode: .shot, scope: .window, content: scoped.content,
-                settings: settings, windowOrder: scoped.order) { _, _, _, _, _ in }
+                settings: settings, windowOrder: scoped.order) { _, _ in }
             defer { session.abandon() }
             let hit = try #require(session.window(atNSPoint: center))
             #expect(hit.windowID == CGWindowID(window.windowNumber))

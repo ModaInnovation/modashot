@@ -443,7 +443,7 @@ struct P0ScrollColorDPITests {
         let suite = "modaShot.p0.dpi.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)) { _, _, _, _, _ in }
+        let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)) { _, _ in }
         defer { session.abandon() }
 
         let mainScale = NSScreen.main?.backingScaleFactor ?? 2

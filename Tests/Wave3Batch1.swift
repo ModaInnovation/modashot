@@ -155,12 +155,14 @@ struct Wave3Batch1Tests {
             try? await Task.sleep(for: .seconds(10))
             return nil
         }
-        let overridden = SelectionSession.resolveWindowFrame(cached: cachedTask, shadowOverridden: true)
+        let frame = FrozenWindow(id: 1, bounds: .zero, scale: 2, shadow: true, task: cachedTask)
+        let overridden = SelectionSession.resolveWindowFrame(cached: frame, shadowOverridden: true)
         #expect(overridden == nil)
         #expect(cachedTask.isCancelled)
 
         let keptTask = Task<CGImage?, Never> { nil }
-        let kept = SelectionSession.resolveWindowFrame(cached: keptTask, shadowOverridden: false)
+        let other = FrozenWindow(id: 2, bounds: .zero, scale: 2, shadow: false, task: keptTask)
+        let kept = SelectionSession.resolveWindowFrame(cached: other, shadowOverridden: false)
         #expect(kept != nil)
         #expect(!keptTask.isCancelled)
     }

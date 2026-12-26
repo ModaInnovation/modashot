@@ -300,6 +300,9 @@ enum ImageActions {
         let request = request ?? ClipboardRequest(pasteboard ?? .general)
         let encoding = scale == 1 ? png : nil
         let data = try await (encoding ?? encodePNG(art, scale: scale, cachedBase: cachedBase)).value
+        try writePNG(data, request: request)
+    }
+    static func writePNG(_ data: Data, request: ClipboardRequest) throws {
         let item = NSPasteboardItem()
         guard item.setData(data, forType: .png) else { throw ShotError(tr("无法编码图片。")) }
         try request.write([item])

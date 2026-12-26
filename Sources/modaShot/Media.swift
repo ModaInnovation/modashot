@@ -142,16 +142,39 @@ struct FrozenFrame {
     }
 }
 
+// 独立窗口按触发时的完整点尺寸和窗口过滤器倍率取图。当前屏幕上的高亮框只表示可见部分。
+struct FrozenWindow {
+    static let shadowPadding: CGFloat = 200
+    let id: CGWindowID
+    let bounds: CGRect
+    let scale: CGFloat
+    let shadow: Bool
+    let task: Task<CGImage?, Never>
+
+    func accepts(_ image: CGImage, display: FrozenFrame?) -> Bool {
+        guard scale.isFinite, scale > 0, !bounds.isEmpty, !bounds.isInfinite, image !== display?.image else { return false }
+        let dx = CGFloat(image.width) - (bounds.width * scale).rounded()
+        let dy = CGFloat(image.height) - (bounds.height * scale).rounded()
+        // 独立窗口过滤器在切换空间时可能返回整屏。不能用阴影余量放过整屏结果。
+        if let display, image.width == display.image.width, image.height == display.image.height,
+            dx != 0 || dy != 0 { return false }
+        let padding = shadow ? (Self.shadowPadding * scale).rounded(.up) : 0
+        let tolerance = -1...(padding + 1)
+        return tolerance.contains(dx) && tolerance.contains(dy)
+    }
+}
+
 struct CaptureSource {
     let filter: SCContentFilter
     let region: CGRect?
     var frozen: FrozenFrame?
-    var windowFrame: Task<CGImage?, Never>?
+    var windowFrame: FrozenWindow?
     var windowBounds: CGRect?
     var window: SCWindow?
     var screenRect: CGRect?
     var displayID: CGDirectDisplayID? = nil
     var points: CGSize { region?.size ?? filter.contentRect.size }
+    var screenshotScale: CGFloat { windowFrame?.scale ?? CGFloat(filter.pointPixelScale) }
 
     static func pixels(_ size: CGSize, scale: CGFloat, limit: Int?) -> (Int, Int) {
         let factor = limit.map { min(scale, CGFloat($0) / max(size.width, size.height, 1)) } ?? scale
@@ -217,29 +240,20 @@ struct CaptureSource {
     {
         // 确认发生在选区面板关闭、前台应用恢复之后。只要有冻结帧，就必须先消费
         // 触发时缓存的窗口帧或屏幕帧，避免确认时重新采样到更晚的动态内容。
-        if let image = await windowFrame?.value {
-            if let frozen, let bounds = windowBounds {
-                let expected = frozen.pixelRect(bounds)
-                // 独立窗口过滤器在系统切换空间时偶尔会错误返回整屏图，不能让
-                // 这类异步结果覆盖触发帧。正常窗口图含少量阴影边距，仍在两倍范围内。
-                if CGFloat(image.width) <= expected.width * 2 && CGFloat(image.height) <= expected.height * 2 {
-                    return image
-                }
-                // 有明确窗口对象时不能把整屏冻结矩形当作单窗口结果，继续走
-                // 独立窗口过滤器，失败则报错，避免背景窗口泄露到导出图。
-            } else {
+        if let frame = windowFrame {
+            guard window == nil || window?.windowID == frame.id else { throw ShotError(tr("无法生成截图。")) }
+            if frame.shadow == shadow {
+                guard let image = await frame.task.value, frame.accepts(image, display: frozen)
+                else { throw ShotError(tr("无法生成截图。")) }
                 return image
             }
+            guard window != nil else { throw ShotError(tr("无法生成截图。")) }
         }
         if let window {
+            // 非冻结入口或明确切换了阴影选项，按当前请求独立取窗。
             let source = CaptureSource(
                 filter: SCContentFilter(desktopIndependentWindow: window), region: nil, displayID: displayID)
-            do {
-                // 没有冻结帧时才按当前选项采样窗口，保持录制和非冻结入口的既有语义。
-                return try await source.screenshot(includeCursor: includeCursor, shadow: shadow, transparent: transparent)
-            } catch {
-                throw error
-            }
+            return try await source.screenshot(includeCursor: includeCursor, shadow: shadow, transparent: transparent)
         }
         if let frozen {
             let crop = windowBounds ?? region
@@ -303,7 +317,7 @@ struct CaptureSource {
 
     func legacyWindowShadowScreenshot(includeCursor: Bool) async throws -> CGImage {
         let scale = CGFloat(filter.pointPixelScale)
-        let pad: CGFloat = 200
+        let pad = FrozenWindow.shadowPadding
         let config = configuration()
         (config.width, config.height) = Self.pixels(
             CGSize(width: points.width + pad, height: points.height + pad), scale: scale, limit: nil)
