@@ -630,8 +630,18 @@ struct Clip {
 
 // 在目标目录中写临时文件，导出完成后一次性替换，取消或失败时保留原文件。
 enum MediaExport {
-    // GIF 导出按帧创建 CIContext 会反复初始化 Metal/CPU 管线。
+    // GIF 导出按帧创建 CIContext 会反复初始化 Metal/CPU 管线。仅在栅格化回退时使用。
     private static let gifContext = CIContext(options: [.cacheIntermediates: false])
+    // automatic：界面/截图走全局 256 色；照片或渐变过多时退回逐帧局部调色板。
+    // global / local 可强制指定，便于对照体积与画质。
+    static var gifPaletteMode: GIFPaletteMode = GIFPaletteMode(
+        rawValue: UserDefaults.standard.string(forKey: "gifPaletteMode") ?? "") ?? .automatic
+
+    enum GIFPaletteMode: String {
+        case automatic
+        case global
+        case local
+    }
 
     static func validateVideo(_ url: URL, expected: Double? = nil) async throws {
         let asset = AVURLAsset(url: url)
@@ -797,6 +807,53 @@ enum MediaExport {
         async throws
     {
         let count = max(1, Int((range.duration.seconds * Double(fps)).rounded()))
+        let mode = gifPaletteMode
+        var palette: GIFPalette?
+        if mode != .local {
+            let sampled = try await sampleGIFPalette(asset: asset, range: range, fps: fps, count: count, scale: scale) {
+                progress($0 * 0.12)
+            }
+            if mode == .global || sampled.uniqueCoarseColors <= 2800 {
+                palette = sampled.palette
+            }
+        }
+        try await writeGIF(
+            asset: asset, range: range, fps: fps, count: count, output: output, scale: scale, palette: palette
+        ) { value in
+            progress(palette == nil ? value : 0.12 + value * 0.88)
+        }
+    }
+
+    private struct GIFPalette {
+        var colors: [(UInt8, UInt8, UInt8)]
+        var lookup: [UInt8]
+    }
+
+    private struct GIFSample {
+        var palette: GIFPalette
+        var uniqueCoarseColors: Int
+    }
+
+    private static func sampleGIFPalette(
+        asset: AVAsset, range: CMTimeRange, fps: Int, count: Int, scale: CGFloat, progress: (Double) -> Void
+    ) async throws -> GIFSample {
+        let sampleCount = min(count, 10)
+        let step = max(1, Int((Double(count) / Double(sampleCount)).rounded()))
+        var histogram = [Int](repeating: 0, count: 32 * 32 * 32)
+        try await forEachGIFFrame(
+            asset: asset, range: range, fps: fps, count: count, scale: scale, sampleStep: step
+        ) { index, image, _ in
+            collectGIFHistogram(image, into: &histogram)
+            progress(Double(index + 1) / Double(count))
+        }
+        let unique = histogram.reduce(0) { $0 + ($1 > 0 ? 1 : 0) }
+        return GIFSample(palette: buildGIFPalette(histogram), uniqueCoarseColors: unique)
+    }
+
+    private static func writeGIF(
+        asset: AVAsset, range: CMTimeRange, fps: Int, count: Int, output: URL, scale: CGFloat, palette: GIFPalette?,
+        progress: (Double) -> Void
+    ) async throws {
         guard
             let writer = CGImageDestinationCreateWithURL(
                 output as CFURL, UTType.gif.identifier as CFString, count, nil)
@@ -805,6 +862,20 @@ enum MediaExport {
         }
         CGImageDestinationSetProperties(
             writer, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+        try await forEachGIFFrame(asset: asset, range: range, fps: fps, count: count, scale: scale) { index, image, delay in
+            let frame = try palette.flatMap { try indexedGIFImage(image, palette: $0) } ?? image
+            CGImageDestinationAddImage(
+                writer, frame,
+                [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay]] as CFDictionary)
+            if index % 4 == 0 { progress(Double(index + 1) / Double(count)) }
+        }
+        guard CGImageDestinationFinalize(writer) else { throw ShotError(tr("GIF 写入失败，请检查可用空间。")) }
+    }
+
+    private static func forEachGIFFrame(
+        asset: AVAsset, range: CMTimeRange, fps: Int, count: Int, scale: CGFloat, sampleStep: Int = 1,
+        body: (Int, CGImage, Double) throws -> Void
+    ) async throws {
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw ShotError(tr("录制文件没有视频轨道。"))
         }
@@ -820,7 +891,6 @@ enum MediaExport {
         reader.timeRange = range
         guard reader.startReading() else { throw reader.error ?? ShotError(tr("无法读取录制片段。")) }
         defer { reader.cancelReading() }
-        let context = Self.gifContext
         var next = frames.copyNextSampleBuffer()
         var image: CGImage?
         for index in 0..<count {
@@ -834,21 +904,230 @@ enum MediaExport {
                     current = sample
                     next = frames.copyNextSampleBuffer()
                 }
-                if let pixel = current?.imageBuffer {
-                    let ci = CIImage(cvPixelBuffer: pixel).transformed(by: orientation)
-                    let scaled = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                    image = context.createCGImage(scaled, from: scaled.extent.integral)
+                let sampled = sampleStep <= 1 || index % sampleStep == 0 || index == count - 1
+                if sampled, let pixel = current?.imageBuffer {
+                    image = try rasterizeGIFFrame(pixel, orientation: orientation, scale: scale)
                 }
+                guard sampled else { return }
                 guard let image else { throw reader.error ?? ShotError(tr("没有可用的视频画面。")) }
                 let tick = 100.0 / Double(fps)
                 let delay = ((Double(index + 1) * tick).rounded() - (Double(index) * tick).rounded()) / 100
-                CGImageDestinationAddImage(
-                    writer, image,
-                    [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay]] as CFDictionary)
+                try body(index, image, delay)
             }
-            if index % 4 == 0 { progress(Double(index + 1) / Double(count)) }
         }
         if let error = reader.error { throw error }
-        guard CGImageDestinationFinalize(writer) else { throw ShotError(tr("GIF 写入失败，请检查可用空间。")) }
+    }
+
+    // 直接从 BGRA 像素缓冲栅格化，避免每帧再走一遍 Core Image 中间图。
+    private static func rasterizeGIFFrame(_ pixel: CVPixelBuffer, orientation: CGAffineTransform, scale: CGFloat) throws
+        -> CGImage
+    {
+        guard CVPixelBufferLockBaseAddress(pixel, .readOnly) == kCVReturnSuccess else {
+            throw ShotError(tr("无法读取录制片段。"))
+        }
+        defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
+        let width = CVPixelBufferGetWidth(pixel)
+        let height = CVPixelBufferGetHeight(pixel)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixel)
+        guard width > 0, height > 0, let base = CVPixelBufferGetBaseAddress(pixel) else {
+            throw ShotError(tr("没有可用的视频画面。"))
+        }
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let provider = CGDataProvider(
+            dataInfo: nil, data: base, size: bytesPerRow * height, releaseData: { _, _, _ in }),
+            let source = CGImage(
+                width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        else {
+            return try fallbackGIFFrame(pixel, orientation: orientation, scale: scale)
+        }
+        if orientation.isIdentity, abs(scale - 1) < 0.0001 {
+            guard let context = Artwork.bitmap(width, height),
+                let image = {
+                    context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+                    return context.makeImage()
+                }()
+            else { throw ShotError(tr("没有可用的视频画面。")) }
+            return image
+        }
+        let box = CGRect(x: 0, y: 0, width: width, height: height).applying(orientation)
+        let outW = max(1, Int((abs(box.width) * scale).rounded()))
+        let outH = max(1, Int((abs(box.height) * scale).rounded()))
+        guard let context = Artwork.bitmap(outW, outH) else { throw ShotError(tr("没有可用的视频画面。")) }
+        context.interpolationQuality = .high
+        context.translateBy(x: 0, y: CGFloat(outH))
+        context.scaleBy(x: scale, y: -scale)
+        context.concatenate(orientation)
+        context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let image = context.makeImage() else { throw ShotError(tr("没有可用的视频画面。")) }
+        return image
+    }
+
+    private static func fallbackGIFFrame(_ pixel: CVPixelBuffer, orientation: CGAffineTransform, scale: CGFloat) throws
+        -> CGImage
+    {
+        let ci = CIImage(cvPixelBuffer: pixel).transformed(by: orientation)
+        let scaled = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let image = gifContext.createCGImage(scaled, from: scaled.extent.integral) else {
+            throw ShotError(tr("没有可用的视频画面。"))
+        }
+        return image
+    }
+
+    private static func collectGIFHistogram(_ image: CGImage, into histogram: inout [Int]) {
+        guard let data = image.dataProvider?.data, let base = CFDataGetBytePtr(data) else { return }
+        let bpp = max(1, image.bitsPerPixel / 8)
+        let stepX = max(1, image.width / 48)
+        let stepY = max(1, image.height / 48)
+        let little = image.bitmapInfo.contains(.byteOrder32Little) || bpp == 4 && image.alphaInfo == .premultipliedFirst
+        for y in stride(from: 0, to: image.height, by: stepY) {
+            let row = base + y * image.bytesPerRow
+            for x in stride(from: 0, to: image.width, by: stepX) {
+                let p = row + x * bpp
+                let r = little ? p[2] : p[0]
+                let g = p[1]
+                let b = little ? p[0] : p[2]
+                histogram[(Int(r) >> 3) << 10 | (Int(g) >> 3) << 5 | (Int(b) >> 3)] += 1
+            }
+        }
+    }
+
+    private struct GIFBin {
+        var r: Int
+        var g: Int
+        var b: Int
+        var count: Int
+    }
+
+    private static func buildGIFPalette(_ histogram: [Int]) -> GIFPalette {
+        var bins: [GIFBin] = []
+        bins.reserveCapacity(histogram.reduce(0) { $0 + ($1 > 0 ? 1 : 0) })
+        for (index, count) in histogram.enumerated() where count > 0 {
+            bins.append(GIFBin(r: (index >> 10) & 31, g: (index >> 5) & 31, b: index & 31, count: count))
+        }
+        if bins.isEmpty { bins = [GIFBin(r: 0, g: 0, b: 0, count: 1)] }
+        var boxes: [[GIFBin]] = [bins]
+        while boxes.count < 256 {
+            guard let index = boxes.indices.max(by: { colorRange(boxes[$0]) < colorRange(boxes[$1]) }),
+                boxes[index].count > 1, colorRange(boxes[index]) > 0
+            else { break }
+            let split = splitGIFBox(boxes[index])
+            boxes[index] = split.0
+            boxes.append(split.1)
+        }
+        var colors: [(UInt8, UInt8, UInt8)] = boxes.map { box in
+            let total = max(1, box.reduce(0) { $0 + $1.count })
+            let r = box.reduce(0) { $0 + $1.r * $1.count } / total
+            let g = box.reduce(0) { $0 + $1.g * $1.count } / total
+            let b = box.reduce(0) { $0 + $1.b * $1.count } / total
+            return (UInt8(min(255, r << 3)), UInt8(min(255, g << 3)), UInt8(min(255, b << 3)))
+        }
+        var lookup = [UInt8](repeating: 0, count: 32 * 32 * 32)
+        colors.withUnsafeBufferPointer { palette in
+            lookup.withUnsafeMutableBufferPointer { table in
+                DispatchQueue.concurrentPerform(iterations: 32) { r in
+                    let red = r << 3
+                    for g in 0..<32 {
+                        let green = g << 3
+                        for b in 0..<32 {
+                            let blue = b << 3
+                            var best = 0
+                            var bestDistance = Int.max
+                            for colorIndex in 0..<palette.count {
+                                let color = palette[colorIndex]
+                                let dr = red - Int(color.0)
+                                let dg = green - Int(color.1)
+                                let db = blue - Int(color.2)
+                                let distance = dr * dr + dg * dg + db * db
+                                if distance < bestDistance {
+                                    bestDistance = distance
+                                    best = colorIndex
+                                    if distance == 0 { break }
+                                }
+                            }
+                            table[(r << 10) | (g << 5) | b] = UInt8(best)
+                        }
+                    }
+                }
+            }
+        }
+        while colors.count < 256 { colors.append(colors.last ?? (0, 0, 0)) }
+        return GIFPalette(colors: colors, lookup: lookup)
+    }
+
+    private static func colorRange(_ box: [GIFBin]) -> Int {
+        guard let first = box.first else { return 0 }
+        var minR = first.r, maxR = first.r, minG = first.g, maxG = first.g, minB = first.b, maxB = first.b
+        for bin in box {
+            minR = min(minR, bin.r); maxR = max(maxR, bin.r)
+            minG = min(minG, bin.g); maxG = max(maxG, bin.g)
+            minB = min(minB, bin.b); maxB = max(maxB, bin.b)
+        }
+        return max(maxR - minR, maxG - minG, maxB - minB)
+    }
+
+    private static func splitGIFBox(_ box: [GIFBin]) -> ([GIFBin], [GIFBin]) {
+        guard let first = box.first else { return ([], []) }
+        var minR = first.r, maxR = first.r, minG = first.g, maxG = first.g, minB = first.b, maxB = first.b
+        for bin in box {
+            minR = min(minR, bin.r); maxR = max(maxR, bin.r)
+            minG = min(minG, bin.g); maxG = max(maxG, bin.g)
+            minB = min(minB, bin.b); maxB = max(maxB, bin.b)
+        }
+        let rangeR = maxR - minR, rangeG = maxG - minG, rangeB = maxB - minB
+        let sorted: [GIFBin]
+        if rangeR >= rangeG && rangeR >= rangeB {
+            sorted = box.sorted { $0.r < $1.r }
+        } else if rangeG >= rangeB {
+            sorted = box.sorted { $0.g < $1.g }
+        } else {
+            sorted = box.sorted { $0.b < $1.b }
+        }
+        let mid = max(1, sorted.count / 2)
+        return (Array(sorted[..<mid]), Array(sorted[mid...]))
+    }
+
+    private static func indexedGIFImage(_ image: CGImage, palette: GIFPalette) throws -> CGImage {
+        guard let source = image.dataProvider?.data, let base = CFDataGetBytePtr(source) else {
+            throw ShotError(tr("没有可用的视频画面。"))
+        }
+        let width = image.width
+        let height = image.height
+        let bpp = max(1, image.bitsPerPixel / 8)
+        var indices = [UInt8](repeating: 0, count: width * height)
+        let little = image.bitmapInfo.contains(.byteOrder32Little) || image.alphaInfo == .premultipliedFirst
+        let bytesPerRow = image.bytesPerRow
+        palette.lookup.withUnsafeBufferPointer { lookup in
+            indices.withUnsafeMutableBufferPointer { output in
+                DispatchQueue.concurrentPerform(iterations: height) { y in
+                    let row = base + y * bytesPerRow
+                    let dest = y * width
+                    for x in 0..<width {
+                        let p = row + x * bpp
+                        let r = little ? p[2] : p[0]
+                        let g = p[1]
+                        let b = little ? p[0] : p[2]
+                        output[dest + x] = lookup[(Int(r) >> 3) << 10 | (Int(g) >> 3) << 5 | (Int(b) >> 3)]
+                    }
+                }
+            }
+        }
+        var table = [UInt8](repeating: 0, count: 256 * 3)
+        for (index, color) in palette.colors.enumerated() {
+            table[index * 3] = color.0
+            table[index * 3 + 1] = color.1
+            table[index * 3 + 2] = color.2
+        }
+        guard let space = CGColorSpace(indexedBaseSpace: CGColorSpaceCreateDeviceRGB(), last: 255, colorTable: &table),
+            let provider = CGDataProvider(data: Data(indices) as CFData),
+            let indexed = CGImage(
+                width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
+                space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        else {
+            throw ShotError(tr("无法创建 GIF 文件。"))
+        }
+        return indexed
     }
 }
