@@ -1829,12 +1829,13 @@ extension Studio {
         loading = Task { [picker] in
             do {
                 async let identified: Void = DisplayCaptureCache.identify()
+                var snapshot: DisplayCaptureCache.WindowSnapshot?
                 let content = try await displayCache.content(mode: mode, scope: scope, shortcut: shortcut,
-                    scroll: scroll, settings: settings, excluding: picker.overlayWindowIDs)
+                    scroll: scroll, settings: settings, excluding: picker.overlayWindowIDs) { snapshot = $0 }
                 await identified
                 try Task.checkCancellation()
                 guard selection === picker, !picker.isClosed else { return }
-                picker.attach(content)
+                picker.attach(content, snapshot: snapshot)
                 loading = nil
                 if shortcut == .repeatArea {
                     guard let (id, box) = lastRegion,

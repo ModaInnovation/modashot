@@ -39,6 +39,30 @@ private func makeFrame(width: Int, height: Int, size: CGSize) throws -> FrozenFr
     FrozenFrame(image: try makeImage(width: width, height: height), size: size)
 }
 
+private extension SelectionView {
+    func press(_ keys: String) throws {
+        let codes: [Character: UInt16] = ["d": 2, "b": 11, "\r": 36, "\t": 48, "\u{f703}": 124]
+        for key in keys {
+            let code = try #require(codes[key])
+            let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, characters: String(key), charactersIgnoringModifiers: String(key),
+                isARepeat: false, keyCode: code))
+            keyDown(with: event)
+        }
+    }
+
+    func dragBox(x: CGFloat) throws {
+        func mouse(_ type: NSEvent.EventType, _ point: CGPoint) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(with: type, location: convert(point, to: nil), modifierFlags: [],
+                timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        let end = CGPoint(x: x + 120, y: 100)
+        mouseDown(with: try mouse(.leftMouseDown, CGPoint(x: x, y: 10)))
+        mouseDragged(with: try mouse(.leftMouseDragged, end))
+        mouseUp(with: try mouse(.leftMouseUp, end))
+    }
+}
+
 @Suite("P0 Freeze lifecycle", .serialized)
 struct P0FreezeLifecycleTests {
     @Test("Pointer display order prefers the cursor screen")
@@ -368,7 +392,8 @@ struct P0FreezeLifecycleTests {
         let owner = try #require(a.owningApplication?.processID)
         func needsRefresh(_ bounds: CGRect, pid: pid_t) -> Bool {
             let current = DisplayCaptureCache.Window(id: a.windowID, owner: pid, frame: bounds, layer: a.windowLayer)
-            return DisplayCaptureCache.needsWindowRefresh(content, current: [current], at: a.frame.center)
+            let snapshot = DisplayCaptureCache.WindowSnapshot(content, current: [current])
+            return snapshot.needsWindowRefresh(content, at: a.frame.center)
         }
         #expect(!needsRefresh(a.frame, pid: owner))
         #expect(needsRefresh(a.frame.insetBy(dx: 60, dy: 40), pid: owner))
@@ -413,6 +438,228 @@ struct P0FreezeLifecycleTests {
         let source = CaptureSource(filter: SCContentFilter(desktopIndependentWindow: a), region: nil,
             windowFrame: wrongOwner, window: a)
         await #expect(throws: ShotError.self) { _ = try await source.screenshot() }
+    }
+
+    @Test("预热后缩窗，移入和 Tab 都按触发几何等待匹配的独窗，触发后缩窗保留首帧")
+    @MainActor func pendingWindowRefresh() async throws {
+        _ = NSApplication.shared
+        let screen = try #require(NSScreen.main)
+        let panel = NSPanel(contentRect: CGRect(x: screen.frame.minX + 80, y: screen.frame.minY + 100,
+            width: 360, height: 200), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.alphaValue = 0
+        defer { panel.close() }
+        let id = CGWindowID(panel.windowNumber)
+        // 隐藏窗口改尺寸后，SC 的登记可能晚于 AppKit。只同步输入夹具，随后用固定的两份列表驱动会话。
+        func snapshot() async throws -> (SCShareableContent, SCWindow) {
+            CATransaction.flush()
+            let deadline = ContinuousClock.now + .seconds(3)
+            while true {
+                try Task.checkCancellation()
+                let content = try await SCShareableContent.currentProcess
+                if let window = content.windows.first(where: { $0.windowID == id && $0.frame.size == panel.frame.size }) {
+                    return (content, window)
+                }
+                if ContinuousClock.now >= deadline { throw ShotError("隐藏测试窗口的尺寸尚未登记。") }
+                await Task.yield()
+            }
+        }
+        let (content, cached) = try await snapshot()
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        panel.setContentSize(CGSize(width: 180, height: 100))
+        let (_, small) = try await snapshot()
+        try #require(cached.frame.width == 360 && small.frame.width == 180 && !panel.isVisible)
+        let owner = try #require(small.owningApplication?.processID)
+        let suite = "modaShot.pending.refresh.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        settings.freezeScreen = true
+        settings.windowShadow = true
+        let first = try makeFrame(width: 64, height: 64, size: screen.frame.size)
+        enum Scenario: CaseIterable { case moveIn, tab, early, displayLast, stale, disappeared, reusedID, afterTrigger }
+        for scenario in Scenario.allCases {
+            let expected = scenario == .afterTrigger ? cached : small
+            let current = DisplayCaptureCache.Window(id: id, owner: scenario == .reusedID ? owner + 1 : owner,
+                frame: expected.frame, layer: expected.windowLayer)
+            let snapshot = DisplayCaptureCache.WindowSnapshot(content, current: [current])
+            #expect(!snapshot.needsWindowRefresh(content, at: CGPoint(x: cached.frame.minX - 10, y: cached.frame.minY)))
+            let scale = CGFloat(SCContentFilter(desktopIndependentWindow: expected).pointPixelScale)
+            let image = try makeImage(width: Int(expected.frame.width * scale) + 16, height: Int(expected.frame.height * scale) + 16)
+            var requests: [CGRect] = []
+            var results: [SelectionSession.Outcome] = []
+            let picker = SelectionSession(mode: .shot, scope: scenario == .tab ? .area : .window,
+                content: content, settings: settings, windowOrder: []) { _, outcome in results.append(outcome) }
+            picker.captureWindow = { window, shot, _, _ in
+                requests.append(window.frame)
+                let filter = SCContentFilter(desktopIndependentWindow: window)
+                return FrozenWindow(id: window.windowID, owner: window.owningApplication?.processID,
+                    bounds: window.frame, scale: CGFloat(filter.pointPixelScale), shadow: shot.windowShadow, task: Task { image })
+            }
+            let view = SelectionView(session: picker, display: display, screen: screen)
+            defer { withExtendedLifetime(view) { picker.abandon() } }
+            picker.installWindows([cached], snapshot: snapshot)
+            picker.activate(view)
+            if scenario == .reusedID {
+                #expect(picker.window(at: small.frame.center) == nil && requests.isEmpty)
+                continue
+            }
+            if scenario == .displayLast { picker.simulatePendingSecondaryFreeze() }
+            else { picker.setFrame(first, for: display.displayID) }
+            if scenario == .tab { try view.press("\t") }
+            let point = picker.viewRect(for: small.frame, on: screen, display: display, in: view).center
+            view.mouseMoved(with: try #require(NSEvent.mouseEvent(with: .mouseMoved, location: view.convert(point, to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)))
+            #expect(view.selection.size == expected.frame.size && view.hovered?.windowID == id)
+            #expect(requests == (scenario == .afterTrigger ? [cached.frame] : []))
+            let early = [.early, .displayLast, .stale, .disappeared].contains(scenario)
+            if early { try view.press("\r\r") }
+            #expect(results.isEmpty)
+            picker.replaceWindows(scenario == .disappeared ? [] : [scenario == .stale ? cached : small])
+            if scenario == .stale || scenario == .disappeared {
+                guard case .failed = results.first else { Issue.record("应阻断不匹配的窗口交付"); continue }
+                #expect(requests.isEmpty && results.count == 1)
+                continue
+            }
+            if scenario == .displayLast {
+                #expect(results.isEmpty)
+                picker.setFrame(first, for: display.displayID)
+            }
+            if !early { try view.press("\r") }
+            let source = try #require(results.first?.source)
+            #expect(results.count == 1 && requests == [expected.frame])
+            try #require(source.window === expected && source.windowFrame?.scale == scale && source.windowFrame?.shadow == true)
+            #expect(try await source.screenshot(shadow: true) === image)
+        }
+    }
+
+    @Test("等待副屏时，核对遮挡优先于普通确认和收集，编辑后须重新确认")
+    @MainActor func pendingPrivacyKeys() async throws {
+        _ = NSApplication.shared
+        let content = try await SCShareableContent.currentProcess
+        let screen = try #require(NSScreen.main)
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let frame = try makeFrame(width: 640, height: 400, size: CGSize(width: 640, height: 400))
+        let suite = "modaShot.pending.privacy.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let studio = Studio(defaults: defaults)
+        let board = NSPasteboard.withUniqueName()
+        let directory = studio.sessionURL
+        defer {
+            board.releaseGlobally()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let settings = studio.settings
+        settings.folder = directory
+        settings.action = ScreenshotAction(destination: .stay, copies: true, saves: true)
+        settings.format = .png
+        settings.output.days = 0
+        settings.drafts.days = 0
+        settings.instantShot = false
+        settings.freezeScreen = true
+        for keys in ["d\r", "\rd", "dd\r\rb", "bd\r", "db\r", "d\r\u{f703}"] {
+            var captures: [(ShotOptions, CaptureSource)] = []
+            let picker = SelectionSession(mode: .shot, scope: .area, content: content, settings: settings,
+                windowOrder: []) { session, outcome in
+                guard let source = outcome.source else { Issue.record("隐私截图交付类型错误"); return }
+                captures.append((session.shot, source))
+            }
+            let view = SelectionView(session: picker, display: display, screen: screen)
+            defer { withExtendedLifetime(view) { picker.abandon() } }
+            view.colorPasteboard = board
+            picker.activate(view)
+            picker.simulatePendingSecondaryFreeze()
+            try view.dragBox(x: 10)
+            try view.press(keys)
+            #expect(captures.isEmpty)
+            await Task { @MainActor in picker.setFrame(frame, for: display.displayID) }.value
+            picker.setFrame(frame, for: display.displayID)
+            if keys.hasSuffix("\u{f703}") {
+                #expect(captures.isEmpty && !picker.isClosed)
+                continue
+            }
+            let (shot, source) = try #require(captures.first)
+            #expect(captures.count == 1 && shot.isPrivate && shot.command == .privacy)
+            try #require(source.frozen?.image === frame.image)
+            let image = try await source.screenshot()
+            let raw = try await ImageActions.encodePNG(Artwork(image)).value
+            let initial = board.changeCount
+            var writes: [Data?] = []
+            try await ClipboardRequest.$didWrite.withValue({ target in
+                guard target.name == board.name else { Issue.record("写入目标错误"); return }
+                writes.append(target.data(forType: .png))
+            }) {
+                var presented: PrivacyReview?
+                try await studio.completeScreenshot(image, shot: shot, screen: screen, scale: 1, source: source,
+                    pasteboard: board, presentReview: { presented = $0 })
+                #expect(writes.isEmpty && board.changeCount == initial && studio.history.isEmpty)
+                #expect(studio.recall.frame == nil && studio.preview == nil)
+                #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+                let review = try #require(presented)
+                let box = CGRect(x: 10, y: 10, width: 60, height: 60)
+                review.scanning = false
+                review.addMask(box)
+                let safe = try PrivacyMask.flattened(image, masks: [PrivacyMask(box: box)])
+                let expected = try await ImageActions.encodePNG(Artwork(safe)).value
+                review.confirm(save: false)
+                review.confirm(save: false)
+                await review.exportTask?.value
+                #expect(raw != expected && writes == [expected] && board.data(forType: .png) == expected)
+                #expect(studio.history.isEmpty && studio.recall.frame == nil)
+                #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+            }
+        }
+    }
+
+    @Test("立即框选在副屏到帧前后按回车均收齐末框，达到上限自动完成一次")
+    @MainActor func pendingInstantBatch() async throws {
+        _ = NSApplication.shared
+        let content = try await SCShareableContent.currentProcess
+        let screen = try #require(NSScreen.main)
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let suite = "modaShot.pending.instant.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        settings.instantShot = true
+        let frame = try makeFrame(width: 640, height: 400, size: CGSize(width: 640, height: 400))
+        enum Timing: CaseIterable { case early, late, limit, limitEarly, cancelled }
+        for timing in Timing.allCases {
+            var batches: [[FrozenRegion]] = []
+            let picker = SelectionSession(mode: .shot, scope: .area, content: content, settings: settings,
+                multiArea: true, windowOrder: []) { _, outcome in
+                if case .batch(let regions) = outcome { batches.append(regions) }
+            }
+            let first = SelectionView(session: picker, display: display, screen: screen)
+            let second = SelectionView(session: picker, display: display, screen: screen)
+            defer { withExtendedLifetime([first, second]) { picker.abandon() } }
+            picker.activate(first)
+            picker.setFrame(frame, for: display.displayID)
+            let count = timing == .limit || timing == .limitEarly ? FrozenRegion.limit - 1 : 1
+            let starts = (0..<count).map { CGFloat(10 + $0 * 20) }
+            for x in starts { try first.dragBox(x: x) }
+            #expect(picker.collected.map(\.box.minX) == starts)
+            picker.activate(second, onClick: true)
+            picker.releaseUnusedDisplayFrames(keeping: [])
+            picker.simulatePendingSecondaryFreeze()
+            try second.dragBox(x: 300)
+            if timing != .late && timing != .limit { try second.press("\r\r") }
+            #expect(batches.isEmpty)
+            if timing == .cancelled {
+                picker.cancel()
+                picker.resume()
+            }
+            picker.setFrame(frame, for: display.displayID)
+            if timing == .cancelled {
+                #expect(batches.isEmpty && picker.collected.map(\.box.minX) == starts)
+            }
+            if timing == .late || timing == .cancelled { try second.press("\r") }
+            picker.setFrame(frame, for: display.displayID)
+            #expect(batches.map { $0.map(\.box.minX) } == [starts + [300]])
+            #expect(picker.isClosed && picker.frozenDisplayIDs.isEmpty)
+        }
     }
 
     @Test("待确认的区域不能随改框、跨视图往返、撤销恢复或迟到帧交付")
