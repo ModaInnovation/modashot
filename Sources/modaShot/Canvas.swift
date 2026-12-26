@@ -234,6 +234,7 @@ final class EditorModel: ObservableObject {
     private var sliding = false
     private var slidingTool: DrawingTool?
     private var messageTask: Task<Void, Never>?
+    var scanTask: Task<Void, Never>?
     private var persistedPath: (url: URL, edits: Edits, scale: CGFloat)?
     weak var canvas: DrawingView?
 

@@ -182,7 +182,7 @@ struct Wave3BSlice2Tests {
         let image = try Self.renderMonospaceTextImage(lines: [line1, line2])
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
 
-        let rows = try TextScan.readRows(image, codeMode: true)
+        let rows = try await TextScan.readRows(image, codeMode: true)
         let flat = rows.flatMap { $0 }
         let boxes = SecretRedaction.detectBoxes(rows: rows, mode: .secrets, rules: "", bounds: bounds)
         #expect(boxes.count >= 2)

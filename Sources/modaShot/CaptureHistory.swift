@@ -148,23 +148,25 @@ struct CaptureHistory: View {
                     if item.matches(key.query, app: key.app, days: key.days) { matches.insert(entry.id) }
                 }
                 guard !needle.isEmpty, index[entry.id]?.indexedText == nil, !matches.contains(entry.id) else { continue }
-                let art = try await photo.artwork()
+                let image = try await photo.recognitionImage()
                 guard !Task.isCancelled else { return }
-                let text = try await HistoryScan.shared.read(art)
+                let text = try await HistoryScan.read(image)
                 guard !Task.isCancelled else { return }
                 index[entry.id]?.indexedText = text
                 if text.range(of: needle) != nil { matches.insert(entry.id) }
+            } catch is CancellationError {
+                return
             } catch { if !Task.isCancelled { failures += 1 } }
         }
     }
 }
 
-// 切换关键词时，等待当前 Vision 请求返回，防止多个旧查询并行识别整张图。
-private actor HistoryScan {
-    static let shared = HistoryScan()
-    func read(_ art: Artwork) throws -> Data {
+// 切换关键词时取消上一轮识别。Vision 请求本身也可中断，避免旧查询继续占满识别。
+private enum HistoryScan {
+    static func read(_ image: CGImage) async throws -> Data {
         try Task.checkCancellation()
-        return try autoreleasepool { try HistoryItem.normalized(TextScan.content(art.render(), qr: false)) }
+        let text = try await TextScan.content(image, qr: false, recognition: .fast)
+        return HistoryItem.normalized(text)
     }
 }
 

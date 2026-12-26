@@ -943,6 +943,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             return
         }
         guard let win = notification.object as? MainWindow else { return }
+        win.editor?.cancelScan()
         win.editor?.canvas?.finishEditing()
         // 关闭未导出的录制窗口不会删除或标记缓存：片段保留在「最近捕捉」并可跨重启恢复，
         // 不阻塞应用更新，直到用户导出、复制/拖出（markConsumed）或在设置中显式清空。
@@ -2002,9 +2003,7 @@ extension Studio {
             return
         case .text, .qr:
             let useCodeMode = pendingIntent?.codeMode ?? settings.ocrCodeMode
-            let text = try await Task.detached(priority: .userInitiated) {
-                try TextScan.content(output, qr: command == .qr, codeMode: useCodeMode)
-            }.value
+            let text = try await TextScan.content(output, qr: command == .qr, codeMode: useCodeMode)
             try Task.checkCancellation()
             if !text.isEmpty { try request?.write([text as NSString]) }
             showScanNotice(text.isEmpty ? tr("未识别到内容") : tr("已复制到剪贴板"), on: screen)
