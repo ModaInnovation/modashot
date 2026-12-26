@@ -469,8 +469,6 @@ extension Smoke {
         studio.settings.action = ScreenshotAction(destination: .preview, copies: true, saves: true)
         studio.settings.folder = studio.sessionURL
         studio.settings.privateKeywords = "Section"
-        let generalPNGBefore = NSPasteboard.general.data(forType: .png)
-        let generalTextBefore = NSPasteboard.general.string(forType: .string)
         let origin = FrozenFrame(image: sample, size: CGSize(width: 800, height: 450))
         studio.recall.keep(origin, region: CGRect(x: 0, y: 0, width: 200, height: 200), for: UUID())
         var shot = ShotOptions(action: studio.settings.action, includeCursor: false, hideDesktopIcons: true)
@@ -491,23 +489,18 @@ extension Smoke {
         try check(previous == board.changeCount, "没有二维码时改写了剪贴板。")
         shot.command = nil
         shot.isPrivate = true
-        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
+        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1, pasteboard: board)
         guard let review = studio.privacy, let panel = studio.privacyWindow else { throw ShotError("未打开隐私核对。") }
         for _ in 0..<160 where review.scanning { try await Task.sleep(for: .milliseconds(50)) }
         try check(!review.scanning && !review.masks.isEmpty, "没有自动检测到遮挡内容。")
         try check(studio.history.isEmpty && studio.recall.frame == nil && studio.preview == nil,
             "隐私截图进入历史、回溯或浮窗。")
         try check(try manager.contentsOfDirectory(atPath: studio.sessionURL.path).isEmpty, "隐私原图被写入临时目录。")
-        try checkGeneralPasteboardDidNotReceive(
-            pngs: [board.data(forType: .png)].compactMap { $0 },
-            strings: [board.string(forType: .string)].compactMap { $0 },
-            previousPNG: generalPNGBefore,
-            previousStrings: [generalTextBefore].compactMap { $0 },
-            "确认前写入了系统剪贴板。")
+        try check(board.changeCount == previous, "确认前写入了隐私截图的交付目标。")
         try await Task.sleep(for: .milliseconds(350))
         try Artwork.write(try await ownSource(panel).screenshot(), to: url("privacy.png"))
-        review.confirm(save: false, pasteboard: board)
-        for _ in 0..<100 where review.exporting { try await Task.sleep(for: .milliseconds(40)) }
+        review.confirm(save: false)
+        await review.exportTask?.value
         try check(board.data(forType: .png) != nil && studio.privacy == nil && studio.history.isEmpty,
             "隐私截图确认后未释放或没有交付图像。")
         shot.isPrivate = false
@@ -517,25 +510,28 @@ extension Smoke {
         annotated.edits.marks = [Mark(tool: .rect, a: CGPoint(x: 12, y: 30), b: CGPoint(x: 230, y: 165), ink: Ink(.rect))]
         shot.annotations = annotated.edits
         shot.command = .privacy
-        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
+        let beforeCancel = board.changeCount
+        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1, pasteboard: board)
         guard let reviewImage = studio.privacy?.image else { throw ShotError("没有在选区进入隐私核对。") }
         let reviewBytes = try await ImageActions.encodePNG(Artwork(reviewImage)).value
         let expected = try await ImageActions.encodePNG(annotated).value
         try check(reviewBytes == expected && studio.history.isEmpty && studio.preview == nil,
             "隐私核对遗漏选区标注或触发了自动输出。")
         studio.privacyWindow?.close()
+        try check(board.changeCount == beforeCancel, "取消隐私截图后发生了复制。")
         await studio.drafts.flush()
         try check(studio.drafts.items.isEmpty && !manager.fileExists(atPath: draftDirectory.path), "隐私截图写入了编辑草稿。")
         shot.command = nil
-        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
+        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1, pasteboard: board)
         guard let preview = studio.preview else { throw ShotError("未显示标注结果。") }
-        let actual = try await ImageActions.encodePNG(Artwork(preview.image)).value
-        try check(expected == actual && studio.lastScreenshot?.screenshot?.edits == annotated.edits,
+        let actual = try await ImageActions.encodePNG(Artwork(try preview.fullResolutionImage())).value
+        try check(samePixels(preview.image, PreviewCard.thumbnail(reviewImage, maxEdge: 480))
+            && expected == actual && studio.lastScreenshot?.screenshot?.edits == annotated.edits,
             "浮窗未显示标注，或重新编辑时丢失矢量图层。")
         let previousPanels = Set(NSApp.windows)
         preview.pin()
         shot.command = .pin
-        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1)
+        try await studio.completeScreenshot(sample, shot: shot, screen: screen, scale: 1, pasteboard: board)
         func visiblePins() -> [NSWindow] {
             NSApp.windows.filter { !previousPanels.contains($0) && $0.isVisible && $0.title == tr("置顶图片") }
         }
@@ -560,6 +556,20 @@ extension Smoke {
     }
 
     @MainActor static func checkEditorToolbarPinAndLoupe() async throws {
+        let board = NSPasteboard.withUniqueName()
+        let pinBoard = NSPasteboard.withUniqueName()
+        defer {
+            board.releaseGlobally()
+            pinBoard.releaseGlobally()
+        }
+        var writes: [NSPasteboard.Name] = []
+        try await ClipboardRequest.$didWrite.withValue({ writes.append($0.name) }) {
+            try await checkEditorAndPinActions(board: board, pinBoard: pinBoard)
+        }
+        try check(writes == [board.name, board.name, board.name, pinBoard.name], "编辑器或贴图的复制次数或目标错误。")
+    }
+
+    @MainActor private static func checkEditorAndPinActions(board: NSPasteboard, pinBoard: NSPasteboard) async throws {
         func keyEvent(_ code: Int, _ char: String = "", flags: NSEvent.ModifierFlags = []) -> NSEvent {
             NSEvent.keyEvent(
                 with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
@@ -571,10 +581,7 @@ extension Smoke {
         let image = bitmap.makeImage()!
         let suite = "modaShot.pr3." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
-        let board = NSPasteboard.withUniqueName()
-        let generalPNGBefore = NSPasteboard.general.data(forType: .png)
-        let generalTextBefore = NSPasteboard.general.string(forType: .string)
-        defer { board.releaseGlobally(); defaults.removePersistentDomain(forName: suite); Studio.shared.dismissScanNotice() }
+        defer { defaults.removePersistentDomain(forName: suite); Studio.shared.dismissScanNotice() }
 
         // 1. 编辑器 [ / ] 步进限幅、I 切换检查器、⌘D 复制选中标注 + 撤销重做
         let model = EditorModel(Artwork(image), name: "PR3测试", settings: ScreenshotSettings(defaults: defaults)) { _ in }
@@ -692,8 +699,8 @@ extension Smoke {
         model.busy = false; try check(scanItem.isEnabled && pinItem.isEnabled, "空闲态未恢复 OCR/置顶按钮。")
 
         // 5. 贴图窗口键盘事件（Esc / ⌘W / ⌘C / ⌘S / + / - / 0）与缩放边界
-        let pin = PinnedImage(image: image), pinBoard = NSPasteboard.withUniqueName(), savedPinURL = url("pinned-save.png")
-        defer { pin.close(); pinBoard.releaseGlobally(); try? FileManager.default.removeItem(at: savedPinURL) }
+        let pin = PinnedImage(image: image), savedPinURL = url("pinned-save.png")
+        defer { pin.close(); try? FileManager.default.removeItem(at: savedPinURL) }
         pin.pasteboard = pinBoard
         pin.chooseDestination = { _, _ in ExportDestination(url: savedPinURL, byteLimit: nil) }
         if let screen = NSScreen.main {
@@ -739,12 +746,6 @@ extension Smoke {
                 && (Studio.shared.scanNotice?.level.rawValue ?? 0) > NSWindow.Level.popUpMenu.rawValue + 1, "取色轻提示未显示或层级过低。")
             Studio.shared.dismissScanNotice()
         }
-        try checkGeneralPasteboardDidNotReceive(
-            pngs: [board.data(forType: .png), pinBoard.data(forType: .png)].compactMap { $0 },
-            strings: [board.string(forType: .string), pinBoard.string(forType: .string)].compactMap { $0 },
-            previousPNG: generalPNGBefore,
-            previousStrings: [generalTextBefore].compactMap { $0 },
-            "PR 3 单测意外污染了系统剪贴板。")
         print("编辑器快捷键、文本防误触、工具栏分层、贴图键盘操作与取色轻提示通过")
     }
 
@@ -947,7 +948,9 @@ extension Smoke {
         let studio = Studio(defaults: defaults, recordings: RecordingStore(root: tempRoot))
         studio.configureUpdateCenter(center)
         try check(center.updateBlocker?() == nil, "空闲状态不应拦截更新。")
-        let privacyReview = PrivacyReview(image: Artwork.bitmap(16, 16)!.makeImage()!, scale: 1, settings: studio.settings)
+        let reviewBoard = NSPasteboard.withUniqueName()
+        defer { reviewBoard.releaseGlobally() }
+        let privacyReview = PrivacyReview(image: Artwork.bitmap(16, 16)!.makeImage()!, scale: 1, settings: studio.settings, pasteboard: reviewBoard)
         studio.privacy = privacyReview
         var installChoiceInvoked = false
         center.showReady { _ in installChoiceInvoked = true }
@@ -1006,7 +1009,9 @@ extension Smoke {
 
         let updateCenter = UpdateCenter()
         studio.configureUpdateCenter(updateCenter)
-        let privacyReview = PrivacyReview(image: Artwork.bitmap(16, 16)!.makeImage()!, scale: 1, settings: studio.settings)
+        let reviewBoard = NSPasteboard.withUniqueName()
+        defer { reviewBoard.releaseGlobally() }
+        let privacyReview = PrivacyReview(image: Artwork.bitmap(16, 16)!.makeImage()!, scale: 1, settings: studio.settings, pasteboard: reviewBoard)
         studio.privacy = privacyReview
         updateCenter.showReady { _ in }
         updateCenter.install()

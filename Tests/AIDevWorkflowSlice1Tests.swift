@@ -364,6 +364,185 @@ struct AIDevWorkflowSlice1Tests {
         return png
     }
 
+    @Test("透明源的每个遮挡像素都不透明，重叠、边缘和禁用区域按原图坐标处理")
+    func opaquePrivacyMasks() throws {
+        let context = try #require(Artwork.bitmap(120, 80))
+        context.clear(CGRect(x: 0, y: 0, width: 120, height: 80))
+        context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        for x in [3, 34, 36, 39, 40, 46, 51, 56, 59, 63, 69, 74, 75, 76, 81, 82, 87] {
+            context.fill(CGRect(x: x, y: 10, width: 1, height: 60))
+        }
+        context.fill(CGRect(x: 14, y: 46, width: 19, height: 24))
+        context.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 14, y: 10, width: 19, height: 24))
+        let image = try #require(context.makeImage())
+        let masks = [
+            PrivacyMask(box: CGRect(x: 10.5, y: 8.5, width: 65, height: 62)),
+            PrivacyMask(box: CGRect(x: 46, y: 25, width: 80, height: 55)),
+            PrivacyMask(box: CGRect(x: 0, y: 0, width: 8, height: 80), enabled: false),
+        ]
+        let original = NSBitmapImageRep(cgImage: image)
+        let solid = try PrivacyMask.flattened(image, masks: masks)
+        for style in RedactStyle.allCases {
+            let result = try PrivacyMask.flattened(image, masks: masks, style: style)
+            let rep = NSBitmapImageRep(cgImage: result)
+            var mismatches = 0
+            for y in 0..<80 {
+                for x in 0..<120 {
+                    let covered = masks.contains { $0.enabled && $0.box.integral.contains(CGPoint(x: x, y: y)) }
+                    let pixel = rep.colorAt(x: x, y: y)
+                    if covered ? pixel?.alphaComponent != 1 : pixel != original.colorAt(x: x, y: y) {
+                        mismatches += 1
+                    }
+                }
+            }
+            #expect(mismatches == 0)
+            if style != .solid {
+                let top = try #require(rep.colorAt(x: 22, y: 20)?.usingColorSpace(.sRGB))
+                let bottom = try #require(rep.colorAt(x: 22, y: 60)?.usingColorSpace(.sRGB))
+                #expect(top.redComponent > 0.65 && bottom.blueComponent > 0.65)
+            }
+        }
+        let fallback = try PrivacyMask.flattened(image, masks: masks, style: .pixelate, strength: 0)
+        #expect(Smoke.samePixels(fallback, solid))
+    }
+
+    @Test("隐私核对只交付确认的脱敏图，取消和失败不产生自动输出")
+    @MainActor func privacyDelivery() async throws {
+        _ = NSApplication.shared
+        let suite = "modaShot.private.delivery.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let studio = Studio(defaults: defaults)
+        let board = NSPasteboard.withUniqueName()
+        let directory = studio.sessionURL
+        let manager = FileManager.default
+        defer {
+            board.releaseGlobally()
+            defaults.removePersistentDomain(forName: suite)
+            try? manager.removeItem(at: directory)
+        }
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let screen = try #require(NSScreen.main)
+        let image = try Self.makeP3RedBlueImage()
+        let bounds = CGRect(x: 10, y: 10, width: 80, height: 80)
+        let safe = try PrivacyMask.flattened(image, masks: [PrivacyMask(box: bounds)])
+        let expected = try await ImageActions.encodePNG(Artwork(safe), scale: 2).value
+        studio.settings.output.copyAtOne = true
+        studio.settings.output.saveAtOne = false
+        studio.settings.format = .png
+        studio.settings.folder = directory
+        studio.settings.action = ScreenshotAction(destination: .preview, copies: true, saves: true)
+        var writes: [Data?] = []
+        try await ClipboardRequest.$didWrite.withValue({ target in
+            guard target.name == board.name else {
+                Issue.record("交付目标错误")
+                return
+            }
+            writes.append(target.data(forType: .png))
+        }) {
+            @MainActor func openReview(isPrivate: Bool = true) async throws -> PrivacyReview {
+                var shot = ShotOptions(action: studio.settings.action, includeCursor: false, hideDesktopIcons: true)
+                shot.isPrivate = isPrivate
+                shot.command = isPrivate ? .text : .privacy
+                var presented: PrivacyReview?
+                try await studio.completeScreenshot(image, shot: shot, screen: screen, scale: 2,
+                    pasteboard: board, presentReview: { presented = $0 })
+                let review = try #require(presented)
+                review.confirm(save: false)
+                #expect(review.exportTask == nil)
+                review.scanning = false
+                review.addMask(bounds)
+                return review
+            }
+
+            let initial = board.changeCount
+            let cancelled = try await openReview(isPrivate: false)
+            let window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.delegate = studio
+            studio.privacyWindow = window
+            studio.privacy = cancelled
+            window.close()
+            #expect(studio.privacyWindow == nil && studio.privacy == nil)
+            cancelled.confirm(save: false)
+            #expect(cancelled.exportTask == nil)
+            let interrupted = try await openReview()
+            interrupted.confirm(save: false)
+            let pending = try #require(interrupted.exportTask)
+            interrupted.cancel()
+            await pending.value
+            let review = try await openReview()
+            #expect(writes.isEmpty && board.changeCount == initial)
+            #expect(studio.history.isEmpty && studio.preview == nil && studio.recall.frame == nil)
+            #expect(try manager.contentsOfDirectory(atPath: directory.path).isEmpty)
+
+            let displaced = try await openReview()
+            var cancellations = 0
+            displaced.onComplete = { if case .failure(is CancellationError) = $0 { cancellations += 1 } }
+            displaced.confirm(save: false)
+            board.clearContents()
+            board.setString("更新的复制", forType: .string)
+            await displaced.exportTask?.value
+            #expect(writes.isEmpty && board.string(forType: .string) == "更新的复制")
+            #expect(try manager.contentsOfDirectory(atPath: directory.path).isEmpty)
+            displaced.cancel()
+            displaced.cancel()
+            #expect(cancellations == 1)
+
+            review.addMask(CGRect(x: -40, y: -40, width: 10, height: 10))
+            var outputs: [String] = []
+            review.onComplete = { if let path = try? $0.get() { outputs.append(path) } }
+            review.confirm(save: false)
+            await review.exportTask?.value
+            #expect(!review.message.isEmpty && !review.exporting && writes.isEmpty && outputs.isEmpty)
+            #expect(try manager.contentsOfDirectory(atPath: directory.path).isEmpty)
+            review.undo()
+            review.onComplete = nil
+            review.confirm(save: false)
+            review.confirm(save: false)
+            await review.exportTask?.value
+            review.confirm(save: false)
+            #expect(writes == [expected] && board.data(forType: .png) == expected)
+            #expect(try manager.contentsOfDirectory(atPath: directory.path).isEmpty)
+            let rep = try #require(NSBitmapImageRep(data: expected))
+            #expect(rep.pixelsWide == 60 && rep.pixelsHigh == 60)
+            let masked = try #require(rep.colorAt(x: 20, y: 20)?.usingColorSpace(.sRGB))
+            #expect(masked.redComponent < 0.3 && masked.blueComponent < 0.3)
+            #expect(try #require(rep.colorAt(x: 56, y: 8)?.usingColorSpace(.sRGB)).redComponent > 0.9)
+
+            let saving = try await openReview()
+            saving.chooseDestination = { _, _ in nil }
+            saving.confirm(save: true)
+            #expect(!saving.exporting && saving.exportTask == nil)
+            let saved = directory.appendingPathComponent("safe.png")
+            saving.chooseDestination = { _, _ in ExportDestination(url: saved, byteLimit: nil) }
+            saving.confirm(save: true)
+            await saving.exportTask?.value
+            #expect(Smoke.samePixels(try Artwork.load(saved), safe))
+            #expect(writes == [expected])
+
+            let output = try await studio.awaitIntentOutput(timeout: .seconds(5)) {
+                Task { @MainActor in
+                    do {
+                        let intent = try await openReview()
+                        intent.confirm(save: false)
+                    } catch { studio.resolvePendingIntent(.failure(error)) }
+                }
+            }
+            #expect(try Data(contentsOf: URL(fileURLWithPath: output)) == expected)
+            #expect(writes == [expected, expected])
+
+            // 负例：最终板内容同样是脱敏图，但逐次记录能捕捉曾经写入的原图。
+            writes.removeAll()
+            try await ImageActions.copy(Artwork(image), to: board)
+            try await ImageActions.copy(Artwork(safe), to: board, scale: 2)
+            #expect(board.data(forType: .png) == expected)
+            #expect(writes.count == 2 && writes != [expected])
+            let unmasked = try await ImageActions.encodePNG(Artwork(image)).value
+            #expect(writes.first == unmasked)
+        }
+    }
+
     @Test("Blind review P0/P1/P2 regressions")
     @MainActor func blindReviewRegressions() async throws {
         let suite = "com.modashot.slice1.review.\(UUID().uuidString)"
@@ -396,7 +575,7 @@ struct AIDevWorkflowSlice1Tests {
         let content = try await SCShareableContent.currentProcess
         let lockedSession = SelectionSession(
             mode: .shot, scope: .area, content: content, settings: studio.settings, allowsRecording: false
-        ) { _, _, _, _, _ in }
+        ) { _, _ in }
         lockedSession.selectCaptureMode(.video)
         #expect(lockedSession.mode == .shot)
         lockedSession.selectCaptureMode(.gif)
@@ -543,26 +722,34 @@ struct AIDevWorkflowSlice1Tests {
         // P1-6: PrivacyReview preserves retry callback across transient transferFile failure
         let blockerFile = dir.appendingPathComponent("not-a-dir")
         try Data("block".utf8).write(to: blockerFile)
-        let review = PrivacyReview(image: img, scale: 1, settings: studio.settings)
+        let review = PrivacyReview(image: img, scale: 1, settings: studio.settings, pasteboard: board)
         review.scanning = false
         var privacyResult: String?
         review.onComplete = { if case .success(let value) = $0 { privacyResult = value } }
         review.transferDirectory = blockerFile
-        review.confirm(save: false, pasteboard: board)
-        for _ in 0..<80 where review.exporting { try await Task.sleep(for: .milliseconds(25)) }
+        let beforeFailure = board.changeCount
+        review.confirm(save: false)
+        await review.exportTask?.value
+        #expect(board.changeCount == beforeFailure)
         #expect(privacyResult == nil && review.onComplete != nil)
         let goodPrivacyDir = dir.appendingPathComponent("privacy-ok", isDirectory: true)
         try FileManager.default.createDirectory(at: goodPrivacyDir, withIntermediateDirectories: true)
         review.transferDirectory = goodPrivacyDir
-        review.confirm(save: false, pasteboard: board)
-        for _ in 0..<80 where review.exporting { try await Task.sleep(for: .milliseconds(25)) }
+        review.confirm(save: false)
+        await review.exportTask?.value
+        #expect(board.changeCount != beforeFailure)
         #expect(privacyResult != nil && FileManager.default.fileExists(atPath: privacyResult!))
+        let deliveredCount = board.changeCount
+        review.confirm(save: false)
+        #expect(review.exportTask == nil && board.changeCount == deliveredCount)
 
         // P2-7: SelectionView handles kVK_ANSI_C even when Option produces "ç"
         var confirmedActions: [ScreenshotAction] = []
         let inlineSession = SelectionSession(
             mode: .shot, scope: .area, content: content, settings: studio.settings
-        ) { _, _, _, _, shot in confirmedActions.append(shot.action) }
+        ) { picker, outcome in
+            if case .capture = outcome { confirmedActions.append(picker.shot.action) }
+        }
         let inlineDisplay = try #require(content.displays.first { $0.displayID == screen.displayID })
         let inlineView = SelectionView(session: inlineSession, display: inlineDisplay, screen: screen)
         inlineSession.activate(inlineView)
@@ -586,7 +773,9 @@ struct AIDevWorkflowSlice1Tests {
             confirmedActions.removeAll()
             let winSession = SelectionSession(
                 mode: .shot, scope: .window, content: snapshot.content, settings: studio.settings, windowOrder: snapshot.order
-            ) { _, _, _, _, shot in confirmedActions.append(shot.action) }
+            ) { picker, outcome in
+                if case .capture = outcome { confirmedActions.append(picker.shot.action) }
+            }
             defer { winSession.abandon() }
             let winView = SelectionView(session: winSession, display: display, screen: screen)
             winSession.activate(winView)

@@ -21,7 +21,7 @@ struct OverlayLaunchTests {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
         var finished = false
-        let session = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _, _, _, _ in
+        let session = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _ in
             finished = true
         }
         #expect(!session.hasShareableContent)
@@ -42,7 +42,7 @@ struct OverlayLaunchTests {
     @Test @MainActor func cancelDuringPlaceholderDoesNotLeavePanels() throws {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
-        let session = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _, _, _, _ in }
+        let session = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _ in }
         session.reveal()
         #expect(session.visiblePanelCount > 0)
         session.abandon()
@@ -54,7 +54,7 @@ struct OverlayLaunchTests {
     @Test @MainActor func attachShareableContentKeepsOverlayAndBindsDisplays() async throws {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
-        let session = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _, _, _, _ in }
+        let session = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _ in }
         session.reveal()
         let overlayIDs = session.overlayWindowIDs
         #expect(!overlayIDs.isEmpty)
@@ -77,7 +77,7 @@ struct OverlayLaunchTests {
 
     @Test @MainActor func windowSnapshotCanExcludeOverlayIDs() throws {
         _ = NSApplication.shared
-        let session = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _, _, _, _ in }
+        let session = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _ in }
         session.reveal()
         defer { session.abandon() }
         let overlayIDs = session.overlayWindowIDs
@@ -107,7 +107,9 @@ struct OverlayLaunchTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let studio = Studio(defaults: defaults)
         studio.screenLayout = Studio.currentScreenLayout()
-        let session = SelectionSession(mode: .shot, scope: .area, content: nil, settings: studio.settings) { _, _, _, _, _ in }
+        let session = SelectionSession(mode: .shot, scope: .area, content: nil, settings: studio.settings) { picker, outcome in
+            studio.finishSelection(picker, outcome) { Issue.record($0) }
+        }
         session.reveal()
         studio.setSelectionForTest(session)
         let loading = Task<Void, Never> { try? await Task.sleep(for: .seconds(5)) }
@@ -124,11 +126,11 @@ struct OverlayLaunchTests {
     @Test @MainActor func rapidRevealAfterCancelDoesNotReuseClosedSession() throws {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
-        let first = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _, _, _, _ in }
+        let first = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _ in }
         first.reveal()
         first.cancel()
         #expect(first.isClosed)
-        let second = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _, _, _, _ in }
+        let second = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _ in }
         second.reveal()
         #expect(!second.isClosed)
         #expect(second.visiblePanelCount == NSScreen.screens.count)
@@ -140,13 +142,13 @@ struct OverlayLaunchTests {
     @Test @MainActor func teardownClearsLatestContentHandler() throws {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
-        let cancelled = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _, _, _, _ in }
+        let cancelled = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _ in }
         cancelled.latestContent = { nil }
         cancelled.reveal()
         cancelled.cancel()
         #expect(cancelled.latestContent == nil)
 
-        let abandoned = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _, _, _, _ in }
+        let abandoned = SelectionSession(mode: .shot, scope: .area, content: nil, settings: settings()) { _, _ in }
         abandoned.latestContent = { nil }
         abandoned.reveal()
         abandoned.abandon()

@@ -50,22 +50,6 @@ struct Smoke {
     }()
     static func url(_ name: String) -> URL { dir.appendingPathComponent(name) }
     static func check(_ test: Bool, _ why: String) throws { if !test { throw ShotError(why) } }
-    /// 系统剪贴板可能被并行测试或跑机环境改写。只在本测试写入的内容出现在 general 时判失败。
-    static func checkGeneralPasteboardDidNotReceive(
-        pngs: [Data] = [], strings: [String] = [],
-        previousPNG: Data?, previousStrings: [String],
-        _ why: String
-    ) throws {
-        let general = NSPasteboard.general
-        let currentPNG = general.data(forType: .png)
-        for png in pngs where png != previousPNG {
-            try check(currentPNG != png, why)
-        }
-        let current = general.string(forType: .string)
-        for text in strings where !text.isEmpty && !previousStrings.contains(text) {
-            try check(current != text, why)
-        }
-    }
     @MainActor static func ownSource(_ window: NSWindow) async throws -> CaptureSource {
         let shareable = try await SCShareableContent.currentProcess
         guard
@@ -205,7 +189,7 @@ struct Smoke {
         try check(!prefs.instantShot && prefs.action == .copyAndPreview, "默认应保留选区并复制显示浮窗。")
         let plan = CapturePlan(name: "Test", freeze: false, cursor: true, hideIcons: true, instant: true)
         let custom = SelectionSession(mode: .shot, scope: .area, content: content, settings: prefs, plan: plan) {
-            _, _, _, _, _ in
+            _, _ in
         }
         try check(!custom.freezes && custom.instantShot && custom.shot.includeCursor && custom.shot.hideDesktopIcons,
             "方案偏好没有应用到选区。")
@@ -217,8 +201,9 @@ struct Smoke {
         func picker(_ mode: Mode = .shot, quick: SelectionCommand? = nil) -> (SelectionSession, SelectionView) {
             let session = SelectionSession(
                 mode: mode, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults), quickCommand: quick
-            ) { source, _, _, _, shot in
-                results.append((source?.region, shot.action))
+            ) { picker, outcome in
+                let shot = picker.shot
+                results.append((outcome.source?.region, shot.action))
                 annotations = shot.annotations
                 completedShot = shot
             }
@@ -466,8 +451,8 @@ struct Smoke {
         var liveCaptureTriggered = 0
         let scrollPicker = SelectionSession(
             mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)
-        ) { source, _, _, _, shot in
-            scrollResult = (source, shot)
+        ) { picker, outcome in
+            scrollResult = (outcome.source, picker.shot)
         }
         scrollPicker.onLiveCapture = { liveCaptureTriggered += 1 }
         scrollPicker.confirmDiscardAnnotations = { true }
@@ -489,7 +474,7 @@ struct Smoke {
             scrollResult = nil
             let session = SelectionSession(
                 mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)
-            ) { source, _, _, _, shot in scrollResult = (source, shot) }
+            ) { picker, outcome in scrollResult = (outcome.source, picker.shot) }
             session.shot.scroll = .down
             let view = SelectionView(session: session, display: display, screen: screen)
             session.activate(view)
@@ -553,7 +538,7 @@ struct Smoke {
         do {
             let modeSession = SelectionSession(
                 mode: .video, scope: .window, content: content, settings: ScreenshotSettings(defaults: defaults)
-            ) { _, _, _, _, _ in }
+            ) { _, _ in }
             try await modeSession.present()
             defer { modeSession.abandon() }
             modeSession.selectCaptureMode(.shot, scroll: .down)
@@ -566,8 +551,10 @@ struct Smoke {
         }
         prefs.freezeScreen = false
         prefs.instantShot = true
+        var batch: [FrozenRegion]?
         let multiple = SelectionSession(mode: .shot, scope: .area, content: content, settings: prefs, multiArea: true) {
-            _, _, _, _, shot in completedShot = shot
+            _, outcome in
+            if case .batch(let regions) = outcome { batch = regions }
         }
         try await multiple.present()
         defer { multiple.abandon() }
@@ -584,7 +571,7 @@ struct Smoke {
         key(area, kVK_ANSI_B, character: "b")
         drag(area, start.offset(20, 5), end, shift: true)
         key(area, kVK_Return)
-        guard let group = completedShot?.regions, group.count == 2 else { throw ShotError("连续框选交付数量错误。") }
+        guard let group = batch, group.count == 2 else { throw ShotError("连续框选交付数量错误。") }
         try check(group[0].frame.image === group[1].frame.image && group[0].edits?.marks.count == 1
             && group[1].edits == nil && !prefs.freezeScreen, "连续截图没有复用画面、标注串图或改写了冻结偏好。")
         try await checkWindowMouseCoordinates(screen: screen, display: display)
@@ -634,7 +621,7 @@ struct Smoke {
         let session = SelectionSession(
             mode: .shot, scope: .window, content: content, settings: settings, windowOrder: snapshot.order
         ) {
-            _, _, _, _, _ in
+            _, _ in
         }
         defer { session.abandon() }
         try await session.present()
@@ -686,8 +673,8 @@ struct Smoke {
         func makeHoverSession(_ mode: Mode = .shot) -> (SelectionSession, SelectionView) {
             let s = SelectionSession(
                 mode: mode, scope: .window, content: content, settings: settings, windowOrder: snapshot.order
-            ) { source, _, _, _, shot in
-                hoverResults.append((source?.window?.windowID, shot))
+            ) { picker, outcome in
+                hoverResults.append((outcome.source?.window?.windowID, picker.shot))
             }
             let v = SelectionView(session: s, display: display, screen: screen)
             s.activate(v)
@@ -1162,7 +1149,7 @@ struct Smoke {
         }
         let point = CGPoint(x: top.frame.midX, y: top.frame.midY)
         let picker = SelectionSession(mode: .shot, scope: .window, content: content,
-            settings: Studio.shared.settings, windowOrder: snapshot.order) { _, _, _, _, _ in }
+            settings: Studio.shared.settings, windowOrder: snapshot.order) { _, _ in }
         defer { picker.abandon() }
         try check(picker.window(at: point)?.windowID == top.windowID, "本应用弹窗被窗口截图跳过。")
         let cocoaPoint = CGPoint(x: popup.frame.midX, y: popup.frame.midY)
@@ -1194,13 +1181,13 @@ struct Smoke {
         var source = try await ownSource(popup)
         let shot = ShotOptions(action: .preview, includeCursor: false, hideDesktopIcons: false, windowShadow: false)
         let frame = SelectionSession.freezeWindow(top, shot: shot)
-        guard let frozen = await frame.value else { throw ShotError("冻结弹窗失败。") }
+        guard let frozen = await frame.task.value else { throw ShotError("冻结弹窗失败。") }
         try check(
             frozen.width <= Int(popup.frame.width * 3) && frozen.height <= Int(popup.frame.height * 3),
             "独立窗口冻结不应退化为整屏透明画布。")
         var shadowShot = shot
         shadowShot.windowShadow = true
-        guard let shadowFrame = await SelectionSession.freezeWindow(top, shot: shadowShot).value else {
+        guard let shadowFrame = await SelectionSession.freezeWindow(top, shot: shadowShot).task.value else {
             throw ShotError("冻结窗口阴影失败。")
         }
         try check(shadowFrame.width > frozen.width && shadowFrame.height > frozen.height,
@@ -1466,7 +1453,8 @@ struct Smoke {
         if let ownWindow = ownShareable.windows.first(where: { $0.windowID == win.windowNumber }) {
             let selectionSource = CaptureSource(
                 filter: source.filter, region: nil,
-                windowFrame: Task { plain }, windowBounds: win.frame, window: ownWindow)
+                windowFrame: FrozenWindow(id: ownWindow.windowID, bounds: ownWindow.frame, scale: source.screenshotScale,
+                    shadow: false, task: Task { plain }), window: ownWindow)
             let fromSelection = try await selectionSource.screenshot(shadow: true, transparent: true)
             try check(fromSelection.width == screenshot.width && fromSelection.height == screenshot.height,
                 "选区窗口入口未按最新阴影选项重新采样。")
@@ -1621,7 +1609,7 @@ struct Smoke {
         {
             let prefs = ScreenshotSettings(defaults: UserDefaults(suiteName: UUID().uuidString)!)
             let picker = SelectionSession(mode: .video, scope: .area, content: shared, settings: prefs) {
-                _, _, _, _, _ in
+                _, _ in
             }
             try check(!picker.freezes, "录制应使用实时画面。")
             picker.mode = .shot

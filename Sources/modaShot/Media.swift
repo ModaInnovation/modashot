@@ -142,16 +142,66 @@ struct FrozenFrame {
     }
 }
 
+// SCDisplay 和 SCWindow 共用左上角坐标。弱引用用于识别误用的整屏图，不延长副屏像素的生命周期。
+struct WindowDisplay {
+    let bounds: CGRect
+    let pixels: CGSize
+    weak var image: CGImage?
+
+    func matches(_ image: CGImage) -> Bool {
+        let size = CGSize(width: image.width, height: image.height)
+        if let frame = self.image, frame.width == image.width, frame.height == image.height { return true }
+        return pixels == size
+    }
+}
+
+// 独立窗口按触发时的完整点尺寸和窗口过滤器倍率取图。当前屏幕上的高亮框只表示可见部分。
+struct WindowGeometry {
+    static let shadowPadding: CGFloat = 200
+    let bounds: CGRect
+    let scale: CGFloat
+
+    func accepts(_ image: CGImage, shadow: Bool, display: FrozenFrame?, displays: [WindowDisplay]) -> Bool {
+        guard scale.isFinite, scale > 0, !bounds.isEmpty, !bounds.isInfinite,
+            image !== display?.image, !displays.contains(where: { $0.image === image }) else { return false }
+        let dx = CGFloat(image.width) - (bounds.width * scale).rounded()
+        let dy = CGFloat(image.height) - (bounds.height * scale).rounded()
+        // 任何屏幕的整图大小都不能只靠阴影余量或尺寸巧合来解释。全屏窗口还必须与对应屏幕对齐。
+        let matching = displays.filter { $0.matches(image) }
+        if !matching.isEmpty || (image.width == display?.image.width && image.height == display?.image.height) {
+            return dx == 0 && dy == 0 && matching.contains { $0.bounds == bounds }
+        }
+        let padding = shadow ? (Self.shadowPadding * scale).rounded(.up) : 0
+        let tolerance = -1...(padding + 1)
+        return tolerance.contains(dx) && tolerance.contains(dy)
+    }
+}
+
+struct FrozenWindow {
+    let id: CGWindowID
+    var owner: pid_t?
+    let bounds: CGRect
+    let scale: CGFloat
+    let shadow: Bool
+    let task: Task<CGImage?, Never>
+
+    func accepts(_ image: CGImage, display: FrozenFrame?, displays: [WindowDisplay] = []) -> Bool {
+        WindowGeometry(bounds: bounds, scale: scale).accepts(image, shadow: shadow, display: display, displays: displays)
+    }
+}
+
 struct CaptureSource {
     let filter: SCContentFilter
     let region: CGRect?
     var frozen: FrozenFrame?
-    var windowFrame: Task<CGImage?, Never>?
+    var windowFrame: FrozenWindow?
     var windowBounds: CGRect?
     var window: SCWindow?
+    var windowDisplays: [WindowDisplay] = []
     var screenRect: CGRect?
     var displayID: CGDirectDisplayID? = nil
     var points: CGSize { region?.size ?? filter.contentRect.size }
+    var screenshotScale: CGFloat { windowFrame?.scale ?? CGFloat(filter.pointPixelScale) }
 
     static func pixels(_ size: CGSize, scale: CGFloat, limit: Int?) -> (Int, Int) {
         let factor = limit.map { min(scale, CGFloat($0) / max(size.width, size.height, 1)) } ?? scale
@@ -217,29 +267,27 @@ struct CaptureSource {
     {
         // 确认发生在选区面板关闭、前台应用恢复之后。只要有冻结帧，就必须先消费
         // 触发时缓存的窗口帧或屏幕帧，避免确认时重新采样到更晚的动态内容。
-        if let image = await windowFrame?.value {
-            if let frozen, let bounds = windowBounds {
-                let expected = frozen.pixelRect(bounds)
-                // 独立窗口过滤器在系统切换空间时偶尔会错误返回整屏图，不能让
-                // 这类异步结果覆盖触发帧。正常窗口图含少量阴影边距，仍在两倍范围内。
-                if CGFloat(image.width) <= expected.width * 2 && CGFloat(image.height) <= expected.height * 2 {
-                    return image
-                }
-                // 有明确窗口对象时不能把整屏冻结矩形当作单窗口结果，继续走
-                // 独立窗口过滤器，失败则报错，避免背景窗口泄露到导出图。
-            } else {
-                return image
+        if let frame = windowFrame {
+            guard window == nil || window?.windowID == frame.id else { throw ShotError(tr("无法生成截图。")) }
+            if let owner = frame.owner, let current = window?.owningApplication?.processID, owner != current {
+                throw ShotError(tr("无法生成截图。"))
             }
+            if frame.shadow == shadow {
+                guard let image = await frame.task.value, frame.accepts(image, display: frozen, displays: windowDisplays)
+                else { throw ShotError(tr("无法生成截图。")) }
+                // 先与全部到帧的屏幕比对对象身份，再为关闭透明背景的用户铺白底。
+                return shadow && !transparent ? Self.flattenOpaque(image) : image
+            }
+            guard window != nil else { throw ShotError(tr("无法生成截图。")) }
         }
         if let window {
-            let source = CaptureSource(
-                filter: SCContentFilter(desktopIndependentWindow: window), region: nil, displayID: displayID)
-            do {
-                // 没有冻结帧时才按当前选项采样窗口，保持录制和非冻结入口的既有语义。
-                return try await source.screenshot(includeCursor: includeCursor, shadow: shadow, transparent: transparent)
-            } catch {
-                throw error
+            // 非冻结入口或显式更改阴影也要验证实际独窗结果，不能递归丢失屏幕布局。
+            var source = self
+            if windowFrame != nil || filter.style != .window {
+                source = CaptureSource(filter: SCContentFilter(desktopIndependentWindow: window), region: nil,
+                    frozen: frozen, window: window, windowDisplays: windowDisplays, displayID: displayID)
             }
+            return try await source.captureImage(includeCursor: includeCursor, shadow: shadow, transparent: transparent)
         }
         if let frozen {
             let crop = windowBounds ?? region
@@ -248,24 +296,33 @@ struct CaptureSource {
                 try frame.cropped(to: crop)
             }.value
         }
+        return try await captureImage(includeCursor: includeCursor, shadow: shadow, transparent: transparent)
+    }
+
+    private func checkedWindowImage(_ image: CGImage, shadow: Bool) throws -> CGImage {
+        guard let window else { return image }
+        let geometry = WindowGeometry(bounds: window.frame, scale: CGFloat(filter.pointPixelScale))
+        guard geometry.accepts(image, shadow: shadow, display: frozen, displays: windowDisplays)
+        else { throw ShotError(tr("无法生成截图。")) }
+        return image
+    }
+
+    private func captureImage(includeCursor: Bool, shadow: Bool, transparent: Bool) async throws -> CGImage {
         if filter.style == .window && region == nil && shadow {
-            return try await windowShadowScreenshot(includeCursor: includeCursor, transparent: transparent)
+            let image: CGImage
+            if #available(macOS 26.0, *),
+               let native = try await nativeWindowShadowScreenshot(includeCursor: includeCursor) {
+                image = native
+            } else {
+                image = try await legacyWindowShadowScreenshot(includeCursor: includeCursor)
+            }
+            let checked = try checkedWindowImage(image, shadow: true)
+            return transparent ? checked : Self.flattenOpaque(checked)
         }
         let config = configuration(shadow: shadow, transparent: transparent)
         config.showsCursor = includeCursor
-        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-    }
-
-    private func windowShadowScreenshot(includeCursor: Bool, transparent: Bool) async throws -> CGImage {
-        let image: CGImage
-        if #available(macOS 26.0, *),
-           let native = try await nativeWindowShadowScreenshot(includeCursor: includeCursor)
-        {
-            image = native
-        } else {
-            image = try await legacyWindowShadowScreenshot(includeCursor: includeCursor)
-        }
-        return transparent ? image : Self.flattenOpaque(image)
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        return try checkedWindowImage(image, shadow: shadow)
     }
 
     // 通过运行时查找 macOS 26+ 的 SCScreenshotConfiguration，避免在 macOS 15 加载时因缺失类符号导致 dyld 崩溃。
@@ -303,7 +360,7 @@ struct CaptureSource {
 
     func legacyWindowShadowScreenshot(includeCursor: Bool) async throws -> CGImage {
         let scale = CGFloat(filter.pointPixelScale)
-        let pad: CGFloat = 200
+        let pad = WindowGeometry.shadowPadding
         let config = configuration()
         (config.width, config.height) = Self.pixels(
             CGSize(width: points.width + pad, height: points.height + pad), scale: scale, limit: nil)
@@ -312,6 +369,7 @@ struct CaptureSource {
         config.ignoreShadowsSingleWindow = false
         config.shouldBeOpaque = false
         let raw = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        _ = try checkedWindowImage(raw, shadow: true)
         return await Task.detached(priority: .userInitiated) { Self.trimTransparent(raw) }.value
     }
 
@@ -369,6 +427,7 @@ struct CaptureSource {
         }
         guard maxX >= minX, maxY >= minY else { return image }
         let crop = CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+        if crop.width == CGFloat(width), crop.height == CGFloat(height) { return image }
         return image.cropping(to: crop) ?? image
     }
 }

@@ -2,6 +2,7 @@ import AppKit
 import ModaAppCore
 import ModaDesign
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum SecretRedaction {
     enum Mode: Sendable { case secrets, contacts, privacy }
@@ -168,12 +169,21 @@ struct PrivacyMask: Identifiable {
     static func flattened(_ source: CGImage, masks: [Self], style: RedactStyle = .solid, strength: CGFloat = 12) throws -> CGImage {
         var artwork = Artwork(source)
         var ink = Ink(.mosaic)
-        ink.redact = style
-        ink.width = strength
+        ink.redact = .solid
+        let bounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
         for mask in masks where mask.enabled {
-            let rect = mask.box.integral
-            guard !rect.isEmpty else { continue }
-            artwork.edits.marks.append(Mark(tool: .mosaic, a: rect.origin, b: CGPoint(x: rect.maxX, y: rect.maxY), ink: ink))
+            guard mask.box.minX.isFinite, mask.box.minY.isFinite, mask.box.maxX.isFinite, mask.box.maxY.isFinite,
+                !mask.box.isEmpty else { throw ShotError(tr("无法生成图片。")) }
+            let rect = mask.box.integral.intersection(bounds)
+            guard !rect.isEmpty else { throw ShotError(tr("无法生成图片。")) }
+            // 先覆盖完整像素，再从 Artwork.source 采样。透明效果或滤镜失败时下面只会露出实色。
+            var mark = Mark(tool: .mosaic, a: rect.origin, b: CGPoint(x: rect.maxX, y: rect.maxY), ink: ink)
+            artwork.edits.marks.append(mark)
+            guard style != .solid, min(rect.width, rect.height) >= 2,
+                strength.isFinite, strength * artwork.unit >= 2 else { continue }
+            mark.ink.redact = style
+            mark.ink.width = strength
+            artwork.edits.marks.append(mark)
         }
         return try artwork.render()
     }
@@ -196,12 +206,19 @@ final class PrivacyReview: ObservableObject {
     var canRedo: Bool { !nextMasks.isEmpty }
     weak var window: NSWindow?
     var onComplete: ((Result<String, Error>) -> Void)?
-    var transferDirectory: URL = Studio.shared.sessionURL
+    var transferDirectory: URL
+    var chooseDestination: (String, UTType) -> ExportDestination? = ExportDestination.choose
+    private let pasteboard: NSPasteboard
+    private var finished = false
+    private(set) var exportTask: Task<Void, Never>?
 
-    init(image: CGImage, scale: CGFloat, settings: ScreenshotSettings) {
+    init(image: CGImage, scale: CGFloat, settings: ScreenshotSettings,
+        pasteboard: NSPasteboard, transferDirectory: URL = FileManager.default.temporaryDirectory) {
         self.image = image
         self.scale = scale
         self.settings = settings
+        self.pasteboard = pasteboard
+        self.transferDirectory = transferDirectory
     }
 
     private func commitMasks(_ updated: [PrivacyMask]) {
@@ -245,7 +262,7 @@ final class PrivacyReview: ObservableObject {
             let detected = PrivacyMask.detect(
                 rows: rows, rules: rules,
                 bounds: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !finished else { return }
             masks = detected
             previousMasks.removeAll()
             nextMasks.removeAll()
@@ -253,13 +270,26 @@ final class PrivacyReview: ObservableObject {
         scanning = false
     }
 
-    func confirm(save: Bool, pasteboard: NSPasteboard = .general) {
-        guard !scanning, !exporting else { return }
+    func cancel() {
+        guard !finished else { return }
+        finished = true
+        exportTask?.cancel()
+        let callback = onComplete
+        onComplete = nil
+        callback?(.failure(CancellationError()))
+    }
+
+    func confirm(save: Bool) {
+        guard !scanning, !exporting, !finished else { return }
+        exporting = true
         let target = settings.format.type
         var destination: ExportDestination?
         if save {
-            destination = ExportDestination.choose(name: settings.fileName(tr("隐私截图")), type: target)
-            guard destination != nil else { return }
+            destination = chooseDestination(settings.fileName(tr("隐私截图")), target)
+            guard destination != nil, !finished else {
+                exporting = false
+                return
+            }
         }
         let request = save ? nil : ClipboardRequest(pasteboard)
         let snapshot = masks
@@ -267,32 +297,43 @@ final class PrivacyReview: ObservableObject {
         let image = image
         let oneX = save ? settings.output.saveAtOne : settings.output.copyAtOne
         let factor = oneX ? scale : 1
-        exporting = true
-        Task {
-            defer { exporting = false }
+        exportTask = Task {
+            defer {
+                request?.discard()
+                exporting = false
+                exportTask = nil
+            }
             do {
+                try Task.checkCancellation()
                 let safe = try await Task.detached(priority: .userInitiated) {
                     try PrivacyMask.flattened(image, masks: snapshot, style: currentStyle)
                 }.value
+                try Task.checkCancellation()
+                var output = destination?.url
                 if let destination {
                     try await ImageActions.save(Artwork(safe), to: destination, type: target, scale: factor)
-                    let callback = onComplete
-                    onComplete = nil
-                    callback?(.success(destination.url.path))
                 } else if let request {
-                    try await ImageActions.copy(Artwork(safe), scale: factor, request: request)
+                    // 快捷指令先准备同一份脱敏 PNG，再提交剪贴板，避免文件失败后的重试重复写入。
+                    let data = try await ImageActions.encodePNG(Artwork(safe), scale: factor).value
+                    try Task.checkCancellation()
                     if onComplete != nil {
                         let name = settings.fileName(tr("隐私截图"))
                         let directory = transferDirectory
-                        let file = try await Task.detached(priority: .userInitiated) {
-                            try ImageActions.transferFile(Artwork(safe), name: name, in: directory, scale: factor)
+                        output = try await Task.detached(priority: .userInitiated) {
+                            try ImageActions.transferFile(name: name, in: directory) { try data.write(to: $0) }
                         }.value
-                        let callback = onComplete
-                        onComplete = nil
-                        callback?(.success(file.path))
+                    }
+                    do {
+                        try ImageActions.writePNG(data, request: request)
+                    } catch {
+                        if let output { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+                        throw error
                     }
                 }
-                exporting = false
+                finished = true
+                let callback = onComplete
+                onComplete = nil
+                if let output { callback?(.success(output.path)) }
                 window?.close()
             } catch is CancellationError { message = tr("剪贴板已变化，请重试。") }
             catch { message = error.localizedDescription }
@@ -398,12 +439,7 @@ struct PrivacyView: View {
 }
 
 extension Studio {
-    func showPrivacy(_ image: CGImage, scale: CGFloat) {
-        recall.clear()
-        let review = PrivacyReview(image: image, scale: scale, settings: settings)
-        review.onComplete = { [weak self] result in
-            self?.resolvePendingIntent(result)
-        }
+    func showPrivacy(_ review: PrivacyReview) {
         let window = NSWindow(contentViewController: NSHostingController(rootView: PrivacyView(review: review).appLocale()))
         window.title = tr("核对遮挡")
         window.isReleasedWhenClosed = false

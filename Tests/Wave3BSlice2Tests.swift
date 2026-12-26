@@ -269,7 +269,9 @@ struct Wave3BSlice2Tests {
         let suite = "com.modashot.w3b2.privacy.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let review = PrivacyReview(image: image, scale: 1, settings: ScreenshotSettings(defaults: defaults))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let review = PrivacyReview(image: image, scale: 1, settings: ScreenshotSettings(defaults: defaults), pasteboard: board)
         review.scanning = false
         review.addMask(CGRect(x: 20, y: 20, width: 120, height: 40))
         #expect(review.masks.count == 1 && review.canUndo && !review.canRedo)
@@ -498,7 +500,9 @@ struct Wave3BSlice2Tests {
         let content = try await SCShareableContent.currentProcess
         let frozenSession = SelectionSession(
             mode: .shot, scope: .area, content: content, settings: studio.settings
-        ) { _, _, _, _, _ in }
+        ) { picker, outcome in
+            studio.finishSelection(picker, outcome) { Issue.record($0) }
+        }
         let selectionPanel = SelectionPanel(
             contentRect: CGRect(x: 0, y: 0, width: 100, height: 100),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)

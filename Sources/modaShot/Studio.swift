@@ -148,6 +148,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     var screenLayout = Studio.currentScreenLayout()
     private var loading: Task<Void, Never>?
     private var countdown: NSPanel?
+    private var countdownID: UUID?
     private(set) var scanNotice: NSPanel?
     private(set) var scanNoticeText: String?
     private var cancelKeys: [UInt32] = []
@@ -907,10 +908,10 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             self?.syncAccessoryPolicyIfIdle()
         }
         if let window = notification.object as? NSWindow, window === privacyWindow {
+            privacy?.cancel()
             window.contentViewController = nil
             privacyWindow = nil
             privacy = nil
-            failPendingIntent(CancellationError())
             return
         }
         if let window = notification.object as? NSWindow, window === libraryWindow {
@@ -1015,17 +1016,15 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                 }
                 if let last = regions.last { lastRegion = (last.display, last.box) }
                 recall.clear()
-                loading = nil
                 showBatch(group: entries)
-                if pendingIntent != nil {
+                if let id = pendingIntent?.id {
                     let paths = try await FrozenRegion.intentPaths(for: items, regions: regions, in: directory)
-                    finishPendingIntent(paths.joined(separator: "\n"))
+                    try Task.checkCancellation()
+                    if pendingIntent?.id == id { finishPendingIntent(paths.joined(separator: "\n")) }
                 }
+                loading = nil
             } catch {
-                guard !Task.isCancelled else {
-                    failPendingIntent(CancellationError())
-                    return
-                }
+                guard !Task.isCancelled else { return }
                 loading = nil
                 failPendingIntent(error)
                 reportError(error, category: "capture", event: "multi_area_failed")
@@ -1604,15 +1603,15 @@ extension Studio {
         failPendingIntent(CancellationError())
     }
     func convergeActiveSelection() {
-        if let picker = selection {
-            selection = nil
-            picker.abandon()
-        }
         loading?.cancel()
         loading = nil
         endCountdown()
+        if let picker = selection {
+            picker.finish(.dismissed(nil))
+            return
+        }
         endOverlayCancelKeys()
-        restoreWindows()
+        restoreWindows(restoreFocus: true)
         failPendingIntent(CancellationError())
     }
     @discardableResult
@@ -1795,25 +1794,23 @@ extension Studio {
         let picker = SelectionSession(
             mode: mode, scope: scope, content: nil, settings: settings, quickCommand: quickCommand,
             multiArea: shortcut == .multiArea, allowsRecording: pendingIntent == nil || mode.isMovie, plan: plan
-        ) {
-            source, mode, screen, delay, shot in
-            let picker = self.selection
-            self.selection = nil
-            self.endOverlayCancelKeys()
-            if !shot.regions.isEmpty {
-                self.restoreWindows()
-                self.deliverRegions(shot.regions)
-                return
+        ) { [weak self] picker, outcome in
+            guard let self else { return }
+            finishSelection(picker, outcome) { error in
+                guard DisplayCaptureCache.checkAccess(again: true) else {
+                    self.permission(mic: false)
+                    return
+                }
+                self.reportError(error, category: "capture", event: "begin_failed",
+                    fields: ["mode": picker.mode.diagnosticKey, "scope": picker.scope.diagnosticKey])
             }
-            guard let source, let screen else {
-                self.handleSelectionDismissed(picker: picker, screen: screen)
-                return
-            }
-            self.capture(mode, source: source, screen: screen, delay: delay, shot: shot)
         }
         picker.shot.sourceApp = previousApp?.localizedName
         picker.shot.scroll = scroll
-        picker.onLiveCapture = { [weak studio = self] in studio?.hideOwnWindowsForLiveCapture() }
+        picker.onLiveCapture = { [weak self, weak picker] in
+            guard let self, let picker, self.selection === picker else { return }
+            self.hideOwnWindowsForLiveCapture()
+        }
         if shortcut == .privateShot {
             picker.shot.isPrivate = true
             picker.shot.action = .annotate
@@ -1823,20 +1820,24 @@ extension Studio {
             picker.shot.folder = settings.saveFolder(shortcut)
         }
         // 重复上次选区不需要遮罩；其余捕捉先按当前屏幕几何铺上暗色层，再去取窗口列表和画面。
+        selection = picker
         if shortcut != .repeatArea {
-            selection = picker
             picker.reveal()
-            beginOverlayCancelKeys()
+            guard selection === picker else { return }
+            beginOverlayCancelKeys(for: picker)
         }
         loading = Task { [picker] in
             do {
                 async let identified: Void = DisplayCaptureCache.identify()
+                var snapshot: DisplayCaptureCache.WindowSnapshot?
                 let content = try await displayCache.content(mode: mode, scope: scope, shortcut: shortcut,
-                    scroll: scroll, settings: settings, excluding: picker.overlayWindowIDs)
+                    scroll: scroll, settings: settings, excluding: picker.overlayWindowIDs) { snapshot = $0 }
+                let generation = displayCache.generation
                 await identified
                 try Task.checkCancellation()
-                guard !picker.isClosed else { return }
-                picker.attach(content)
+                guard selection === picker, !picker.isClosed else { return }
+                picker.attach(content, snapshot: snapshot)
+                loading = nil
                 if shortcut == .repeatArea {
                     guard let (id, box) = lastRegion,
                         let screen = NSScreen.screens.first(where: { $0.displayID == id }),
@@ -1846,53 +1847,45 @@ extension Studio {
                         throw ShotError(tr("请先在当前显示器上框选一次截图区域。"))
                     }
                     let source = CaptureSource(filter: picker.displayFilter(display), region: box, displayID: display.displayID)
-                    capture(.shot, source: source, screen: screen, delay: 0, shot: picker.shot)
+                    picker.finish(.capture(source, screen))
                     return
                 }
-                loading = nil
-                selection = picker
                 picker.latestContent = { [displayCache, weak picker] in
-                    try await displayCache.latest(excluding: picker?.overlayWindowIDs ?? [])
+                    try await displayCache.latest(excluding: picker?.overlayWindowIDs ?? [], for: generation)
                 }
-                do {
-                    try await picker.present()
-                    endOverlayCancelKeys()
-                } catch {
-                    picker.abandon()
-                    endOverlayCancelKeys()
-                    guard selection === picker else { return }
-                    selection = nil
-                    throw error
-                }
+                try await picker.present()
+                if selection === picker { endOverlayCancelKeys() }
             } catch {
-                endOverlayCancelKeys()
-                if !picker.isClosed { picker.abandon() }
-                if selection === picker { selection = nil }
-                if !Task.isCancelled {
-                    displayCache.clear()
-                    loading = nil
-                    restoreWindows()
-                    failPendingIntent(error)
-                    guard DisplayCaptureCache.checkAccess(again: true) else {
-                        permission(mic: false)
-                        return
-                    }
-                    reportError(
-                        error,
-                        category: "capture",
-                        event: "begin_failed",
-                        fields: ["mode": mode.diagnosticKey, "scope": scope.diagnosticKey]
-                    )
-                } else {
-                    loading = nil
-                    restoreWindows()
-                    failPendingIntent(CancellationError())
-                }
+                guard selection === picker else { return }
+                picker.fail(error)
             }
         }
     }
+    func finishSelection(_ picker: SelectionSession, _ outcome: SelectionSession.Outcome, reportFailure: (Error) -> Void) {
+        // 先解除当前会话的所有权，再允许回调启动下一次捕捉。
+        guard selection === picker else { return }
+        selection = nil
+        loading = nil
+        endOverlayCancelKeys()
+        switch outcome {
+        case .capture(let source, let screen):
+            capture(picker.mode, source: source, screen: screen, delay: picker.delay, shot: picker.shot)
+        case .batch(let regions):
+            restoreWindows(restoreFocus: true)
+            deliverRegions(regions)
+        case .dismissed(let screen):
+            handleSelectionDismissed(picker: picker, screen: screen)
+        case .failed(let error):
+            displayCache.clear()
+            let previous = previousApp
+            restoreWindows()
+            failPendingIntent(error)
+            if !(error is CancellationError) { reportFailure(error) }
+            restoreFocus(to: previous)
+        }
+    }
     func handleSelectionDismissed(picker: SelectionSession?, screen: NSScreen?) {
-        restoreWindows()
+        restoreWindows(restoreFocus: true)
         if let picker, picker.suspended {
             if pendingIntent != nil {
                 picker.abandon()
@@ -1963,7 +1956,12 @@ extension Studio {
         if let targetPID, targetPID != ownPID { return targetPID }
         return nil
     }
-    private func restoreWindows() {
+    private func restoreFocus(to previous: NSRunningApplication?) {
+        guard let previous, previous.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+            selection == nil, loading == nil, let app = NSApp, app.isActive, app.modalWindow == nil else { return }
+        previous.activate()
+    }
+    private func restoreWindows(restoreFocus: Bool = false) {
         clipPreview?.panel?.orderFrontRegardless()
         for card in previews { card.panel?.orderFrontRegardless() }
         for pin in pins { pin.panel?.orderFrontRegardless() }
@@ -1971,6 +1969,7 @@ extension Studio {
         if restoreSettings { settingsWindow?.orderFront(nil) }
         restoreSettings = false
         hiddenWindows.removeAll()
+        if restoreFocus { self.restoreFocus(to: previousApp) }
         previousApp = nil
         syncAccessoryPolicyIfIdle()
     }
@@ -1978,18 +1977,24 @@ extension Studio {
         loading?.cancel()
         loading = nil
         endCountdown()
+        if let selection {
+            selection.cancel()
+            return
+        }
         endOverlayCancelKeys()
-        selection?.cancel()
-        if pendingIntent != nil, let privacyWindow, privacy?.exporting != true {
+        if pendingIntent != nil, let privacyWindow {
             privacyWindow.close()
         }
         restoreWindows()
         failPendingIntent(CancellationError())
     }
-    private func beginOverlayCancelKeys() {
+    private func beginOverlayCancelKeys(for picker: SelectionSession) {
         endOverlayCancelKeys()
         overlayCancelKeys = keys.registerTemporary([
-            .init(code: UInt32(kVK_Escape), modifiers: 0) { [weak self] in self?.cancelCapture() }
+            .init(code: UInt32(kVK_Escape), modifiers: 0) { [weak self, weak picker] in
+                guard let self, let picker, self.selection === picker else { return }
+                self.cancelCapture()
+            }
         ])
     }
     private func endOverlayCancelKeys() {
@@ -1998,6 +2003,7 @@ extension Studio {
         overlayCancelKeys = []
     }
     private func endCountdown() {
+        countdownID = nil
         countdown?.close()
         countdown?.contentView = nil
         countdown = nil
@@ -2006,24 +2012,34 @@ extension Studio {
     }
     private func wait(_ seconds: Int, screen: NSScreen) async throws {
         guard seconds > 0 else { return }
+        try Task.checkCancellation()
+        let id = UUID()
+        countdownID = id
+        let cancel = { [weak self] in
+            guard let self, self.countdownID == id else { return }
+            self.cancelCapture()
+        }
         // 倒计时期间焦点在目标应用，本地事件监听收不到 Esc。
         cancelKeys = keys.registerTemporary([
-            .init(code: UInt32(kVK_Escape), modifiers: 0) { [weak self] in self?.cancelCapture() }
+            .init(code: UInt32(kVK_Escape), modifiers: 0, handler: cancel)
         ])
-        defer { endCountdown() }
+        defer { if countdownID == id { endCountdown() } }
         let p = screen.visibleFrame.center.offset(-58, -62)
         for n in (1...seconds).reversed() {
+            try Task.checkCancellation()
             countdown?.close()
             let content = VStack(spacing: 6) {
                 Text(String(n)).font(.system(size: 44, weight: .medium))
-                Button(tr("取消")) { [weak self] in self?.cancelCapture() }.buttonStyle(.plain)
+                Button(tr("取消"), action: cancel).buttonStyle(.plain)
             }.frame(width: 116, height: 124).floatingSurface(RoundedRectangle(cornerRadius: 28))
             countdown = floatingPanel(content, size: CGSize(width: 116, height: 124), origin: p)
             try await Task.sleep(for: .seconds(1))
         }
     }
     func completeScreenshot(_ image: CGImage, shot: ShotOptions, screen: NSScreen, scale: CGFloat,
-        source: CaptureSource? = nil, pasteboard: NSPasteboard = .general) async throws {
+        source: CaptureSource? = nil, pasteboard: NSPasteboard = .general,
+        presentReview: ((PrivacyReview) -> Void)? = nil) async throws {
+        try Task.checkCancellation()
         let command: SelectionCommand? = shot.isPrivate ? .privacy : shot.command
         let request = command == .text || command == .qr ? ClipboardRequest(pasteboard) : nil
         var rendered: CGImage?
@@ -2039,19 +2055,30 @@ extension Studio {
         // 专用操作只消费选区成图。隐私核对、提取和置顶都绕过普通截图的自动交付与归档。
         switch command {
         case .privacy:
-            showPrivacy(output, scale: scale)
+            recall.clear()
+            let review = PrivacyReview(image: output, scale: scale, settings: settings,
+                pasteboard: pasteboard, transferDirectory: sessionURL)
+            if let id = pendingIntent?.id {
+                review.onComplete = { [weak self] result in
+                    guard let self, self.pendingIntent?.id == id else { return }
+                    self.resolvePendingIntent(result)
+                }
+            }
+            (presentReview ?? showPrivacy)(review)
             return
         case .pin:
             _ = showPin(output, on: screen, screenRect: source?.screenRect)
-            if pendingIntent != nil {
+            if let id = pendingIntent?.id {
                 let name = settings.fileName(tr("置顶图片"))
                 let directory = sessionURL
                 do {
                     let file = try await Task.detached(priority: .userInitiated) {
                         try ImageActions.transferFile(Artwork(output), name: name, in: directory, scale: 1)
                     }.value
-                    finishPendingIntent(file.path)
-                } catch { failPendingIntent(error) }
+                    if pendingIntent?.id == id { finishPendingIntent(file.path) }
+                } catch {
+                    if pendingIntent?.id == id { failPendingIntent(error) }
+                }
             }
             return
         case .text, .qr:
@@ -2065,11 +2092,11 @@ extension Studio {
         case nil: break
         }
         if let region = source?.region, let id = screen.displayID { lastRegion = (id, region) }
-        let shouldNotifyIntent = pendingIntent != nil
+        let intentID = pendingIntent?.id
         let persistedTask = addImage(
             image, name: settings.fileName(tr("截屏")), capture: (screen, shot, pasteboard),
             scale: scale, edits: shot.annotations, source: source, rendered: rendered)
-        if shouldNotifyIntent {
+        if let intentID {
             let targetEntry = lastScreenshot
             let name = settings.fileName(tr("截屏"))
             let directory = sessionURL
@@ -2090,8 +2117,10 @@ extension Studio {
                         propagateSavedFile(file, scale: copyScale, for: targetEntry)
                     }
                 }
-                finishPendingIntent(file.path)
-            } catch { failPendingIntent(error) }
+                if pendingIntent?.id == intentID { finishPendingIntent(file.path) }
+            } catch {
+                if pendingIntent?.id == intentID { failPendingIntent(error) }
+            }
         }
     }
 
@@ -2183,8 +2212,9 @@ extension Studio {
                     }
                     try Task.checkCancellation()
                     settings.playCaptureSound()
-                    try await completeScreenshot(image, shot: shot, screen: screen, scale: CGFloat(source.filter.pointPixelScale),
+                    try await completeScreenshot(image, shot: shot, screen: screen, scale: source.screenshotScale,
                         source: source)
+                    try Task.checkCancellation()
                     loading = nil
                     restoreWindows()
                 } else {
@@ -2223,8 +2253,6 @@ extension Studio {
                     } else {
                         failPendingIntent(CancellationError())
                     }
-                } else {
-                    failPendingIntent(CancellationError())
                 }
             }
         }

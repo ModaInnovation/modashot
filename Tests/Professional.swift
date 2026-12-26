@@ -240,7 +240,7 @@ extension Smoke {
         let prefs = ScreenshotSettings(defaults: defaults)
         prefs.freezeScreen = true
         var liveCallbacks = 0
-        let picker = SelectionSession(mode: .shot, scope: .area, content: content, settings: prefs) { _, _, _, _, _ in }
+        let picker = SelectionSession(mode: .shot, scope: .area, content: content, settings: prefs) { _, _ in }
         picker.onLiveCapture = { liveCallbacks += 1 }
         try check(picker.freezes, "普通区域截图应默认启用冻结画面。")
         picker.shot.scroll = .down

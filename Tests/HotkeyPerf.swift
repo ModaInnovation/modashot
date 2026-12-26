@@ -32,7 +32,7 @@ import Testing
             func now() -> Double { start.duration(to: .now) / .milliseconds(1) }
             _ = DisplayCaptureCache.checkAccess()
             let content = try await cache.content(mode: .shot, scope: .area, shortcut: nil, scroll: nil, settings: settings)
-            let picker = SelectionSession(mode: .shot, scope: .area, content: content, settings: settings) { _, _, _, _, _ in }
+            let picker = SelectionSession(mode: .shot, scope: .area, content: content, settings: settings) { _, _ in }
             picker.latestContent = { try await cache.latest() }
             var times: [String: Double] = [:]
             let watch = Task { @MainActor in
@@ -94,7 +94,7 @@ import Testing
         try await Task.sleep(for: .milliseconds(200))
         var delivered: [CaptureSource?] = []
         func session(_ content: SCShareableContent, scope: Scope = .area) -> SelectionSession {
-            SelectionSession(mode: .shot, scope: scope, content: content, settings: settings) { source, _, _, _, _ in delivered.append(source) }
+            SelectionSession(mode: .shot, scope: scope, content: content, settings: settings) { _, outcome in delivered.append(outcome.source) }
         }
         // 缓存不认得新窗口，必须重新取列表，窗口要留在冻结画面里。
         let next = try await content()
@@ -104,7 +104,11 @@ import Testing
         let display = try #require(next.displays.first { $0.displayID == screen.displayID })
         let frozen = try #require(picker.frame(for: display))
         let sample = try frozen.cropped(to: CGRect(x: screen.frame.width / 2 + 20, y: screen.frame.height / 2 - 60, width: 20, height: 20))
-        let color = try #require(NSBitmapImageRep(cgImage: sample).colorAt(x: 5, y: 5))
+        // 先把冻结帧的显示器色域转换到测试窗口设置的 sRGB，再比较通道值。
+        let rgb = try #require(Artwork.bitmap(sample.width, sample.height, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)))
+        rgb.draw(sample, in: CGRect(x: 0, y: 0, width: sample.width, height: sample.height))
+        let image = try #require(rgb.makeImage())
+        let color = try #require(NSBitmapImageRep(cgImage: image).colorAt(x: 5, y: 5))
         #expect(color.redComponent > 0.95 && color.greenComponent < 0.05 && color.blueComponent > 0.95)
         if let dir = ProcessInfo.processInfo.environment["MODASHOT_HOTKEY_PROOF"],
             let view = NSApp.windows.compactMap({ ($0 as? SelectionPanel)?.selectionView }).first(where: { $0.session === picker && $0.screen == screen }),
