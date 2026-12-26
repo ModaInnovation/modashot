@@ -514,7 +514,17 @@ final class PinPanel: NSPanel {
 final class PinnedImage: ObservableObject {
     static let minZoom: CGFloat = 0.25
     static let maxZoom: CGFloat = 4
-    let image: CGImage
+    static let residentLimit = 4
+    let pixelSize: CGSize
+    private var fullRaster: CGImage?
+    private var displayRaster: CGImage
+    private var rasterFile: URL?
+    private(set) var rasterDegraded = false
+    var image: CGImage { fullRaster ?? displayRaster }
+    var residentFullPixels: Int {
+        guard let fullRaster else { return 0 }
+        return fullRaster.width * fullRaster.height
+    }
     private(set) var panel: PinPanel?
     private(set) var displayID: CGDirectDisplayID?
     private weak var ownerStudio: Studio?
@@ -544,7 +554,9 @@ final class PinnedImage: ObservableObject {
     }
     @Published var opacity: CGFloat = 1 { didSet { panel?.alphaValue = opacity } }
     init(image: CGImage) {
-        self.image = image
+        fullRaster = image
+        displayRaster = image
+        pixelSize = CGSize(width: image.width, height: image.height)
         liveText.onPhaseChange = { [weak self] phase in
             self?.liveTextPhase = phase
         }
@@ -590,7 +602,10 @@ final class PinnedImage: ObservableObject {
         origin.y = max(visibleFrame.minY, min(origin.y, visibleFrame.maxY - targetSize.height))
         return CGRect(origin: origin, size: targetSize)
     }
-    func setZoom(_ value: CGFloat) { zoom = min(Self.maxZoom, max(Self.minZoom, value)) }
+    func setZoom(_ value: CGFloat) {
+        if rasterDegraded { _ = try? fullResolutionImage() }
+        zoom = min(Self.maxZoom, max(Self.minZoom, value))
+    }
     func zoomIn() { setZoom(zoom * 1.2) }
     func zoomOut() { setZoom(zoom / 1.2) }
     func resetZoom() { setZoom(1) }
@@ -602,10 +617,46 @@ final class PinnedImage: ObservableObject {
             if !Task.isCancelled { self?.notice = "" }
         }
     }
+    func fullResolutionImage() throws -> CGImage {
+        if let fullRaster { return fullRaster }
+        if let rasterFile, FileManager.default.fileExists(atPath: rasterFile.path) {
+            let loaded = try Artwork.load(rasterFile)
+            fullRaster = loaded
+            displayRaster = loaded
+            rasterDegraded = false
+            objectWillChange.send()
+            return loaded
+        }
+        return displayRaster
+    }
+
+    func degradeRaster(directory: URL) {
+        guard !rasterDegraded, let source = fullRaster ?? Optional(displayRaster) else { return }
+        let file = directory.appendingPathComponent("pin-" + UUID().uuidString + ".png")
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Artwork.write(source, to: file)
+            rasterFile = file
+            displayRaster = PreviewCard.thumbnail(
+                source, maxEdge: max(640, Int(max(pixelSize.width, pixelSize.height) / 4)))
+            fullRaster = nil
+            rasterDegraded = true
+            objectWillChange.send()
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
     func copyImage(pasteboard: NSPasteboard? = nil) {
         guard !working else { return }
         working = true
-        let art = Artwork(image)
+        let art: Artwork
+        do { art = Artwork(try fullResolutionImage()) }
+        catch {
+            working = false
+            Studio.shared.error(error)
+            return
+        }
         let request = ClipboardRequest(pasteboard ?? self.pasteboard)
         Task {
             defer { working = false }
@@ -620,7 +671,13 @@ final class PinnedImage: ObservableObject {
     func copyFilePath(pasteboard: NSPasteboard? = nil, directory: URL? = nil) {
         guard !working else { return }
         working = true
-        let art = Artwork(image)
+        let art: Artwork
+        do { art = Artwork(try fullResolutionImage()) }
+        catch {
+            working = false
+            Studio.shared.error(error)
+            return
+        }
         let request = ClipboardRequest(pasteboard ?? self.pasteboard)
         let existing = persistedFile.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
         let targetDir = directory ?? Studio.shared.sessionURL
@@ -642,7 +699,13 @@ final class PinnedImage: ObservableObject {
         let name = Studio.shared.settings.fileName(tr("置顶图片"))
         guard let destination = chooseDestination(name, type) else { return }
         working = true
-        let art = Artwork(image)
+        let art: Artwork
+        do { art = Artwork(try fullResolutionImage()) }
+        catch {
+            working = false
+            Studio.shared.error(error)
+            return
+        }
         Task {
             defer { working = false }
             do {
@@ -695,7 +758,13 @@ final class PinnedImage: ObservableObject {
     func ocrText(codeMode: Bool? = nil, pasteboard: NSPasteboard? = nil) {
         ocrTask?.cancel()
         working = true
-        let image = image
+        let image: CGImage
+        do { image = try fullResolutionImage() }
+        catch {
+            working = false
+            Studio.shared.error(error)
+            return
+        }
         let useCodeMode = codeMode ?? Studio.shared.settings.ocrCodeMode
         let request = ClipboardRequest(pasteboard ?? self.pasteboard)
         ocrTask = Task {
@@ -742,14 +811,14 @@ final class PinnedImage: ObservableObject {
     func attachLiveTextIfPossible() {
         guard liveTextActive, let host = liveTextHost else { return }
         let imageRect = LiveTextLayout.pinImageRect(
-            imageSize: CGSize(width: image.width, height: image.height),
+            imageSize: pixelSize,
             viewSize: host.bounds.size
         )
         if liveText.isOverlayMounted {
             liveText.updateLayout(in: host, imageRect: imageRect)
             return
         }
-        let image = image
+        let image = (try? fullResolutionImage()) ?? image
         liveText.start(in: host, imageRect: imageRect) { image }
     }
     @discardableResult
@@ -761,15 +830,17 @@ final class PinnedImage: ObservableObject {
     }
     func editInEditor() {
         let scale = panel?.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
-        Studio.shared.addImage(image, name: Studio.shared.settings.fileName(tr("置顶图片")), scale: scale)
-        close()
+        do {
+            Studio.shared.addImage(try fullResolutionImage(), name: Studio.shared.settings.fileName(tr("置顶图片")), scale: scale)
+            close()
+        } catch { Studio.shared.error(error) }
     }
     func updateDisplayID(_ id: CGDirectDisplayID?) { displayID = id }
     func show(_ screen: NSScreen, screenRect: CGRect? = nil, studio: Studio? = nil) {
         displayID = screen.displayID
         ownerStudio = studio ?? .shared
         let targetFrame = Self.initialFrame(
-            imageSize: CGSize(width: image.width, height: image.height),
+            imageSize: pixelSize,
             backingScale: screen.backingScaleFactor,
             visibleFrame: screen.visibleFrame,
             screenRect: screenRect
@@ -811,6 +882,9 @@ final class PinnedImage: ObservableObject {
         let callback = onClose
         onClose = nil
         callback?()
+        if let rasterFile { try? FileManager.default.removeItem(at: rasterFile) }
+        rasterFile = nil
+        fullRaster = nil
         (ownerStudio ?? .shared).unregisterPin(self)
     }
 }
@@ -880,6 +954,7 @@ private struct PinGestures: NSViewRepresentable {
         override func scrollWheel(with event: NSEvent) {
             guard let pin else { return }
             let factor: CGFloat = event.hasPreciseScrollingDeltas ? 0.006 : 0.10
+            if pin.rasterDegraded { _ = try? pin.fullResolutionImage() }
             pin.setZoom(pin.zoom * exp(event.scrollingDeltaY * factor))
         }
     }
