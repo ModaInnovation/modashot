@@ -46,13 +46,15 @@ enum ExportSize {
         min(0.9, max(0.1, sqrt(CGFloat(limit) / CGFloat(bytes)) * 0.94))
     }
 
-    static func writeImage(_ art: Artwork, to file: URL, type: UTType, scale: CGFloat, limit: Int?) throws {
+    static func writeImage(
+        _ art: Artwork, to file: URL, type: UTType, scale: CGFloat, limit: Int?, cachedBase: CGImage? = nil
+    ) throws {
         var factor = scale
         var quality = 0.96
         for _ in 0..<6 {
             try Task.checkCancellation()
             try autoreleasepool {
-                let image = try art.render(scale: factor)
+                let image = try art.renderForExport(scale: factor, cachedBase: factor == 1 ? cachedBase : nil)
                 try Artwork.write(image, to: file, type: type, quality: quality)
             }
             guard let limit else { return }

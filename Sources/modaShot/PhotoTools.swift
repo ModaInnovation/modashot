@@ -31,6 +31,26 @@ struct RecognizedLine {
         return Self.proportionalBox(for: range, in: text, lineBox: box)
     }
 
+    func mapped(scaleX: CGFloat, scaleY: CGFloat) -> RecognizedLine {
+        if abs(scaleX - 1) < 0.000_1, abs(scaleY - 1) < 0.000_1 { return self }
+        return RecognizedLine(
+            text: text,
+            box: Self.scale(box, scaleX: scaleX, scaleY: scaleY),
+            tokenBox: { range in
+                Self.scale(self.boundingBox(for: range), scaleX: scaleX, scaleY: scaleY)
+            }
+        )
+    }
+
+    private static func scale(_ rect: CGRect, scaleX: CGFloat, scaleY: CGFloat) -> CGRect {
+        CGRect(
+            x: rect.minX * scaleX,
+            y: rect.minY * scaleY,
+            width: rect.width * scaleX,
+            height: rect.height * scaleY
+        )
+    }
+
     private static func proportionalBox(for range: Range<String.Index>, in text: String, lineBox: CGRect) -> CGRect {
         if range == text.startIndex..<text.endIndex { return lineBox }
         let utf16 = text.utf16
@@ -114,11 +134,27 @@ enum TextScan {
     static func renderForRecognition(_ art: Artwork) throws -> CGImage {
         let size = art.edits.output.size
         let target = recognitionSize(width: Int(size.width.rounded()), height: Int(size.height.rounded()))
+        let image: CGImage
         if target.width == Int(size.width.rounded()), target.height == Int(size.height.rounded()) {
-            return try art.render()
+            image = try art.render()
+        } else {
+            let scale = max(size.width / CGFloat(target.width), size.height / CGFloat(target.height))
+            image = try art.render(scale: max(1, scale))
         }
-        let scale = max(size.width / CGFloat(target.width), size.height / CGFloat(target.height))
-        return try art.render(scale: max(1, scale))
+        debugLastRecognitionRenderSize = (image.width, image.height)
+        return image
+    }
+
+    // 测试用来确认带标注识别没有分配 5K 全图。
+    nonisolated(unsafe) static var debugLastRecognitionRenderSize: (width: Int, height: Int)?
+
+    static func mapRows(
+        _ rows: [[RecognizedLine]], from image: CGImage, to output: CGSize
+    ) -> [[RecognizedLine]] {
+        let scaleX = output.width / CGFloat(max(1, image.width))
+        let scaleY = output.height / CGFloat(max(1, image.height))
+        if abs(scaleX - 1) < 0.000_1, abs(scaleY - 1) < 0.000_1 { return rows }
+        return rows.map { row in row.map { $0.mapped(scaleX: scaleX, scaleY: scaleY) } }
     }
 
     static func runOffMain<T>(_ work: @escaping () throws -> T) async throws -> T {
@@ -340,11 +376,13 @@ extension EditorModel {
             }
             do {
                 if redact {
-                    let image = try await TextScan.runOffMain { try snapshot.render() }
-                    let rows = try await TextScan.readRows(image, codeMode: false)
+                    let image = try await TextScan.runOffMain { try TextScan.renderForRecognition(snapshot) }
+                    let rows = TextScan.mapRows(
+                        try await TextScan.readRows(image, codeMode: false),
+                        from: image, to: snapshot.edits.output.size)
                     let boxes = SecretRedaction.detectBoxes(
                         rows: rows, mode: .contacts, rules: "",
-                        bounds: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+                        bounds: CGRect(origin: .zero, size: snapshot.edits.output.size))
                     try Task.checkCancellation()
                     guard snapshot.edits == edits, canvas?.window != nil else {
                         notify(tr("画布已更新，请重新识别"))
@@ -353,7 +391,7 @@ extension EditorModel {
                     applyRedactionBoxes(boxes, style: nil, emptyMessage: tr("未识别到手机号或邮箱"))
                     return
                 }
-                let image = try await TextScan.runOffMain { try snapshot.render() }
+                let image = try await TextScan.runOffMain { try TextScan.renderForRecognition(snapshot) }
                 let rows = try await TextScan.readRows(image, codeMode: useCodeMode)
                 try Task.checkCancellation()
                 guard snapshot.edits == edits, canvas?.window != nil else {
@@ -387,11 +425,13 @@ extension EditorModel {
                 if !Task.isCancelled { busy = false }
             }
             do {
-                let image = try await TextScan.runOffMain { try snapshot.render() }
-                let rows = try await TextScan.readRows(image, codeMode: true)
+                let image = try await TextScan.runOffMain { try TextScan.renderForRecognition(snapshot) }
+                let rows = TextScan.mapRows(
+                    try await TextScan.readRows(image, codeMode: true),
+                    from: image, to: snapshot.edits.output.size)
                 let boxes = SecretRedaction.detectBoxes(
                     rows: rows, mode: .secrets, rules: rules,
-                    bounds: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+                    bounds: CGRect(origin: .zero, size: snapshot.edits.output.size))
                 try Task.checkCancellation()
                 guard snapshot.edits == edits, canvas?.window != nil else {
                     notify(tr("画布已更新，请重新识别"))
@@ -439,7 +479,10 @@ extension EditorModel {
         Task {
             defer { busy = false }
             do {
-                let image = try await Task.detached(priority: .userInitiated) { try snapshot.render() }.value
+                let cachedBase = canvas?.exportBaseRaster(for: snapshot)
+                let image = try await Task.detached(priority: .userInitiated) {
+                    try snapshot.renderForExport(cachedBase: cachedBase)
+                }.value
                 if let screen = canvas?.window?.screen { Studio.shared.showPin(image, on: screen) }
             } catch { Studio.shared.error(error) }
         }

@@ -245,9 +245,13 @@ struct Recent: Identifiable {
 
 @MainActor
 enum ImageActions {
-    nonisolated static func save(_ art: Artwork, to destination: ExportDestination, type: UTType, scale: CGFloat = 1) async throws {
+    nonisolated static func save(
+        _ art: Artwork, to destination: ExportDestination, type: UTType, scale: CGFloat = 1,
+        cachedBase: CGImage? = nil
+    ) async throws {
         try await MediaExport.write(to: destination.url) { temp in
-            try ExportSize.writeImage(art, to: temp, type: type, scale: scale, limit: destination.byteLimit)
+            try ExportSize.writeImage(
+                art, to: temp, type: type, scale: scale, limit: destination.byteLimit, cachedBase: cachedBase)
         }
     }
     @discardableResult
@@ -279,9 +283,9 @@ enum ImageActions {
             }
         }.value
     }
-    static func encodePNG(_ art: Artwork, scale: CGFloat = 1) -> Task<Data, Error> {
+    static func encodePNG(_ art: Artwork, scale: CGFloat = 1, cachedBase: CGImage? = nil) -> Task<Data, Error> {
         Task.detached(priority: .userInitiated) {
-            let image = try art.render(scale: scale)
+            let image = try art.renderForExport(scale: scale, cachedBase: cachedBase)
             let data = NSMutableData()
             guard
                 let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
@@ -292,10 +296,10 @@ enum ImageActions {
         }
     }
     static func copy(_ art: Artwork, to pasteboard: NSPasteboard? = nil, scale: CGFloat = 1,
-        request: ClipboardRequest? = nil, png: Task<Data, Error>? = nil) async throws {
+        request: ClipboardRequest? = nil, png: Task<Data, Error>? = nil, cachedBase: CGImage? = nil) async throws {
         let request = request ?? ClipboardRequest(pasteboard ?? .general)
         let encoding = scale == 1 ? png : nil
-        let data = try await (encoding ?? encodePNG(art, scale: scale)).value
+        let data = try await (encoding ?? encodePNG(art, scale: scale, cachedBase: cachedBase)).value
         let item = NSPasteboardItem()
         guard item.setData(data, forType: .png) else { throw ShotError(tr("无法编码图片。")) }
         try request.write([item])
@@ -310,11 +314,12 @@ extension EditorModel {
         let snapshot = artwork
         let request = ClipboardRequest(pasteboard ?? self.pasteboard)
         let scale = settings?.output.copyAtOne == true ? sourceScale : 1
+        let cachedBase = scale == 1 ? canvas?.exportBaseRaster(for: snapshot) : nil
         Task {
             defer { busy = false }
             do {
                 try await ImageActions.deliver(snapshot, name: name, format: format, scale: scale,
-                    request: request, directory: Studio.shared.sessionURL)
+                    request: request, directory: Studio.shared.sessionURL, cachedBase: cachedBase)
                 if close && edits == snapshot.edits && canvas?.isEditingText != true && rangeAction == nil {
                     canvas?.window?.performClose(nil)
                 } else {
@@ -334,11 +339,12 @@ extension EditorModel {
         let scale = settings?.output.copyAtOne == true ? sourceScale : 1
         let existing = existingPersistedFile(for: snapshot.edits, scale: scale)
         let targetDir = directory ?? Studio.shared.sessionURL
+        let cachedBase = scale == 1 ? canvas?.exportBaseRaster(for: snapshot) : nil
         Task {
             defer { busy = false }
             do {
                 if let file = try await ImageActions.deliver(snapshot, name: name, format: .path, scale: scale,
-                    request: request, directory: targetDir, existingFile: existing) {
+                    request: request, directory: targetDir, existingFile: existing, cachedBase: cachedBase) {
                     recordPersistedFile(file, edits: snapshot.edits, scale: scale)
                 }
                 notify(tr("已复制文件路径"))
@@ -354,12 +360,13 @@ extension EditorModel {
         let snapshot = artwork
         let type = format
         let saveScale = settings?.output.saveAtOne == true ? sourceScale : 1
+        let cachedBase = saveScale == 1 ? canvas?.exportBaseRaster(for: snapshot) : nil
         busy = true
         Task {
             defer { busy = false }
             do {
                 try await ImageActions.save(
-                    snapshot, to: destination, type: type, scale: saveScale)
+                    snapshot, to: destination, type: type, scale: saveScale, cachedBase: cachedBase)
                 savedEdits = snapshot.edits
                 if type == .png && destination.byteLimit == nil {
                     recordPersistedFile(destination.url, edits: snapshot.edits, scale: saveScale)
