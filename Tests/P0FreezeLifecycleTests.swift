@@ -347,6 +347,192 @@ struct P0FreezeLifecycleTests {
         #expect(paused.frozenDisplayIDs.isEmpty && paused.collected.isEmpty)
     }
 
+    @Test("等帧时切换或往返窗口必须重新确认，同一窗口的预热几何变化要在取帧前识别")
+    @MainActor func pendingWindowTarget() async throws {
+        _ = NSApplication.shared
+        let panels = [0, 1].map { index in
+            let panel = NSPanel(contentRect: CGRect(x: 80 + index * 300, y: 100, width: 240, height: 140),
+                styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            panel.alphaValue = 0
+            return panel
+        }
+        defer { panels.forEach { $0.close() } }
+        let ids = panels.map { CGWindowID($0.windowNumber) }
+        CATransaction.flush()
+        let content = try await SCShareableContent.currentProcess
+        let windows = try ids.map { id in
+            try #require(content.windows.first { $0.windowID == id })
+        }
+        let a = windows[0], b = windows[1]
+        let owner = try #require(a.owningApplication?.processID)
+        func needsRefresh(_ bounds: CGRect, pid: pid_t) -> Bool {
+            let current = DisplayCaptureCache.Window(id: a.windowID, owner: pid, frame: bounds, layer: a.windowLayer)
+            return DisplayCaptureCache.needsWindowRefresh(content, current: [current], at: a.frame.center)
+        }
+        #expect(!needsRefresh(a.frame, pid: owner))
+        #expect(needsRefresh(a.frame.insetBy(dx: 60, dy: 40), pid: owner))
+        #expect(needsRefresh(a.frame, pid: owner + 1))
+        let screen = try #require(NSScreen.main)
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let frame = try makeFrame(width: 64, height: 64, size: screen.frame.size)
+        let suite = "modaShot.pending.window.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        settings.freezeScreen = true
+        enum Change: CaseIterable { case unchanged, switched, returned }
+        for change in Change.allCases {
+            var delivered: [CaptureSource] = []
+            let picker = SelectionSession(mode: .shot, scope: .window, content: content, settings: settings,
+                windowOrder: []) { picker, outcome in
+                guard let source = outcome.source else { Issue.record("窗口交付类型错误"); return }
+                #expect(picker.shot.action == (change == .unchanged ? .clipboard : .file))
+                delivered.append(source)
+            }
+            let view = SelectionView(session: picker, display: display, screen: screen)
+            defer { withExtendedLifetime(view) { picker.abandon() } }
+            picker.activate(view)
+            picker.simulatePendingSecondaryFreeze()
+            view.hovered = a
+            picker.confirm(action: .clipboard)
+            if change != .unchanged { view.hovered = b }
+            if change == .returned { view.hovered = a }
+            picker.setFrame(frame, for: display.displayID)
+            if change != .unchanged {
+                #expect(delivered.isEmpty && !picker.isClosed)
+                picker.confirm(action: .file)
+            }
+            picker.setFrame(frame, for: display.displayID)
+            #expect(delivered.count == 1 && picker.frozenDisplayIDs.isEmpty)
+            #expect(delivered.first?.window === (change == .switched ? b : a))
+            #expect(delivered.first?.frozen?.image === frame.image)
+        }
+        let wrongOwner = FrozenWindow(id: a.windowID, owner: owner + 1, bounds: a.frame, scale: 1,
+            shadow: false, task: Task { try? makeImage(width: Int(a.frame.width), height: Int(a.frame.height)) })
+        let source = CaptureSource(filter: SCContentFilter(desktopIndependentWindow: a), region: nil,
+            windowFrame: wrongOwner, window: a)
+        await #expect(throws: ShotError.self) { _ = try await source.screenshot() }
+    }
+
+    @Test("待确认的区域不能随改框、跨视图往返、撤销恢复或迟到帧交付")
+    @MainActor func pendingAreaAndBatch() async throws {
+        _ = NSApplication.shared
+        let content = try await SCShareableContent.currentProcess
+        let screen = try #require(NSScreen.main)
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let suite = "modaShot.pending.area.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        settings.freezeScreen = true
+        let first = CGRect(x: 10, y: 10, width: 120, height: 90)
+        let second = first.offsetBy(dx: 290, dy: 0)
+        let canvas = try #require(Artwork.bitmap(640, 400))
+        canvas.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        canvas.fill(CGRect(x: 0, y: 0, width: 240, height: 400))
+        canvas.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+        canvas.fill(CGRect(x: 240, y: 0, width: 400, height: 400))
+        let frame = FrozenFrame(image: try #require(canvas.makeImage()), size: CGSize(width: 640, height: 400))
+        var captures: [CaptureSource] = []
+        var batches: [[FrozenRegion]] = []
+        var dismissals = 0
+        func start(batch: Bool) -> (SelectionSession, SelectionView) {
+            let picker = SelectionSession(mode: .shot, scope: .area, content: content, settings: settings,
+                multiArea: batch, windowOrder: []) { _, outcome in
+                switch outcome {
+                case .capture(let source, _): captures.append(source)
+                case .batch(let regions): batches.append(regions)
+                case .dismissed: dismissals += 1
+                case .failed: Issue.record("选区交付失败")
+                }
+            }
+            let view = SelectionView(session: picker, display: display, screen: screen)
+            picker.activate(view)
+            picker.simulatePendingSecondaryFreeze()
+            view.selection = first
+            picker.updateArea(first)
+            return (picker, view)
+        }
+        let (cancelled, oldView) = start(batch: false)
+        cancelled.confirm()
+        cancelled.cancel()
+        let (area, view) = start(batch: false)
+        defer { withExtendedLifetime([oldView, view]) { area.abandon() } }
+        area.confirm(action: .clipboard)
+        view.selection = second
+        area.setFrame(frame, for: display.displayID)
+        cancelled.setFrame(frame, for: display.displayID)
+        #expect(captures.isEmpty && cancelled.frozenDisplayIDs.isEmpty && dismissals == 1)
+        area.confirm(action: .file)
+        let result = try #require(captures.first)
+        #expect(captures.count == 1 && result.region == second && result.frozen?.image === frame.image)
+        let cropped = try await result.screenshot()
+        #expect(Smoke.samePixels(cropped, try frame.cropped(to: second)))
+        #expect(!Smoke.samePixels(cropped, try frame.cropped(to: first)))
+
+        let (picker, batchView) = start(batch: true)
+        defer { withExtendedLifetime(batchView) { picker.abandon() } }
+        picker.collect()
+        let other = SelectionView(session: picker, display: display, screen: screen)
+        picker.activate(other, onClick: true)
+        picker.activate(batchView, onClick: true)
+        picker.setFrame(frame, for: display.displayID)
+        #expect(picker.collected.isEmpty && batchView.selection == first)
+        picker.releaseUnusedDisplayFrames(keeping: [])
+        picker.collect()
+        batchView.selection = second
+        picker.setFrame(frame, for: display.displayID)
+        #expect(picker.collected.isEmpty)
+        picker.releaseUnusedDisplayFrames(keeping: [])
+        batchView.selection = first
+        picker.collect()
+        picker.setFrame(frame, for: display.displayID)
+        #expect(picker.collected.map(\.box) == [first])
+        picker.releaseUnusedDisplayFrames(keeping: [])
+        batchView.selection = second
+        picker.updateArea(second)
+        picker.confirm()
+        picker.cancel()
+        picker.resume()
+        picker.setFrame(frame, for: display.displayID)
+        #expect(batches.isEmpty && picker.collected.count == 1 && dismissals == 2)
+        picker.confirm()
+        let delivered = try #require(batches.first)
+        #expect(batches.count == 1 && delivered.map(\.box) == [first, second])
+        #expect(delivered.allSatisfy { $0.frame.image === frame.image })
+    }
+
+    @Test("跨屏独窗识别所有显示器的整图，保留对齐的全屏窗口和真实阴影")
+    @MainActor func windowDisplayGeometry() async throws {
+        let content = try await SCShareableContent.currentProcess
+        let display = try #require(content.displays.first)
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let first = CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let second = CGRect(x: -960, y: -10, width: 960, height: 540)
+        let window = CGRect(x: -840, y: 10, width: 900, height: 480)
+        #expect(first.intersection(window).width == 60)
+        let desktop = try makeFrame(width: 1280, height: 800, size: first.size)
+        let other = try makeImage(width: 1920, height: 1080)
+        let layout = [WindowDisplay(bounds: first, pixels: first.size, image: desktop.image),
+            WindowDisplay(bounds: second, pixels: CGSize(width: 1920, height: 1080), image: other)]
+        func source(_ image: CGImage, _ bounds: CGRect) -> CaptureSource {
+            let frame = FrozenWindow(id: 1, bounds: bounds, scale: 2, shadow: true, task: Task { image })
+            return CaptureSource(filter: filter, region: nil, frozen: desktop, windowFrame: frame, windowDisplays: layout)
+        }
+        let independent = try makeImage(width: 1920, height: 1080)
+        let shadow = try makeImage(width: 1892, height: 1052)
+        #expect(try await source(shadow, window).screenshot(shadow: true) === shadow)
+        #expect(try await source(independent, second).screenshot(shadow: true) === independent)
+        let clear = try makeImage(width: 1892, height: 1052, rgba: (1, 0, 0, 0))
+        let opaque = try await source(clear, window).screenshot(shadow: true, transparent: false)
+        #expect(NSBitmapImageRep(cgImage: opaque).colorAt(x: 0, y: 0)?.alphaComponent == 1)
+        for bad in [source(independent, window), source(independent, second.offsetBy(dx: 1, dy: 0)), source(other, second)] {
+            await #expect(throws: ShotError.self) { _ = try await bad.screenshot(shadow: true) }
+            await #expect(throws: ShotError.self) { _ = try await bad.screenshot(shadow: true, transparent: false) }
+        }
+    }
+
     @Test("跨屏确认按完整窗口和触发倍率取图，拒绝整屏、错误窗口和失败的冻结任务")
     @MainActor func spanningWindowRetainsTriggerFrame() async throws {
         _ = NSApplication.shared

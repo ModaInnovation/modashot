@@ -246,6 +246,18 @@ final class DisplayCaptureCache {
         let pid = ProcessInfo.processInfo.processIdentifier
         return current.allSatisfy { $0.owner != pid || known.contains($0.id) }
     }
+
+    // 取独窗首帧前核对光标处的预热候选。触发后再到达的列表不能改写已经取到的独窗帧。
+    static func needsWindowRefresh(_ cached: SCShareableContent, current: [Window], at point: CGPoint) -> Bool {
+        let byID = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+        return cached.windows.contains { window in
+            guard let now = byID[window.windowID],
+                window.frame.contains(point) || now.frame.contains(point),
+                SelectionSession.isSelectable(layer: window.windowLayer, bundleID: window.owningApplication?.bundleIdentifier)
+            else { return false }
+            return now.owner != window.owningApplication?.processID || now.frame != window.frame || now.layer != window.windowLayer
+        }
+    }
     func content(mode: Mode, scope: Scope, shortcut: Shortcut?, scroll: ScrollAxis?,
         settings: ScreenshotSettings, excluding: Set<CGWindowID> = []) async throws -> SCShareableContent {
         let plan = settings.plan(shortcut)
@@ -258,10 +270,18 @@ final class DisplayCaptureCache {
         // 启动时没有取到身份的，下次截图就能用上。
         if Self.ownApp == nil { Task { await Self.identify() } }
         let current = await snapshot(excluding: excluding)
+        if scope == .window, let cached, let screen = NSScreen.pointerDisplay,
+            let display = cached.displays.first(where: { $0.displayID == screen.displayID }),
+            Self.needsWindowRefresh(cached, current: current,
+                at: SelectionCoordinates(screen: screen.frame, display: display.frame).capturePoint(NSEvent.mouseLocation)) {
+            clear()
+        }
         if let cached, !current.isEmpty, covers(current, cached) {
             stale = current != windows
             return cached
         }
+        // 并发预热的请求可能早于这次触发，不能用来补取已变化的窗口。
+        if scope == .window, pending != nil { clear() }
         return try await fetch(current)
     }
     // 窗口有变化时返回最新列表，没有变化时返回空。
@@ -346,7 +366,10 @@ final class SelectionSession: ObservableObject {
     }
     @Published var scope: Scope {
         didSet {
-            if scope != oldValue { syncPhase() }
+            if scope != oldValue {
+                pendingAction = nil
+                syncPhase()
+            }
         }
     }
     @Published var delay = 0 {
@@ -357,6 +380,7 @@ final class SelectionSession: ObservableObject {
     }
     @Published var shot: ShotOptions {
         didSet {
+            pendingAction = nil
             let filterChanged = oldValue.includeCursor != shot.includeCursor || oldValue.hideDesktopIcons != shot.hideDesktopIcons
             let windowCaptureChanged = oldValue.windowShadow != shot.windowShadow || oldValue.windowClear != shot.windowClear
             if oldValue.scroll != shot.scroll { syncPhase() }
@@ -464,11 +488,11 @@ final class SelectionSession: ObservableObject {
         }
         hasAnnotations = !inlineEditor.edits.marks.isEmpty
         editorEdits = inlineEditor.$edits
-            .map { !$0.marks.isEmpty }
-            .removeDuplicates()
-            .sink { [weak self] hasMarks in
-                guard let self, self.hasAnnotations != hasMarks else { return }
-                self.hasAnnotations = hasMarks
+            .sink { [weak self] edits in
+                guard let self else { return }
+                self.pendingAction = nil
+                let hasMarks = !edits.marks.isEmpty
+                if self.hasAnnotations != hasMarks { self.hasAnnotations = hasMarks }
             }
     }
 
@@ -558,7 +582,30 @@ final class SelectionSession: ObservableObject {
     }
     private let freezeScreen: Bool
     private var frames: [CGDirectDisplayID: FrozenFrame] = [:]
-    private var frameWaiters: [CGDirectDisplayID: [CheckedContinuation<Bool, Never>]] = [:]
+    private var triggerDisplays: [SCDisplay]
+    private lazy var windowLayout: [CGDirectDisplayID: WindowDisplay] = {
+        Dictionary(uniqueKeysWithValues: triggerDisplays.map { display in
+            let scale = CGFloat(SCContentFilter(display: display, excludingWindows: []).pointPixelScale)
+            let (width, height) = CaptureSource.pixels(display.frame.size, scale: scale, limit: nil)
+            return (display.displayID, WindowDisplay(bounds: display.frame, pixels: CGSize(width: width, height: height)))
+        })
+    }()
+    private var windowDisplays: [WindowDisplay] {
+        windowLayout.map { id, display in
+            var display = display
+            display.image = frames[id]?.image
+            return display
+        }
+    }
+    // 到帧前最多保留一次明确操作。切换目标、修改选区或挂起后必须重新确认，往返也不能恢复旧操作。
+    private enum PendingAction {
+        case confirm(ScreenshotAction?, SelectionCommand?, Bool?)
+        case collect
+    }
+    private var pendingAction: PendingAction?
+    fileprivate func selectionChanged(in view: SelectionView) {
+        if view === active { pendingAction = nil }
+    }
     private var pointerFreezeGate: FreezeReadyGate?
     // 窗口模式按窗口 ID 缓存独立窗口帧，保留透明／阴影导出语义。
     // 切换悬停窗口时取消前一个任务，避免确认消费其他窗口或过期帧。
@@ -625,6 +672,7 @@ final class SelectionSession: ObservableObject {
             windowShadow: settings.windowShadow, windowClear: settings.windowClear)
         self.scope = scope
         self.content = content
+        triggerDisplays = content?.displays ?? []
         self.completion = completion
         order = windowOrder ?? content.map { _ in Self.visibleWindowIDs() }
         windows = content.flatMap { content in
@@ -634,6 +682,7 @@ final class SelectionSession: ObservableObject {
     func attach(_ latest: SCShareableContent) {
         guard !closed else { return }
         content = latest
+        triggerDisplays = latest.displays
         if order == nil {
             order = Self.visibleWindowIDs(excluding: overlayWindowIDs)
         }
@@ -741,16 +790,16 @@ final class SelectionSession: ObservableObject {
     }
 
     func prepareWindowFrame(for window: SCWindow) {
-        guard freezes else { return }
+        guard freezes, !closed else { return }
         let id = window.windowID
-        if windowFrames[id] != nil { return }
-        for otherID in windowFrames.keys.filter({ $0 != id }) {
-            windowFrames[otherID]?.task.cancel()
-            windowFrames.removeValue(forKey: otherID)
+        if let frame = windowFrames[id], frame.owner == window.owningApplication?.processID { return }
+        if !windowFrames.isEmpty {
+            pendingAction = nil
+            clearWindowFrames()
         }
         let shot = shot
         let displayID = active?.display.displayID ?? NSScreen.pointerDisplay?.displayID
-        windowFrames[id] = Self.freezeWindow(window, shot: shot, displayID: displayID)
+        windowFrames[id] = Self.freezeWindow(window, shot: shot, displayID: displayID, displays: windowDisplays)
     }
 
     private func queueInitialWindowFrame() {
@@ -821,11 +870,21 @@ final class SelectionSession: ObservableObject {
     }
     private func store(_ image: CGImage, for id: CGDirectDisplayID, size: CGSize) {
         guard !closed, !Task.isCancelled else { return }
-        frames[id] = FrozenFrame(image: image, size: size)
-        resumeFrameWaiters(for: id, ready: true)
-        applyStoredFrame(to: id)
+        setFrame(FrozenFrame(image: image, size: size), for: id)
     }
-    private func applyStoredFrame(to id: CGDirectDisplayID) {
+    func setFrame(_ captured: FrozenFrame, for id: CGDirectDisplayID) {
+        guard !closed else { return }
+        frames[id] = captured
+        // 在跟随当前光标更新悬停之前，按原动作消费仍有效的确认。
+        if active?.display.displayID == id, let action = pendingAction {
+            pendingAction = nil
+            switch action {
+            case .collect: collect()
+            case let .confirm(destination, command, shadow):
+                confirm(action: destination, command: command, windowShadow: shadow)
+            }
+            if closed { return }
+        }
         guard let panel = panels.first(where: { $0.selectionView?.display.displayID == id }), let view = panel.selectionView else { return }
         panel.installPreview(frame(for: view.display))
         panel.ignoresMouseEvents = DisplayFreezeLifecycle.panelIgnoresMouseEvents(
@@ -840,24 +899,6 @@ final class SelectionSession: ObservableObject {
     private func enableDisplayInteraction() {
         for panel in panels { panel.ignoresMouseEvents = false }
     }
-    private func waitForDisplayFrame(_ id: CGDirectDisplayID) async -> Bool {
-        if frames[id] != nil { return true }
-        if closed || suspended || !freezeCapturePending { return false }
-        return await withCheckedContinuation { continuation in
-            frameWaiters[id, default: []].append(continuation)
-        }
-    }
-    private func resumeFrameWaiters(for id: CGDirectDisplayID, ready: Bool) {
-        let waiters = frameWaiters.removeValue(forKey: id) ?? []
-        for waiter in waiters { waiter.resume(returning: ready) }
-    }
-    private func resumeAllFrameWaiters(ready: Bool) {
-        let pending = frameWaiters
-        frameWaiters.removeAll()
-        for waiters in pending.values {
-            for waiter in waiters { waiter.resume(returning: ready) }
-        }
-    }
     private func cancelRemainingDisplayFreeze() {
         refresh?.cancel()
         refresh = nil
@@ -868,7 +909,6 @@ final class SelectionSession: ObservableObject {
         let unused = DisplayFreezeLifecycle.unusedDisplayIDs(stored: Set(frames.keys), keeping: displayIDs)
         for id in unused {
             frames.removeValue(forKey: id)
-            resumeFrameWaiters(for: id, ready: false)
             if let panel = panels.first(where: { $0.selectionView?.display.displayID == id }) {
                 panel.installPreview(nil)
                 panel.selectionView?.needsDisplay = true
@@ -897,22 +937,24 @@ final class SelectionSession: ObservableObject {
         cancelRemainingDisplayFreeze()
         releaseUnusedDisplayFrames(keeping: displayIDs)
     }
-    static func freezeWindow(_ window: SCWindow, shot: ShotOptions, displayID: CGDirectDisplayID? = nil) -> FrozenWindow {
-        let source = CaptureSource(filter: SCContentFilter(desktopIndependentWindow: window), region: nil, displayID: displayID)
+    static func freezeWindow(_ window: SCWindow, shot: ShotOptions, displayID: CGDirectDisplayID? = nil,
+        displays: [WindowDisplay] = []) -> FrozenWindow {
+        let source = CaptureSource(filter: SCContentFilter(desktopIndependentWindow: window), region: nil,
+            window: window, windowDisplays: displays, displayID: displayID)
         let task = Task<CGImage?, Never> { @MainActor in
             guard !Task.isCancelled else { return nil }
             return try? await source.screenshot(
-                includeCursor: shot.includeCursor, shadow: shot.windowShadow, transparent: shot.windowClear)
+                includeCursor: shot.includeCursor, shadow: shot.windowShadow, transparent: shot.windowShadow || shot.windowClear)
         }
-        return FrozenWindow(id: window.windowID, bounds: window.frame, scale: source.screenshotScale,
-            shadow: shot.windowShadow, task: task)
+        return FrozenWindow(id: window.windowID, owner: window.owningApplication?.processID,
+            bounds: window.frame, scale: source.screenshotScale, shadow: shot.windowShadow, task: task)
     }
     private func refreshFrames(invalidate: Bool = false) {
+        pendingAction = nil
         if !canInspect || invalidate { inspecting = false }
         updateEditor()
         guard !panels.isEmpty, !closed else { return }
         cancelRemainingDisplayFreeze()
-        resumeAllFrameWaiters(ready: false)
         // 临时查看录制或长图选项时保留原帧，实时模式只显示并采集实时画面。
         if invalidate {
             frames.removeAll()
@@ -947,11 +989,6 @@ final class SelectionSession: ObservableObject {
     }
     func frame(for display: SCDisplay) -> FrozenFrame? {
         freezes ? frames[display.displayID] : nil
-    }
-    func setFrame(_ frame: FrozenFrame, for displayID: CGDirectDisplayID) {
-        frames[displayID] = frame
-        resumeFrameWaiters(for: displayID, ready: true)
-        applyStoredFrame(to: displayID)
     }
     private func makePanel(for screen: NSScreen) -> SelectionPanel {
         let panel = SelectionPanel(
@@ -1061,6 +1098,7 @@ final class SelectionSession: ObservableObject {
         guard view !== active, !closed else { return }
         // 鼠标经过另一块屏幕时保留当前选区，按下后才开始重新框选。
         guard !reviewing || onClick else { return }
+        pendingAction = nil
         detachEditor()
         active?.suspendArea()
         active?.hideBar()
@@ -1070,19 +1108,6 @@ final class SelectionSession: ObservableObject {
         view.reset()
         view.showBar(later: true)
         syncHoveredWindow()
-        waitForActiveDisplayFrameIfNeeded(view)
-    }
-    // 指针移到尚未冻结完成的副屏时先占位，等该屏帧到达后再恢复悬停，不丢掉当前选区状态。
-    private func waitForActiveDisplayFrameIfNeeded(_ view: SelectionView) {
-        guard freezeCapturePending, frame(for: view.display) == nil else { return }
-        view.needsDisplay = true
-        let id = view.display.displayID
-        Task { [weak self, weak view] in
-            guard let self, let view else { return }
-            let ready = await self.waitForDisplayFrame(id)
-            guard ready, !self.closed, self.active === view else { return }
-            self.applyStoredFrame(to: id)
-        }
     }
     func select(_ newScope: Scope) {
         guard !multiArea, newScope != scope else { return }
@@ -1167,7 +1192,7 @@ final class SelectionSession: ObservableObject {
         }
         suspended = true
         inspecting = false
-        resumeAllFrameWaiters(ready: false)
+        pendingAction = nil
         for panel in panels { panel.orderOut(nil) }
         completion(self, .dismissed(active?.screen))
     }
@@ -1194,7 +1219,7 @@ final class SelectionSession: ObservableObject {
         clearWindowFrames()
         frames.removeAll()
         collected.removeAll()
-        resumeAllFrameWaiters(ready: false)
+        pendingAction = nil
         discardPanels()
     }
     private var ownApp: SCRunningApplication? {
@@ -1222,11 +1247,7 @@ final class SelectionSession: ObservableObject {
     func collect() {
         guard canCollect, !closed, !suspended, let view = active else { return }
         if freezeCapturePending, frame(for: view.display) == nil {
-            let displayID = view.display.displayID
-            Task { [weak self, weak view] in
-                guard let self, let view, await self.waitForDisplayFrame(displayID), self.active === view else { return }
-                self.collect()
-            }
+            pendingAction = .collect
             return
         }
         guard let frame = frame(for: view.display) else { return }
@@ -1256,6 +1277,7 @@ final class SelectionSession: ObservableObject {
 
     func removeLastRegion() {
         guard !collected.isEmpty else { return }
+        pendingAction = nil
         collected.removeLast()
         redraw()
         active?.needsDisplay = true
@@ -1287,11 +1309,7 @@ final class SelectionSession: ObservableObject {
         guard let view = active, !closed, !suspended,
             (action == nil && command == nil) || allowsOverride else { return }
         if freezeCapturePending, frame(for: view.display) == nil {
-            let displayID = view.display.displayID
-            Task { [weak self, weak view] in
-                guard let self, let view, await self.waitForDisplayFrame(displayID), self.active === view else { return }
-                self.confirm(action: action, command: command, windowShadow: windowShadow)
-            }
+            pendingAction = .confirm(action, command, windowShadow)
             return
         }
         let shadowOverridden = windowShadow != nil && windowShadow != shot.windowShadow
@@ -1327,7 +1345,7 @@ final class SelectionSession: ObservableObject {
             let filter = triggerWindowFrame == nil ? SCContentFilter(desktopIndependentWindow: window) : displayFilter(view.display)
             let source = CaptureSource(
                 filter: filter, region: nil, frozen: frozen,
-                windowFrame: triggerWindowFrame, window: window, screenRect: globalRect,
+                windowFrame: triggerWindowFrame, window: window, windowDisplays: windowDisplays, screenRect: globalRect,
                 displayID: view.display.displayID)
             finishDisplayFreeze(keeping: [view.display.displayID])
             finish(.capture(source, view.screen))
@@ -1413,13 +1431,18 @@ final class SelectionView: NSView {
     private var barShown = false
     // 每次读取都要询问系统，约 5 毫秒。选区存续期间屏幕布局不变。
     private lazy var visibleFrame = screen.visibleFrame
-    var selection: CGRect = .zero
+    var selection: CGRect = .zero {
+        didSet { if selection != oldValue { session?.selectionChanged(in: self) } }
+    }
     // 每块屏幕独立保存选区和撤销栈，切换时只拆除当前绘图视图。
     fileprivate var draftEditor: EditorModel?
     private var savedArea: CGRect = .zero
     var handleRadius: CGFloat { max(1, min(9, min(selection.width, selection.height) / 5)) }
     var hovered: SCWindow? {
-        didSet { session?.syncHoveredWindow() }
+        didSet {
+            if hovered !== oldValue { session?.selectionChanged(in: self) }
+            session?.syncHoveredWindow()
+        }
     }
     private(set) var snappedWindow: SCWindow?
     private(set) var snappedRect: CGRect = .zero
@@ -1590,7 +1613,8 @@ final class SelectionView: NSView {
     }
     private func highlight() {
         let next = session?.window(atNSPoint: session?.cocoaPoint(for: cursorPoint, in: self) ?? .zero)
-        guard next?.windowID != hovered?.windowID else { return }
+        guard next?.windowID != hovered?.windowID
+            || next?.owningApplication?.processID != hovered?.owningApplication?.processID else { return }
         hovered = next
         if let next { session?.prepareWindowFrame(for: next) }
         if let next, let session {
@@ -1662,6 +1686,7 @@ final class SelectionView: NSView {
             session.confirm()
             return
         }
+        session.selectionChanged(in: self)
         drag = BoxDrag(
             cursorPoint, selection: selection, radius: handleRadius, forceNew: event.modifierFlags.contains(.option))
         if case .fresh = drag?.kind { session.clickedWindow = nil }

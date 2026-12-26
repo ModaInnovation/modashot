@@ -169,12 +169,21 @@ struct PrivacyMask: Identifiable {
     static func flattened(_ source: CGImage, masks: [Self], style: RedactStyle = .solid, strength: CGFloat = 12) throws -> CGImage {
         var artwork = Artwork(source)
         var ink = Ink(.mosaic)
-        ink.redact = style
-        ink.width = strength
+        ink.redact = .solid
+        let bounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
         for mask in masks where mask.enabled {
-            let rect = mask.box.integral
-            guard !rect.isEmpty else { continue }
-            artwork.edits.marks.append(Mark(tool: .mosaic, a: rect.origin, b: CGPoint(x: rect.maxX, y: rect.maxY), ink: ink))
+            guard mask.box.minX.isFinite, mask.box.minY.isFinite, mask.box.maxX.isFinite, mask.box.maxY.isFinite,
+                !mask.box.isEmpty else { throw ShotError(tr("无法生成图片。")) }
+            let rect = mask.box.integral.intersection(bounds)
+            guard !rect.isEmpty else { throw ShotError(tr("无法生成图片。")) }
+            // 先覆盖完整像素，再从 Artwork.source 采样。透明效果或滤镜失败时下面只会露出实色。
+            var mark = Mark(tool: .mosaic, a: rect.origin, b: CGPoint(x: rect.maxX, y: rect.maxY), ink: ink)
+            artwork.edits.marks.append(mark)
+            guard style != .solid, min(rect.width, rect.height) >= 2,
+                strength.isFinite, strength * artwork.unit >= 2 else { continue }
+            mark.ink.redact = style
+            mark.ink.width = strength
+            artwork.edits.marks.append(mark)
         }
         return try artwork.render()
     }
