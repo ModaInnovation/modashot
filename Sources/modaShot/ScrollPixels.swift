@@ -133,6 +133,19 @@ final class ScrollPixels: @unchecked Sendable {
         }
     }
 
+    // 尺寸一致时直接比像素，静止帧可以跳过亮度采样和位移搜索。
+    func hasSamePixels(as other: ScrollPixels) -> Bool {
+        guard width == other.width, height == other.height else { return false }
+        if rowBytes == other.rowBytes {
+            return memcmp(base, other.base, rowBytes * height) == 0
+        }
+        let count = width * 4
+        for y in 0..<height {
+            if memcmp(base + y * rowBytes, other.base + y * other.rowBytes, count) != 0 { return false }
+        }
+        return true
+    }
+
     // 按 lines × lanes 求平均亮度，lines 为空时沿滚动方向保留逐像素精度，lanes 为空时垂直方向保留。结果每个滚动位置占一行。
     func brightness(horizontal: Bool, lines: Int?, lanes: Int?) -> [UInt8] {
         let columns = horizontal ? lines ?? width : lanes ?? width
@@ -147,14 +160,11 @@ final class ScrollPixels: @unchecked Sendable {
             result.withUnsafeMutableBufferPointer { result in
                 let sums = sums.baseAddress!
                 for row in 0..<rows {
-                    sums.initialize(repeating: 0, count: width)
                     let down = part(row, rows, height)
+                    var first = true
                     for y in down {
-                        let line = (base + y * rowBytes).assumingMemoryBound(to: UInt8.self)
-                        for x in 0..<width {
-                            // BGRA 次序的亮度权重，合计 256。
-                            sums[x] &+= UInt32(line[x &* 4]) &* 29 &+ UInt32(line[x &* 4 &+ 1]) &* 150 &+ UInt32(line[x &* 4 &+ 2]) &* 77
-                        }
+                        accumulateLuma(row: y, into: sums, reset: first)
+                        first = false
                     }
                     for column in 0..<columns {
                         let across = part(column, columns, width)
@@ -167,5 +177,35 @@ final class ScrollPixels: @unchecked Sendable {
             }
         }
         return result
+    }
+
+    // BGRA 亮度权重与旧实现保持一致，匹配结果才能逐字节不变。
+    private func accumulateLuma(row y: Int, into sums: UnsafeMutablePointer<UInt32>, reset: Bool) {
+        let line = (base + y * rowBytes).assumingMemoryBound(to: UInt8.self)
+        var x = 0
+        while x + 4 <= width {
+            let p = line + x * 4
+            let l0 = UInt32(p[0]) &* 29 &+ UInt32(p[1]) &* 150 &+ UInt32(p[2]) &* 77
+            let l1 = UInt32(p[4]) &* 29 &+ UInt32(p[5]) &* 150 &+ UInt32(p[6]) &* 77
+            let l2 = UInt32(p[8]) &* 29 &+ UInt32(p[9]) &* 150 &+ UInt32(p[10]) &* 77
+            let l3 = UInt32(p[12]) &* 29 &+ UInt32(p[13]) &* 150 &+ UInt32(p[14]) &* 77
+            if reset {
+                sums[x] = l0
+                sums[x + 1] = l1
+                sums[x + 2] = l2
+                sums[x + 3] = l3
+            } else {
+                sums[x] &+= l0
+                sums[x + 1] &+= l1
+                sums[x + 2] &+= l2
+                sums[x + 3] &+= l3
+            }
+            x += 4
+        }
+        while x < width {
+            let luma = UInt32(line[x &* 4]) &* 29 &+ UInt32(line[x &* 4 &+ 1]) &* 150 &+ UInt32(line[x &* 4 &+ 2]) &* 77
+            if reset { sums[x] = luma } else { sums[x] &+= luma }
+            x += 1
+        }
     }
 }

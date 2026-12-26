@@ -49,11 +49,17 @@ enum CaptureName {
         }
     }
 
-    static func render(_ template: String, kind: String, date: Date) -> String {
+    private static let stampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH.mm.ss SSS"
-        let values = [kind] + formatter.string(from: date).components(separatedBy: " ")
+        return formatter
+    }()
+    private static let stampLock = NSLock()
+
+    static func render(_ template: String, kind: String, date: Date) -> String {
+        let stamp = stampLock.withLock { stampFormatter.string(from: date) }
+        let values = [kind] + stamp.components(separatedBy: " ")
         var result = Self.template(template, in: .chinese)
         for (key, value) in zip(tokens, values) {
             result = result.replacingOccurrences(of: key, with: value)
@@ -228,7 +234,13 @@ struct CaptureSource {
                 throw error
             }
         }
-        if let frozen { return try frozen.cropped(to: windowBounds ?? region) }
+        if let frozen {
+            let crop = windowBounds ?? region
+            let frame = frozen
+            return try await Task.detached(priority: .userInitiated) {
+                try frame.cropped(to: crop)
+            }.value
+        }
         if filter.style == .window && region == nil && shadow {
             return try await windowShadowScreenshot(includeCursor: includeCursor, transparent: transparent)
         }
@@ -293,7 +305,7 @@ struct CaptureSource {
         config.ignoreShadowsSingleWindow = false
         config.shouldBeOpaque = false
         let raw = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        return Self.trimTransparent(raw)
+        return await Task.detached(priority: .userInitiated) { Self.trimTransparent(raw) }.value
     }
 
     static func flattenOpaque(_ image: CGImage) -> CGImage {
@@ -331,15 +343,21 @@ struct CaptureSource {
         var maxX = -1
         var minY = height
         var maxY = -1
-        for y in 0..<height {
-            let row = y * bytesPerRow
-            for x in 0..<width {
-                if buffer[row + x * 4 + 3] != 0 {
-                    if x < minX { minX = x }
-                    if x > maxX { maxX = x }
-                    if y < minY { minY = y }
-                    if y > maxY { maxY = y }
+        buffer.withUnsafeBufferPointer { pixels in
+            guard let base = pixels.baseAddress else { return }
+            for y in 0..<height {
+                let row = base + y * bytesPerRow
+                var rowMin = width
+                var rowMax = -1
+                for x in 0..<width where row[x * 4 + 3] != 0 {
+                    if rowMin == width { rowMin = x }
+                    rowMax = x
                 }
+                guard rowMax >= 0 else { continue }
+                if rowMin < minX { minX = rowMin }
+                if rowMax > maxX { maxX = rowMax }
+                if y < minY { minY = y }
+                maxY = y
             }
         }
         guard maxX >= minX, maxY >= minY else { return image }
@@ -612,6 +630,9 @@ struct Clip {
 
 // 在目标目录中写临时文件，导出完成后一次性替换，取消或失败时保留原文件。
 enum MediaExport {
+    // GIF 导出按帧创建 CIContext 会反复初始化 Metal/CPU 管线。
+    private static let gifContext = CIContext(options: [.cacheIntermediates: false])
+
     static func validateVideo(_ url: URL, expected: Double? = nil) async throws {
         let asset = AVURLAsset(url: url)
         let time = try await asset.load(.duration)
@@ -799,7 +820,7 @@ enum MediaExport {
         reader.timeRange = range
         guard reader.startReading() else { throw reader.error ?? ShotError(tr("无法读取录制片段。")) }
         defer { reader.cancelReading() }
-        let context = CIContext(options: [.cacheIntermediates: false])
+        let context = Self.gifContext
         var next = frames.copyNextSampleBuffer()
         var image: CGImage?
         for index in 0..<count {

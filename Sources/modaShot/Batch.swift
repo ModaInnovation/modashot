@@ -12,6 +12,18 @@ struct FrozenRegion {
     let application: String?
 
     static func prepare(_ regions: [Self], name: String, in directory: URL) async throws -> [SavedShot] {
+        // 多区域裁切和 PNG 编码离开主线程，确认后界面不会被最多六张图卡住。
+        let work = Task.detached(priority: .userInitiated) {
+            try prepareFiles(regions, name: name, in: directory)
+        }
+        return try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
+    private static func prepareFiles(_ regions: [Self], name: String, in directory: URL) throws -> [SavedShot] {
         var files: [URL] = []
         do {
             return try regions.map { region in

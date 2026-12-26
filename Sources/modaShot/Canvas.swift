@@ -47,6 +47,24 @@ struct BoxDrag {
 
 let selectionDim = NSColor(calibratedRed: 0.08, green: 0.10, blue: 0.14, alpha: 0.42)
 
+@MainActor
+private struct CanvasVisualState: Equatable {
+    var edits: Edits
+    var tool: DrawingTool
+    var selection: Int?
+    var cropping: CGRect?
+    var zoom: CGFloat
+    var fitted: CGFloat
+    init(_ model: EditorModel) {
+        edits = model.edits
+        tool = model.tool
+        selection = model.selection
+        cropping = model.cropping
+        zoom = model.zoom
+        fitted = model.fitted
+    }
+}
+
 func drawSelection(
     _ box: CGRect, within mask: CGRect? = nil, knob: CGFloat = 7, selected: Bool = false, showHandles: Bool = true
 ) {
@@ -450,7 +468,7 @@ final class EditorModel: ObservableObject {
 struct ImageCanvas: NSViewRepresentable {
     @ObservedObject var model: EditorModel
     func makeNSView(context: Context) -> DrawingView { DrawingView(model: model) }
-    func updateNSView(_ view: DrawingView, context: Context) { view.refresh() }
+    func updateNSView(_ view: DrawingView, context: Context) { view.refreshFromModel() }
 }
 
 @MainActor
@@ -481,6 +499,7 @@ final class DrawingView: NSView, NSTextViewDelegate {
     private var cachedTool: DrawingTool?
     private let mosaicCache = NSCache<NSString, CGImage>()
     private weak var capture: SelectionView?
+    private var lastVisual: CanvasVisualState?
 
     init(model: EditorModel, capture: SelectionView? = nil) {
         self.model = model
@@ -548,12 +567,21 @@ final class DrawingView: NSView, NSTextViewDelegate {
         return CGPoint(x: (q.x - imageOffset.x) / scale, y: (q.y - imageOffset.y) / scale)
     }
     func refresh() {
+        refresh(forceDisplay: true)
+    }
+    // SwiftUI 和状态提示会频繁刷新模型。只有画面相关字段变化时才重绘整张画布。
+    func refreshFromModel() {
+        refresh(forceDisplay: false)
+    }
+    private func refresh(forceDisplay: Bool) {
         if cachedTool != model.tool {
             cachedTool = model.tool
             window?.invalidateCursorRects(for: self)
         }
         if editing != nil { layoutTextOverlay() }
-        needsDisplay = true
+        let visual = CanvasVisualState(model)
+        if forceDisplay || lastVisual != visual { needsDisplay = true }
+        lastVisual = visual
         guard capture == nil else { return }
         if model.zoom == 0 { pan = .zero }
         let maxX = max(0, (artworkRect.width - bounds.width) / 2 + 12)
@@ -791,7 +819,7 @@ final class DrawingView: NSView, NSTextViewDelegate {
             if [.pen, .marker].contains(model.tool) { draft?.trail.append(q) }
             draft?.b = q
         }
-        if let draft, let previous {
+        if let draft {
             let unit = model.artwork.unit
             let margin: CGFloat
             switch draft.tool {
@@ -799,8 +827,17 @@ final class DrawingView: NSView, NSTextViewDelegate {
             case .arrow: margin = (draft.ink.width * 6 + 20) * unit
             default: margin = (draft.ink.width + 18) * unit
             }
-            let changed = previous.bounds(unit).union(draft.bounds(unit)).insetBy(dx: -margin, dy: -margin)
-            setNeedsDisplay(toScreen(changed).insetBy(dx: -14, dy: -14))
+            if let previous {
+                let changed = previous.bounds(unit).union(draft.bounds(unit)).insetBy(dx: -margin, dy: -margin)
+                setNeedsDisplay(toScreen(changed).insetBy(dx: -14, dy: -14))
+            } else if [.pen, .marker].contains(draft.tool) {
+                // 只重绘新增笔段，避免长轨迹每帧复制整条路径并重绘整张图。
+                let last = draft.trail.dropLast().last ?? draft.a
+                let changed = CGRect(last, draft.b).insetBy(dx: -margin, dy: -margin)
+                setNeedsDisplay(toScreen(changed).insetBy(dx: -14, dy: -14))
+            } else {
+                needsDisplay = true
+            }
         } else {
             needsDisplay = true
         }
