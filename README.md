@@ -71,7 +71,7 @@ Built-in macOS screenshot tools stop at basic capture, while full-featured comme
 
 - **Token-level Auto-Redact Secrets & Private Capture**: Detect API keys/tokens, `Authorization: Bearer` headers, `Cookie`/`api_key`/`password`/`token` key-value pairs, multi-line `-----BEGIN ... PRIVATE KEY-----` blocks, `/Users/<name>` paths, IPv4/IPv6 addresses, emails, phone numbers, and custom keywords. **Private Capture** keeps the original strictly in memory—skipping history, drafts, and automatic saves—and only outputs the flattened result after you review and confirm masks.
 - **Copy File Path (`⌥⌘C`)**: Copy the rendered screenshot's local path from the editor, floating preview, pinned window, or directly as a post-capture preset (**Copy File Path Only** / **Copy Path and Preview**) to drop screenshots straight into AI coding agents and CLI tools.
-- **Markdown issue reports**: Use **Create Markdown Issue Report…** in the editor to draft reproduction steps, expected vs. actual behavior, and environment info—then copy Markdown or export `report.md` alongside `screenshot.png`.
+- **Markdown issue reports**: Open **Help → Create Markdown Issue Report…** from the menu bar to draft reproduction steps, expected vs. actual behavior, and environment metadata—then copy redacted Markdown, open a GitHub issue, or export a `.zip` diagnostic bundle (with an opt-in toggle to attach the current annotated `screenshot.png` when an editor window is open).
 - **Capture Plans, Apple Shortcuts & deep links**: Configure 3 customizable **Capture Plans** (shortcut, scope/scroll, destination, save folder, freeze/pointer/desktop-icon overrides), automate captures via Apple Shortcuts (**Start modaShot Capture** and **Capture Text with modaShot**), or trigger actions with `modashot://` URLs (`modashot://capture?mode=area|window|display|scroll|ocr` and `modashot://annotate?path=/path/to/image.png`).
 
 ### Screen Recording (GIF & MP4)
@@ -98,7 +98,7 @@ Built-in macOS screenshot tools stop at basic capture, while full-featured comme
 
 ## Keyboard Shortcuts
 
-Default global shortcuts use <kbd>⌃</kbd> + <kbd>⇧</kbd> so they work alongside macOS system shortcuts immediately (or you can choose to take over `⌘⇧3 / 4 / 5` during onboarding, and customize every binding in **Settings → Shortcuts**). Open the built-in **Shortcut Guide** anytime from the menu bar.
+Default global shortcuts use <kbd>⌃</kbd> + <kbd>⇧</kbd> so they work alongside macOS system shortcuts immediately (or you can choose to take over `⌘⇧3 / 4 / 5` during onboarding, and customize every binding in **Settings → Shortcuts**). Open the built-in **Shortcut Guide** anytime from the menu bar via **Help → Help**.
 
 | Global Shortcut | Action |
 | :--- | :--- |
@@ -133,13 +133,13 @@ Default global shortcuts use <kbd>⌃</kbd> + <kbd>⇧</kbd> so they work alongs
 
 Install and update modaShot alongside all other Moda Innovation utilities with [Moda Hub](https://modainnovation.com/downloads) ([direct DMG](https://modainnovation.com/modahub/download)).
 
-**Updates**: modaShot checks for signed updates daily via Sparkle (with system profiling disabled). Check manually anytime via **Check for Updates…** in the menu bar or **Settings → Updates**.
+**Updates**: modaShot checks for signed updates daily via Sparkle (with system profiling disabled). Check manually anytime via **Help → Check for Updates** in the menu bar or **Settings → Updates**.
 
 ## Build from Source & Privacy
 
 ### Build Locally
 
-Requires **macOS 15+ (Apple Silicon)** and Xcode / Swift 6.0 developer tools.
+Requires an **Apple Silicon Mac** with Xcode / Swift 6.0 developer tools and the **macOS 26 SDK or later** (built binaries target macOS 15+).
 
 ```bash
 git clone https://github.com/ModaInnovation/modashot.git
