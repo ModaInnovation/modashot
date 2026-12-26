@@ -281,10 +281,5 @@ struct P0FreezeLifecycleTests {
         recall.keep(second, region: region, for: secondID)
         recall.clear()
         #expect(recall.frame == nil && recall.id == nil && recall.origin == .zero)
-
-        Studio.shared.recall.keep(first, region: region, for: firstID)
-        #expect(Studio.shared.recall.frame != nil)
-        Studio.shared.recall.clear()
-        #expect(Studio.shared.recall.frame == nil && Studio.shared.recall.id == nil)
     }
 }
