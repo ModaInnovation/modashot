@@ -58,7 +58,13 @@ struct OverlayLaunchTests {
         session.reveal()
         let overlayIDs = session.overlayWindowIDs
         #expect(!overlayIDs.isEmpty)
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        } catch {
+            // 本机若拒绝完整屏幕捕捉授权，仍用当前进程内容验证 overlay 绑定。
+            content = try await SCShareableContent.currentProcess
+        }
         session.attach(content)
         #expect(session.hasShareableContent)
         #expect(session.visiblePanelCount > 0)

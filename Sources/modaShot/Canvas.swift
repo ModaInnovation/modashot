@@ -60,6 +60,7 @@ private struct CanvasVisualState: Equatable {
     var cropping: CGRect?
     var zoom: CGFloat
     var fitted: CGFloat
+    var liveTextActive: Bool
     init(_ model: EditorModel) {
         edits = model.displayedEdits
         tool = model.tool
@@ -67,6 +68,7 @@ private struct CanvasVisualState: Equatable {
         cropping = model.cropping
         zoom = model.zoom
         fitted = model.fitted
+        liveTextActive = model.liveTextActive
     }
 }
 
@@ -241,6 +243,8 @@ final class EditorModel: ObservableObject {
     @Published var fitted: CGFloat = 1
     @Published var message = ""
     @Published var busy = false
+    @Published var liveTextActive = false
+    @Published var liveTextPhase: LiveTextPhase = .idle
     @Published var format: UTType = .png
     @Published private var presets: [String: Ink] = [:]
     let settings: ScreenshotSettings?
@@ -254,6 +258,7 @@ final class EditorModel: ObservableObject {
     var scanTask: Task<Void, Never>?
     private var persistedPath: (url: URL, edits: Edits, scale: CGFloat)?
     weak var canvas: DrawingView?
+    let liveText = LiveTextController()
 
     init(
         _ art: Artwork, name: String, sample: Bool = false, settings: ScreenshotSettings? = nil,
@@ -266,6 +271,15 @@ final class EditorModel: ObservableObject {
         self.onChange = onChange
         self.settings = settings
         settings?.$inks.assign(to: &$presets)
+        liveText.onPhaseChange = { [weak self] phase in
+            self?.liveTextPhase = phase
+        }
+        liveText.onNotice = { [weak self] text in
+            self?.notify(text)
+        }
+        liveText.onEscape = { [weak self] in
+            self?.exitLiveText()
+        }
         if sample && art.edits == Artwork(art.source, sample: true).edits {
             for i in art.edits.marks.indices {
                 var state = art.edits
@@ -306,6 +320,7 @@ final class EditorModel: ObservableObject {
     func choose(_ value: DrawingTool) {
         canvas?.finishEditing()
         discardLivePreview()
+        exitLiveText()
         tool = value
         selection = nil
         background = false
@@ -315,6 +330,7 @@ final class EditorModel: ObservableObject {
     func replace(_ updated: Edits, coalescing: Bool = false) {
         discardLivePreview()
         guard edits != updated else { return }
+        exitLiveText()
         if !continuous || !coalescing {
             previous.append(edits)
             if previous.count > 60 { previous.removeFirst() }
@@ -335,6 +351,7 @@ final class EditorModel: ObservableObject {
     func undo(_ redo: Bool = false) {
         canvas?.finishEditing()
         discardLivePreview()
+        exitLiveText()
         continuous = false
         selection = nil
         cropping = nil
@@ -398,12 +415,16 @@ final class EditorModel: ObservableObject {
         liveBorder = nil
     }
     enum EscapeOutcome: Equatable {
+        case exitedLiveText
         case exitedTextEdit
         case clearedSelectionOrTool
         case closeWindow
     }
 
     func resolveEscape(isEditingText: Bool, hasDraftOrDrag: Bool) -> EscapeOutcome {
+        if liveTextActive {
+            return .exitedLiveText
+        }
         if isEditingText || hasDraftOrDrag {
             return .exitedTextEdit
         }
@@ -514,6 +535,44 @@ final class EditorModel: ObservableObject {
         zoom = 0
         choose(.select)
     }
+
+    func toggleLiveText() {
+        if liveTextActive { exitLiveText() } else { enterLiveText() }
+    }
+
+    func enterLiveText() {
+        canvas?.finishEditing()
+        discardLivePreview()
+        guard LiveTextSupport.isSupported else {
+            liveText.teardown(phase: .unsupported)
+            liveTextActive = false
+            liveTextPhase = .unsupported
+            notify(tr("当前设备不支持划词取字"))
+            return
+        }
+        liveTextActive = true
+        cropping = nil
+        selection = nil
+        canvas?.syncLiveTextOverlay()
+        canvas?.window?.makeFirstResponder(liveText.host?.overlay ?? canvas)
+    }
+
+    func exitLiveText() {
+        guard liveTextActive || liveText.isOverlayMounted || liveText.phase != .idle else { return }
+        liveText.teardown()
+        liveTextActive = false
+        liveTextPhase = .idle
+        canvas?.window?.makeFirstResponder(canvas)
+        canvas?.needsDisplay = true
+    }
+
+    @discardableResult
+    func copyLiveTextSelection(pasteboard: NSPasteboard? = nil) -> Bool {
+        guard liveTextActive else { return false }
+        let copied = liveText.copySelectedText(to: pasteboard ?? self.pasteboard)
+        if copied { notify(tr("已复制所选文字")) }
+        return copied
+    }
 }
 
 struct ImageCanvas: NSViewRepresentable {
@@ -573,12 +632,14 @@ final class DrawingView: NSView, NSTextViewDelegate {
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        window?.makeFirstResponder(self)
         unobserveWindow()
         guard let window else {
+            if model.canvas === self { model.liveText.teardown() }
             releaseEditorCaches()
             return
         }
+        window.makeFirstResponder(model.liveTextActive ? (model.liveText.host?.overlay ?? self) : self)
+        syncLiveTextOverlay()
         let center = NotificationCenter.default
         windowObservers.append(
             center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) {
@@ -619,8 +680,26 @@ final class DrawingView: NSView, NSTextViewDelegate {
     }
     override func resetCursorRects() {
         let cursor: NSCursor =
-            spaceDown ? .openHand : model.tool == .select ? .arrow : model.tool == .text ? .iBeam : .crosshair
+            model.liveTextActive ? .iBeam
+            : spaceDown ? .openHand : model.tool == .select ? .arrow : model.tool == .text ? .iBeam : .crosshair
         addCursorRect(bounds, cursor: cursor)
+    }
+    var displayedArtworkRect: CGRect { artworkRect }
+    var displayedPan: CGPoint { pan }
+    func syncLiveTextOverlay() {
+        guard capture == nil else { return }
+        guard model.liveTextActive else {
+            if model.liveText.isOverlayMounted { model.liveText.teardown() }
+            return
+        }
+        if model.liveText.isOverlayMounted {
+            model.liveText.updateLayout(in: self, imageRect: artworkRect)
+            return
+        }
+        let snapshot = model.artwork
+        model.liveText.start(in: self, imageRect: artworkRect) {
+            try await Task.detached(priority: .userInitiated) { try snapshot.render() }.value
+        }
     }
     private var fit: CGFloat {
         let size = model.displayedEdits.output.size
@@ -703,6 +782,7 @@ final class DrawingView: NSView, NSTextViewDelegate {
                 if let self, self.model.fitted != self.fit { self.model.fitted = self.fit }
             }
         }
+        syncLiveTextOverlay()
     }
     func refreshCapture() {
         mosaicCache.removeAllObjects()
@@ -812,6 +892,7 @@ final class DrawingView: NSView, NSTextViewDelegate {
         return model.edits.marks.contains { $0.hit(pixel, unit: unit, radius: 5 / scale) } ? self : nil
     }
     override func mouseDown(with event: NSEvent) {
+        if model.liveTextActive { return }
         finishEditing()
         window?.makeFirstResponder(self)
         let q = sourcePoint(event)
@@ -1250,6 +1331,8 @@ final class DrawingView: NSView, NSTextViewDelegate {
                 boxDrag = nil
                 endpointIndex = nil
                 switch outcome {
+                case .exitedLiveText:
+                    model.exitLiveText()
                 case .exitedTextEdit:
                     needsDisplay = true
                 case .clearedSelectionOrTool:

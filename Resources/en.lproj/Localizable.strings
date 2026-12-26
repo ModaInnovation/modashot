@@ -791,3 +791,13 @@
 "未识别到密钥或敏感令牌" = "No secrets or sensitive tokens were found";
 "已遮挡 %ld 处敏感内容，请核对结果" = "Redacted %ld sensitive items. Check the result.";
 "重做" = "Redo";
+"划词取字" = "Select Text";
+"划词取字　Esc 退出" = "Select Text  Esc to Exit";
+"退出划词取字" = "Exit Select Text";
+"退出划词取字　Esc" = "Exit Select Text  Esc";
+"当前设备不支持划词取字" = "Select Text is not supported on this Mac";
+"正在识别可选取文字…" = "Finding selectable text…";
+"未识别到可选取文字" = "No selectable text found";
+"拖动即可划词取字，Esc 退出" = "Drag to select text. Press Esc to exit.";
+"划词取字失败" = "Select Text failed";
+"已复制所选文字" = "Copied selected text";

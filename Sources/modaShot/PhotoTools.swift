@@ -458,7 +458,13 @@ final class PinPanel: NSPanel {
         if let pin, pin.handleKeyEvent(event) { return }
         super.keyDown(with: event)
     }
-    override func cancelOperation(_ sender: Any?) { pin?.close() }
+    override func cancelOperation(_ sender: Any?) {
+        if pin?.liveTextActive == true {
+            pin?.exitLiveText()
+            return
+        }
+        pin?.close()
+    }
 }
 
 @MainActor
@@ -478,6 +484,9 @@ final class PinnedImage: ObservableObject {
     private var persistedFile: URL?
     @Published private(set) var notice = ""
     @Published private(set) var working = false
+    @Published var liveTextActive = false
+    @Published var liveTextPhase: LiveTextPhase = .idle
+    let liveText = LiveTextController()
     @Published var zoom: CGFloat = 1 {
         didSet {
             guard let panel, base.width > 0, base.height > 0, let bounds = panel.screen?.visibleFrame else { return }
@@ -487,10 +496,22 @@ final class PinnedImage: ObservableObject {
             frame.origin.x = max(bounds.minX, min(frame.minX, bounds.maxX - frame.width))
             frame.origin.y = max(bounds.minY, min(frame.minY, bounds.maxY - frame.height))
             panel.setFrame(frame, display: true)
+            liveTextHost?.needsLayout = true
         }
     }
     @Published var opacity: CGFloat = 1 { didSet { panel?.alphaValue = opacity } }
-    init(image: CGImage) { self.image = image }
+    init(image: CGImage) {
+        self.image = image
+        liveText.onPhaseChange = { [weak self] phase in
+            self?.liveTextPhase = phase
+        }
+        liveText.onNotice = { [weak self] text in
+            self?.notify(text)
+        }
+        liveText.onEscape = { [weak self] in
+            self?.exitLiveText()
+        }
+    }
 
     static func initialFrame(
         imageSize: CGSize,
@@ -598,7 +619,9 @@ final class PinnedImage: ObservableObject {
         if mods == .command {
             switch code {
             case kVK_ANSI_W: close()
-            case kVK_ANSI_C: copyImage()
+            case kVK_ANSI_C:
+                if copyLiveTextSelection() { return true }
+                copyImage()
             case kVK_ANSI_S: saveImage()
             case kVK_ANSI_Equal, kVK_ANSI_KeypadPlus: zoomIn()
             case kVK_ANSI_Minus, kVK_ANSI_KeypadMinus: zoomOut()
@@ -616,7 +639,11 @@ final class PinnedImage: ObservableObject {
             zoomIn(); return true
         }
         guard mods.isEmpty else { return false }
-        if code == kVK_Escape { close(); return true }
+        if code == kVK_Escape {
+            if liveTextActive { exitLiveText(); return true }
+            close()
+            return true
+        }
         if code == kVK_ANSI_Equal || code == kVK_ANSI_KeypadPlus || key == "+" || key == "=" { zoomIn(); return true }
         if code == kVK_ANSI_Minus || code == kVK_ANSI_KeypadMinus || key == "-" { zoomOut(); return true }
         if code == kVK_ANSI_0 || code == kVK_ANSI_Keypad0 || key == "0" { resetZoom(); return true }
@@ -645,6 +672,49 @@ final class PinnedImage: ObservableObject {
                 Studio.shared.error(error)
             }
         }
+    }
+    weak var liveTextHost: NSView?
+    func toggleLiveText() {
+        if liveTextActive { exitLiveText() } else { enterLiveText() }
+    }
+    func enterLiveText() {
+        guard LiveTextSupport.isSupported else {
+            liveText.teardown(phase: .unsupported)
+            liveTextActive = false
+            liveTextPhase = .unsupported
+            notify(tr("当前设备不支持划词取字"))
+            return
+        }
+        liveTextActive = true
+        panel?.isMovableByWindowBackground = false
+        attachLiveTextIfPossible()
+    }
+    func exitLiveText() {
+        guard liveTextActive || liveText.isOverlayMounted || liveText.phase != .idle else { return }
+        liveText.teardown()
+        liveTextActive = false
+        liveTextPhase = .idle
+        panel?.isMovableByWindowBackground = true
+    }
+    func attachLiveTextIfPossible() {
+        guard liveTextActive, let host = liveTextHost else { return }
+        let imageRect = LiveTextLayout.pinImageRect(
+            imageSize: CGSize(width: image.width, height: image.height),
+            viewSize: host.bounds.size
+        )
+        if liveText.isOverlayMounted {
+            liveText.updateLayout(in: host, imageRect: imageRect)
+            return
+        }
+        let image = image
+        liveText.start(in: host, imageRect: imageRect) { image }
+    }
+    @discardableResult
+    func copyLiveTextSelection(pasteboard: NSPasteboard? = nil) -> Bool {
+        guard liveTextActive else { return false }
+        let copied = liveText.copySelectedText(to: pasteboard ?? self.pasteboard)
+        if copied { notify(tr("已复制所选文字")) }
+        return copied
     }
     func editInEditor() {
         let scale = panel?.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
@@ -685,6 +755,8 @@ final class PinnedImage: ObservableObject {
     }
     func close() {
         guard panel != nil || onClose != nil else { return }
+        exitLiveText()
+        liveTextHost = nil
         ocrTask?.cancel()
         ocrTask = nil
         working = false
@@ -751,6 +823,9 @@ private struct PinGestures: NSViewRepresentable {
     final class Surface: NSView {
         weak var pin: PinnedImage?
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            pin?.liveTextActive == true ? nil : super.hitTest(point)
+        }
         override func mouseDown(with event: NSEvent) {
             window?.makeKey()
             if event.clickCount == 2 { pin?.resetZoom() }
@@ -767,6 +842,45 @@ private struct PinGestures: NSViewRepresentable {
     }
     func makeNSView(context: Context) -> Surface { Surface() }
     func updateNSView(_ view: Surface, context: Context) { view.pin = pin }
+}
+
+private struct PinLiveTextHost: NSViewRepresentable {
+    @ObservedObject var pin: PinnedImage
+
+    final class Surface: NSView {
+        weak var pin: PinnedImage?
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            pin?.liveTextActive == true ? super.hitTest(point) : nil
+        }
+        override func layout() {
+            super.layout()
+            pin?.liveTextHost = self
+            pin?.attachLiveTextIfPossible()
+        }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                if pin?.liveTextHost === self { pin?.liveTextHost = nil }
+            } else {
+                pin?.liveTextHost = self
+                pin?.attachLiveTextIfPossible()
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Surface {
+        let view = Surface()
+        view.pin = pin
+        pin.liveTextHost = view
+        return view
+    }
+
+    func updateNSView(_ view: Surface, context: Context) {
+        view.pin = pin
+        pin.liveTextHost = view
+        pin.attachLiveTextIfPossible()
+    }
 }
 
 struct PinView: View {
@@ -787,6 +901,7 @@ struct PinView: View {
                     .allowsHitTesting(false)
             )
             .overlay { PinGestures(pin: pin) }
+            .overlay { PinLiveTextHost(pin: pin) }
             .contextMenu { pinMenu }
             .overlay(alignment: .top) {
                 if !pin.notice.isEmpty {
@@ -811,6 +926,7 @@ struct PinView: View {
         Button(tr("复制文件路径　⌥⌘C")) { pin.copyFilePath() }
         Button(tr("保存　⌘S")) { pin.saveImage() }
         Button(tr("OCR 识别文字")) { pin.ocrText() }
+        Button(pin.liveTextActive ? tr("退出划词取字") : tr("划词取字")) { pin.toggleLiveText() }
         Toggle(tr("代码模式"), isOn: $settings.ocrCodeMode)
         Button(tr("在编辑器中标注")) { pin.editInEditor() }
         Divider()
@@ -844,6 +960,7 @@ struct PinBar: View {
         button(.copy, tr("复制　⌘C")) { pin.copyImage() }
         button(.save, tr("保存　⌘S")) { pin.saveImage() }
         button(.ocr, tr("OCR 识别文字")) { pin.ocrText() }
+        button("character.cursor.ibeam", pin.liveTextActive ? tr("退出划词取字") : tr("划词取字")) { pin.toggleLiveText() }
         button(.edit, tr("在编辑器中标注")) { pin.editInEditor() }
     }
     @ViewBuilder private var zoom: some View {

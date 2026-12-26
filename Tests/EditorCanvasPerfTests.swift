@@ -77,8 +77,10 @@ struct EditorCanvasPerfTests {
         #expect(Artwork.mosaicCacheCountLimit >= 128)
         let fourK = 3840 * 2160 * 4
         let fiveK = 5120 * 2880 * 4
-        #expect(min(256 * 1024 * 1024, max(32 * 1024 * 1024, fourK)) == 32 * 1024 * 1024)
-        #expect(min(256 * 1024 * 1024, max(32 * 1024 * 1024, fiveK)) == fiveK)
+        let fourKBudget = min(256 * 1024 * 1024, max(32 * 1024 * 1024, fourK))
+        let fiveKBudget = min(256 * 1024 * 1024, max(32 * 1024 * 1024, fiveK))
+        #expect(fourKBudget == 32 * 1024 * 1024)
+        #expect(fiveKBudget == fiveK)
         #expect(fourK > 4 * 1024 * 1024 && fiveK > fourK)
     }
 

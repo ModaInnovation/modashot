@@ -11,6 +11,7 @@ extension NSToolbarItem.Identifier {
     static let gif = Self("gif")
     static let movie = Self("movie")
     static let scanText = Self("scanText")
+    static let liveText = Self("liveText")
     static let pinImage = Self("pinImage")
     static let photoTools = Self("photoTools")
     static let recent = Self("recent")
@@ -53,7 +54,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         if editor != nil {
             return [
                 .newCapture, .flexibleSpace, .annotationTools, .flexibleSpace,
-                .scanText, .pinImage, .photoTools, .recent, .space,
+                .scanText, .liveText, .pinImage, .photoTools, .recent, .space,
                 .copyImage, .saveImage,
             ]
         }
@@ -110,6 +111,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         case .gif: set("GIF")
         case .movie: set(tr("录视频"), Mode.video.symbol)
         case .scanText: set(tr("识别文字"), "text.viewfinder", help: tr("识别并复制文字"))
+        case .liveText: set(tr("划词取字"), "character.cursor.ibeam", help: tr("划词取字　Esc 退出"))
         case .pinImage: set(tr("置顶图片"), "pin", help: tr("置顶图片"))
         case .photoTools: set(tr("更多工具"), "ellipsis.circle")
         case .recent: set(tr("最近捕捉与打开图片"), "clock.arrow.circlepath")
@@ -149,6 +151,11 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         if let editor, [.copyImage, .saveImage, .scanText, .pinImage].contains(id) {
             editor.$busy.sink { [weak item] busy in item?.isEnabled = !busy }.store(in: &toolbarUpdates)
         }
+        if let editor, id == .liveText {
+            editor.$liveTextActive.sink { [weak item] active in
+                item?.toolTip = active ? tr("退出划词取字　Esc") : tr("划词取字　Esc 退出")
+            }.store(in: &toolbarUpdates)
+        }
         if let clip, id == .exportClip {
             clip.$duration.combineLatest(clip.$progress).map { $0 > 0 && $1 == nil }.removeDuplicates()
                 .sink { [weak item] ready in item?.isEnabled = ready }.store(in: &toolbarUpdates)
@@ -162,6 +169,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         case .gif: Studio.shared.begin(.gif)
         case .movie: Studio.shared.begin(.video)
         case .scanText: editor?.scan(redact: false)
+        case .liveText: editor?.toggleLiveText()
         case .pinImage: editor?.pin()
         case .copyImage: editor?.copyImage()
         case .saveImage: editor?.save()
@@ -216,6 +224,9 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             }
             codeItem.state = studio.settings.ocrCodeMode ? .on : .off
             menu.addItem(codeItem)
+            let liveItem = MenuAction(tr("划词取字"), "character.cursor.ibeam") { editor.toggleLiveText() }
+            liveItem.state = editor.liveTextActive ? .on : .off
+            menu.addItem(liveItem)
             let secretItem = MenuAction(tr("自动遮挡密钥"), "lock.shield") { editor.scanSecrets() }
             secretItem.isEnabled = !editor.busy
             menu.addItem(secretItem)
