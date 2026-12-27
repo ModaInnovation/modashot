@@ -286,7 +286,7 @@ final class FeedbackWindow: NSWindow {
         title = tr("反馈与问题报告")
         backgroundColor = NSColor(ModaTheme.canvas)
         isReleasedWhenClosed = false
-        minSize = NSSize(width: 560, height: 480)
+        contentMinSize = NSSize(width: 560, height: 500)
         let view = ModaFeedbackView(
             config: ModaShotDiagnostics.feedbackConfig,
             center: studio.diagnostics,
