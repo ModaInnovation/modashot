@@ -1870,6 +1870,8 @@ extension Studio {
         switch outcome {
         case .capture(let source, let screen):
             capture(picker.mode, source: source, screen: screen, delay: picker.delay, shot: picker.shot)
+        case .dragged(let source, let screen, let image):
+            capture(.shot, source: source, screen: screen, delay: 0, shot: picker.shot, draggedImage: image)
         case .batch(let regions):
             restoreWindows(restoreFocus: true)
             deliverRegions(regions)
@@ -2166,7 +2168,8 @@ extension Studio {
     }
 
     private func capture(
-        _ mode: Mode, source: CaptureSource, screen: NSScreen, delay: Int, shot: ShotOptions, resuming: ScrollCapture? = nil
+        _ mode: Mode, source: CaptureSource, screen: NSScreen, delay: Int, shot: ShotOptions,
+        resuming: ScrollCapture? = nil, draggedImage: CGImage? = nil
     ) {
         loading = Task {
             var scrolling = resuming
@@ -2186,7 +2189,7 @@ extension Studio {
                 try Task.checkCancellation()
                 if mode.isMovie || shot.scroll != nil { hideOwnWindowsForLiveCapture() }
                 let ownPID = ProcessInfo.processInfo.processIdentifier
-                if let targetPID = Self.activationTargetPID(
+                if draggedImage == nil, let targetPID = Self.activationTargetPID(
                     targetPID: shot.targetPID, previousPID: previousApp?.processIdentifier,
                     ownPID: ownPID, preferTarget: shot.scroll != nil || mode.isMovie),
                     let targetApp = NSRunningApplication(processIdentifier: targetPID),
@@ -2197,7 +2200,9 @@ extension Studio {
                 if mode == .shot {
                     let image: CGImage
                     var shot = shot
-                    if let axis = shot.scroll, source.region != nil {
+                    if let draggedImage {
+                        image = draggedImage
+                    } else if let axis = shot.scroll, source.region != nil {
                         shot.action = shot.action.landingInPreview
                         let session = scrolling ?? ScrollCapture(axis)
                         scrolling = session

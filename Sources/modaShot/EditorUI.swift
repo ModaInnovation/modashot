@@ -45,7 +45,7 @@ private struct MosaicIcon: View {
 }
 
 enum ActionGlyph: CaseIterable, Equatable {
-    case copy, save, ocr, pin, edit, check
+    case copy, save, dragImage, ocr, pin, edit, check
     case close, pen, arrow, rect, text, mosaic, scrollCapture, more, chevronUp, chevronDown
 
     func path(in rect: CGRect) -> Path {
@@ -58,6 +58,27 @@ enum ActionGlyph: CaseIterable, Equatable {
 
         var path = Path()
         switch self {
+        case .dragImage:
+            // 图片右下角叠加伸出边框的鼠标指针。
+            path.move(to: pt(9, 17))
+            path.addLine(to: pt(6, 17))
+            path.addQuadCurve(to: pt(4, 15), control: pt(4, 17))
+            path.addLine(to: pt(4, 6))
+            path.addQuadCurve(to: pt(6, 4), control: pt(4, 4))
+            path.addLine(to: pt(16, 4))
+            path.addQuadCurve(to: pt(18, 6), control: pt(18, 4))
+            path.addLine(to: pt(18, 9))
+            path.move(to: pt(4, 13.5))
+            path.addLine(to: pt(8.5, 9))
+            path.addLine(to: pt(10, 10.5))
+            path.move(to: pt(11.5, 11.5))
+            path.addLine(to: pt(20, 14.5))
+            path.addLine(to: pt(16, 16))
+            path.addLine(to: pt(14.5, 20))
+            path.closeSubpath()
+            path.move(to: pt(16, 16))
+            path.addLine(to: pt(20, 20))
+
         case .copy:
             let front = CGRect(
                 x: rect.minX + 8.5 * sx,
@@ -380,17 +401,9 @@ struct EditorDragHandle: View {
     @ObservedObject var model: EditorModel
 
     var body: some View {
-        let handle = ToolButton(
-            symbol: "circle.grid.3x3.fill", title: tr("拖出图片，或点按复制为文件"), size: 13, buttonSize: 28
-        ) { model.copyImage(as: .file) }
-        if model.busy || model.cropping != nil {
-            handle.disabled(true)
-        } else {
-            handle.pointerStyle(.grabIdle)
-                .onDrag { model.dragProvider() } preview: {
-                    Image(nsImage: NSWorkspace.shared.icon(for: .png)).resizable().frame(width: 40, height: 40)
-                }
-        }
+        ScreenshotDragButton(origin: .editor(model))
+            .frame(width: 28, height: 28)
+            .disabled(model.busy || model.cropping != nil)
     }
 }
 

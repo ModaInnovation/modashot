@@ -684,6 +684,7 @@ final class SelectionSession: ObservableObject {
     private enum PendingAction {
         case confirm(ScreenshotAction?, SelectionCommand?, Bool?)
         case collect(finish: Bool)
+        case drag((ScreenshotDrag) throws -> Void)
     }
     private var pendingAction: PendingAction?
     private func enqueue(_ action: PendingAction) {
@@ -705,6 +706,8 @@ final class SelectionSession: ObservableObject {
             if finish { finishBatch() }
         case let .confirm(destination, command, shadow):
             confirm(action: destination, command: command, windowShadow: shadow)
+        case .drag(let begin):
+            dragSelection(begin)
         }
     }
     fileprivate func selectionChanged(in view: SelectionView) {
@@ -746,6 +749,7 @@ final class SelectionSession: ObservableObject {
     var clickedWindow: SCWindow?
     enum Outcome {
         case capture(CaptureSource, NSScreen)
+        case dragged(CaptureSource, NSScreen, CGImage)
         case batch([FrozenRegion])
         case dismissed(NSScreen?)
         case failed(Error)
@@ -1497,6 +1501,72 @@ final class SelectionSession: ObservableObject {
         )
     }
 
+    private func displaySource(for view: SelectionView, display: SCDisplay) -> CaptureSource {
+        let filter = displayFilter(display)
+        let box = scope == .area ? view.selection.integral.intersection(view.bounds) : nil
+        var globalRect: CGRect?
+        if let box {
+            let point = box.offsetBy(dx: display.frame.minX, dy: display.frame.minY).center
+            // 单击选中的窗口可能被其他窗口挡住一部分，不能再按位置猜。
+            let target = externalWindow(in: box, on: display, preferring: clickedWindow)
+            let owner = clickedWindow != nil || shot.scroll != nil ? target : window(at: point)
+            if clickedWindow != nil { clickedWindow = target }
+            shot.targetPID = target?.owningApplication?.processID
+            shot.sourceApp = (owner ?? target)?.owningApplication?.applicationName
+            if let inlineEditor {
+                inlineEditor.canvas?.finishEditing()
+                shot.annotations = inlineEditor.annotations(in: box)
+            }
+            if let window = view.window {
+                globalRect = window.convertToScreen(view.convert(box, to: nil))
+            } else {
+                globalRect = CGRect(
+                    x: view.screen.frame.minX + box.minX,
+                    y: view.screen.frame.maxY - box.maxY,
+                    width: box.width,
+                    height: box.height
+                )
+            }
+        }
+        return CaptureSource(filter: filter, region: box, frozen: frame(for: display),
+            screenRect: globalRect, displayID: display.displayID)
+    }
+
+    var canDragSelection: Bool {
+        reviewing && !multiArea && !shot.isPrivate && quickCommand == nil && !closed && !suspended
+    }
+
+    func dragSelection(_ begin: @escaping (ScreenshotDrag) throws -> Void) {
+        guard canDragSelection, let view = active, let display = captureDisplay(for: view) else { return }
+        if freezeCapturePending && frame(for: display) == nil {
+            enqueue(.drag(begin))
+            return
+        }
+        let source = displaySource(for: view, display: display)
+        guard let box = source.region, box.width >= 4, box.height >= 4 else { return }
+        func deliver(_ image: CGImage) throws {
+            guard canDragSelection, view === active, box == view.selection.integral.intersection(view.bounds) else { return }
+            var artwork = Artwork(image)
+            if let annotations = shot.annotations { artwork.edits = annotations }
+            let scale = settings.output.saveAtOne ? source.screenshotScale : 1
+            try begin(ScreenshotDrag(artwork: artwork, name: settings.fileName(tr("截屏")),
+                scale: scale, directory: Studio.shared.sessionURL))
+            // 起拖即按复制交付同一帧。拖放取消也不重新显示选区或触发默认的保存、编辑、浮窗。
+            shot.action = .clipboard
+            finish(.dragged(source, view.screen, image))
+        }
+        if let frozen = source.frozen {
+            // 在当前鼠标事件内发起拖动，避免快速拖出时错过松手。
+            do { try deliver(frozen.cropped(to: box)) } catch { fail(error) }
+        } else {
+            Task {
+                do {
+                    try await deliver(source.screenshot(includeCursor: shot.includeCursor))
+                } catch { fail(error) }
+            }
+        }
+    }
+
     func confirm(action: ScreenshotAction? = nil, command: SelectionCommand? = nil, windowShadow: Bool? = nil) {
         let allowsOverride = (reviewing && !shot.isPrivate) || canQuickWindowAction
         guard let view = active, !closed, !suspended,
@@ -1556,40 +1626,13 @@ final class SelectionSession: ObservableObject {
                 NSSound.beep()
                 return
             }
-            let filter = displayFilter(display)
-            let box = scope == .area ? view.selection.integral.intersection(view.bounds) : nil
-            var globalRect: CGRect?
-            if let box {
-                let point = box.offsetBy(dx: display.frame.minX, dy: display.frame.minY).center
-                // 单击选中的窗口可能被其他窗口挡住一部分，不能再按位置猜。
-                let target = externalWindow(in: box, on: display, preferring: clickedWindow)
-                let owner = clickedWindow != nil || shot.scroll != nil ? target : window(at: point)
-                if clickedWindow != nil { clickedWindow = target }
-                shot.targetPID = target?.owningApplication?.processID
-                shot.sourceApp = (owner ?? target)?.owningApplication?.applicationName
-                if let inlineEditor {
-                    inlineEditor.canvas?.finishEditing()
-                    shot.annotations = inlineEditor.annotations(in: box)
-                }
-                if let window = view.window {
-                    globalRect = window.convertToScreen(view.convert(box, to: nil))
-                } else {
-                    globalRect = CGRect(
-                        x: view.screen.frame.minX + box.minX,
-                        y: view.screen.frame.maxY - box.maxY,
-                        width: box.width,
-                        height: box.height
-                    )
-                }
-            }
+            let source = displaySource(for: view, display: display)
             if let action { shot.action = action }
             if !shot.isPrivate && action == nil && mode == .shot && shot.scroll == nil {
                 shot.command = command ?? quickCommand
                 if shot.command == .privacy { shot.isPrivate = true }
             }
-            let frozen = frame(for: display)
             finishDisplayFreeze(keeping: [display.displayID])
-            let source = CaptureSource(filter: filter, region: box, frozen: frozen, screenRect: globalRect, displayID: display.displayID)
             finish(.capture(source, view.screen))
         }
     }
@@ -2464,6 +2507,10 @@ struct CaptureBar: View {
                 ) { session.confirm(command: .pin) }
                 overflowMenu
                 CaptureBarDivider()
+                if session.canDragSelection {
+                    ScreenshotDragButton(origin: .selection(session))
+                        .frame(width: 26, height: 26)
+                }
                 if trailing.showSaveIcon {
                     CaptureBarIconButton(symbol: "", glyph: .save, title: tr("保存图片　⌘S")) {
                         session.confirm(action: .file)
