@@ -1468,7 +1468,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                 let asset = try await clip.asset()
                 let duration = try await asset.load(.duration)
                 guard duration.isNumeric, duration.seconds > 0 else { return }
-                try await MediaExport.export(clip, from: 0, to: duration.seconds, url: target) { _ in }
+                try await MediaExport.export(clip, from: 0, to: duration.seconds, url: target, diagnostics: diagnostics) { _ in }
                 markExported(clip)
                 if let screen { showScanNotice(tr("已保存 %@", target.lastPathComponent), on: screen) }
             } catch {
@@ -1541,7 +1541,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if privacy?.exporting == true || recordings.recovering { return .terminateCancel }
         if recorder != nil {
-            recorder?.stop()
+            recorder?.stop(reason: .quit)
             return .terminateCancel
         }
         if writingFiles {
@@ -1699,7 +1699,7 @@ extension Studio {
         if selection != nil || loading != nil || countdown != nil {
             convergeActiveSelection()
         }
-        recorder?.stop()
+        recorder?.stop(reason: .sleep)
         discarded.clear()
         recall.clear()
         displayCache.clear()
@@ -1743,7 +1743,7 @@ extension Studio {
             convergeActiveScroll()
         }
         if let rec = recorder, let recDisplay = rec.targetDisplayID, disconnected.contains(recDisplay) {
-            rec.stop()
+            rec.stop(reason: .displayRemoved)
         }
         _ = convergeOrphanPins(activeScreens: screens)
         discarded.clear()
@@ -2221,7 +2221,8 @@ extension Studio {
                     let name = settings.fileName(mode == .gif ? tr("动图") : tr("录屏"))
                     let folder = try recordings.create(name: name, mode: mode, fps: options.fps)
                     let rec = Recorder(
-                        mode, source: source, options: options, screen: screen, directory: folder, name: name
+                        mode, source: source, options: options, screen: screen, directory: folder, name: name,
+                        diagnostics: diagnostics
                     ) { [weak studio = self] clip, error in
                         guard let studio else { return }
                         let cancelled = studio.recorder?.cancelled ?? false
@@ -2314,7 +2315,7 @@ extension Studio {
     }
 }
 
-private extension Mode {
+extension Mode {
     var diagnosticKey: String {
         switch self {
         case .shot: "shot"

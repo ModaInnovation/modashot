@@ -5,12 +5,157 @@ import CoreImage
 import CoreVideo
 import Foundation
 import ImageIO
+import ModaDiagnostics
 import Testing
 import UniformTypeIdentifiers
 @testable import modaShot
 
 @Suite("PR4 throughput and memory", .serialized)
 struct PR4ThroughputMemoryTests {
+    private let colors = [
+        CGColor(red: 1, green: 0, blue: 0, alpha: 1), CGColor(red: 0, green: 1, blue: 0, alpha: 1),
+        CGColor(red: 0, green: 0, blue: 1, alpha: 1),
+    ]
+
+    @Test("持续变化的窗口录成 GIF 后，结尾仍能看到后半段的画面")
+    @MainActor func gifRecordingKeepsLateFrames() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        _ = NSApplication.shared
+        let panel = NSPanel(
+            contentRect: NSRect(x: 40, y: 50, width: 320, height: 160),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.ignoresMouseEvents = true
+        panel.backgroundColor = .black
+        panel.orderBack(nil)
+        defer { panel.close() }
+        _ = try await WindowFixtureSnapshot([panel])
+        let source = try await Smoke.ownSource(panel)
+        var options = RecordingOptions(.gif, defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        options.cursor = false
+        let segment = CaptureSegment(directory: folder)
+        try await segment.begin(source: source, options: options)
+        // 前半段持续变暗、变亮，超过编码器的初始缓冲后再切到白色。
+        for step in 0..<14 {
+            panel.backgroundColor = NSColor(srgbRed: CGFloat(step % 2) * 0.3, green: 0, blue: 0, alpha: 1)
+            panel.display()
+            try await Task.sleep(for: .milliseconds(90))
+        }
+        panel.backgroundColor = .white
+        panel.display()
+        try await Task.sleep(for: .milliseconds(600))
+        let movie = try await segment.end()
+
+        let clip = Clip(files: [movie], mode: .gif, fps: options.fps, name: "连续录制")
+        let file = folder.appendingPathComponent("recording.gif")
+        let info = try await CaptureSegment.VideoInfo(url: movie)
+        #expect(try #require(info.frames) > 4)
+        let lastFrame = try #require(info.lastFrame)
+        #expect(lastFrame.seconds > 1 && lastFrame <= info.duration)
+        try await MediaExport.export(clip, from: 0, to: info.duration.seconds, url: file) { _ in }
+        let gif = try #require(CGImageSourceCreateWithURL(file as CFURL, nil))
+        let count = CGImageSourceGetCount(gif)
+        try #require(count > 1)
+        func green(_ index: Int) throws -> CGFloat {
+            let frame = try #require(CGImageSourceCreateImageAtIndex(gif, index, nil))
+            let bitmap = NSBitmapImageRep(cgImage: frame)
+            let color = try #require(bitmap.colorAt(x: frame.width / 4, y: frame.height / 2)?.usingColorSpace(.sRGB))
+            return color.greenComponent
+        }
+        #expect(try green(0) < 0.25)
+        #expect(try green(count - 1) > 0.75)
+    }
+
+    @Test("取帧容忍轻微迟到，已到达的新画面优先，裁剪范围外的帧不能提前出现")
+    func gifTimingJitterAndTrim() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let size = CGSize(width: 96, height: 64)
+        let jitter = folder.appendingPathComponent("jitter.mp4")
+        // 每帧 50 个刻度，奇数帧迟到 2 个刻度（3.33 毫秒）。
+        let ticks = (0..<48).map { $0 * 50 + ($0 % 2) * 2 }
+        try await writeSampleMovie(to: jitter, fps: 600, frames: 2400, size: size, ticks: ticks, colors: colors)
+        let timing = try await CaptureSegment.VideoInfo(url: jitter)
+        #expect(timing.frames == 48)
+        #expect(timing.lastFrame == CMTime(value: 2352, timescale: 600))
+        let clip = Clip(files: [jitter], mode: .gif, fps: 12, name: "抖动")
+        let url = folder.appendingPathComponent("jitter.gif")
+        for mode in [MediaExport.GIFPaletteMode.automatic, .local] {
+            try await MediaExport.$gifPaletteMode.withValue(mode) {
+                try await MediaExport.export(clip, from: 0, to: 4, url: url) { _ in }
+            }
+            #expect(try gifChannels(url) == (0..<48).map { $0 % 3 })
+        }
+
+        // 第 2、3 帧分处半帧边界两侧。直接把取帧上限放宽半帧会吞掉第 2 帧。
+        let drift = folder.appendingPathComponent("drift.mp4")
+        try await writeSampleMovie(to: drift, fps: 600, frames: 350, size: size,
+            ticks: [0, 76, 124, 176, 224, 276], colors: colors)
+        let shifted = Clip(files: [drift], mode: .gif, fps: 12, name: "时移")
+        try await MediaExport.export(shifted, from: 0, to: 1, url: url) { _ in }
+        #expect(try gifChannels(url) == [0, 0, 1, 2, 0, 1, 2])
+
+        // 各帧只多走几个刻度，累计偏移超过半帧时仍应逐帧可见。
+        let slow = folder.appendingPathComponent("slow.mp4")
+        try await writeSampleMovie(to: slow, fps: 600, frames: 500, size: size,
+            ticks: (0..<10).map { $0 * 54 }, colors: colors)
+        let continuous = Clip(files: [slow], mode: .gif, fps: 12, name: "连续变化")
+        try await MediaExport.export(continuous, from: 0, to: 1, url: url) { _ in }
+        #expect(try gifChannels(url) == (0..<10).map { $0 % 3 })
+
+        // 从静止段中间开始裁剪，保留恢复运动后的帧，并在下一个片段前精确截止。
+        let sparse = folder.appendingPathComponent("sparse.mp4")
+        try await writeSampleMovie(to: sparse, fps: 600, frames: 1200, size: size,
+            ticks: [0, 600, 650, 700, 750], colors: colors)
+        let joined = Clip(files: [sparse, jitter], mode: .gif, fps: 12, name: "续录")
+        try await MediaExport.export(joined, from: 0.4, to: 2, url: url) { _ in }
+        let held = Array(repeating: 0, count: 8) + [1, 2, 0] + Array(repeating: 1, count: 8)
+        #expect(try gifChannels(url) == held)
+        try await MediaExport.export(joined, from: 1.75, to: 2.25, url: url) { _ in }
+        #expect(try gifChannels(url) == [1, 1, 1, 0, 1, 2])
+    }
+
+    @Test("自动调色保留采样点之间的短暂动作")
+    func gifTransientColors() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let movie = folder.appendingPathComponent("burst.mp4")
+        let expected = (0..<120).map { (37...45).contains($0) ? 1 + $0 % 2 : 0 }
+        try await writeSampleMovie(to: movie, fps: 12, frames: 120, size: CGSize(width: 96, height: 64),
+            colors: expected.map { colors[$0] })
+        let clip = Clip(files: [movie], mode: .gif, fps: 12, name: "短暂动作", gifMaxEdge: 76)
+        let url = folder.appendingPathComponent("burst.gif")
+        let diagnostics = DiagnosticCenter(directoryURL: folder, appName: "modaShot")
+        try await MediaExport.$gifPaletteMode.withValue(.automatic) {
+            try await MediaExport.export(clip, from: 0, to: 10, url: url, diagnostics: diagnostics) { _ in }
+        }
+        #expect(try gifChannels(url) == expected)
+        #expect(throws: ShotError.self) { try MediaExport.validateGIF(url, expectedFrames: 121) }
+        let entry = try #require(diagnostics.recentEntries(category: "recording").last)
+        #expect(entry.event == "gif_export" && entry.fields["outcome"] == "saved")
+        #expect(entry.fields["frames"] == "120" && entry.fields["decodedFrames"] == "120")
+        #expect(entry.fields["heldFrames"] == "0" && entry.fields["paletteFallbacks"] == "9")
+
+        // 多次缩放仍超限时，只记录一次失败，原文件应完整保留。
+        let saved = try Data(contentsOf: url)
+        await #expect(throws: ShotError.self) {
+            try await MediaExport.export(clip, from: 0, to: 10, url: url, byteLimit: 1, diagnostics: diagnostics) { _ in }
+        }
+        #expect(try Data(contentsOf: url) == saved)
+        let entries = diagnostics.recentEntries(category: "recording")
+        #expect(entries.count == 2 && entries.last?.fields["outcome"] == "failed")
+        #expect(entries.last?.fields["frames"] == "0")
+        let log = await diagnostics.recentLogsAsync()
+        #expect(log.contains("gif_export") && !log.contains(clip.name) && !log.contains("burst"))
+    }
+
     @Test("12 fps GIF export stays decodable and records palette comparison")
     func gifExportValidatesAndComparesPaletteModes() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -64,10 +209,6 @@ struct PR4ThroughputMemoryTests {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let colors = [
-            CGColor(red: 1, green: 0, blue: 0, alpha: 1), CGColor(red: 0, green: 1, blue: 0, alpha: 1),
-            CGColor(red: 0, green: 0, blue: 1, alpha: 1),
-        ]
         // 时间以输出帧为单位。步长 3 时第 1、2 帧先后到达，第 3 帧必须采到蓝色。
         for (count, ticks, step) in [(10, Array(0..<10), 1), (20, [0, 5, 10, 15], 2), (30, [0, 1, 2, 7, 24, 28], 3)] {
             let url = folder.appendingPathComponent("\(count).mp4")
@@ -293,6 +434,14 @@ private func gifFrameCount(_ url: URL) throws -> Int {
     }
     #expect(CGImageSourceCreateImageAtIndex(source, 0, nil) != nil)
     return CGImageSourceGetCount(source)
+}
+
+private func gifChannels(_ url: URL) throws -> [Int] {
+    let source = try #require(CGImageSourceCreateWithURL(url as CFURL, nil))
+    return try (0..<CGImageSourceGetCount(source)).map { index in
+        let frame = try #require(CGImageSourceCreateImageAtIndex(source, index, nil))
+        return try primaryChannel(frame)
+    }
 }
 
 private func primaryChannel(_ image: CGImage) throws -> Int {
