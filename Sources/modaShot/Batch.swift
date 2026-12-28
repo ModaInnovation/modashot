@@ -1,6 +1,7 @@
 import AppKit
 import ModaDesign
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct FrozenRegion {
     static let limit = 6
@@ -53,7 +54,7 @@ struct FrozenRegion {
                 let rendered = try await Task.detached(priority: .userInitiated) {
                     var art = Artwork(try Artwork.load(rawFile))
                     art.edits = edits
-                    return try ImageActions.transferFile(art, name: item.name, in: directory, scale: 1)
+                    return try ImageActions.transferFile(art, name: item.name, in: directory, type: .png, scale: 1)
                 }.value
                 paths.append(rendered.path)
             } else {
@@ -106,11 +107,19 @@ struct BatchImage: Identifiable {
     let id: UUID
     // 仅展示或拼接时，窗口关闭就可以释放中间文件。拖出或复制的文件保留至退出。
     final class Transfer {
+        let losslessURL: URL
         let url: URL
         var handedOff = false
-        init(_ url: URL) { self.url = url }
+        init(_ png: URL, type: UTType = .png) {
+            losslessURL = png
+            url = type == .png ? png : png.deletingPathExtension().appendingPathExtension(for: type)
+        }
         deinit {
-            if !handedOff { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+            if !handedOff {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            } else if losslessURL != url {
+                try? FileManager.default.removeItem(at: losslessURL)
+            }
         }
     }
     let transfer: Transfer
@@ -119,40 +128,47 @@ struct BatchImage: Identifiable {
     let size: CGSize
     var selected: Bool
 
-    static func prepare(id: UUID, art: Artwork, name: String, scale: CGFloat, folder: URL, selected: Bool) throws -> Self {
-        let file = try ImageActions.transferFile(art, name: name, in: folder, scale: scale)
+    static func prepare(id: UUID, art: Artwork, name: String, scale: CGFloat, folder: URL, selected: Bool,
+        type: UTType = .png) throws -> Self {
+        let file = try ImageActions.transferFile(art, name: name, in: folder, type: .png, scale: scale)
         let size = art.edits.output.size
         return try prepare(id: id, file: file, size: CGSize(width: max(1, (size.width / scale).rounded()),
-            height: max(1, (size.height / scale).rounded())), selected: selected)
+            height: max(1, (size.height / scale).rounded())), selected: selected, type: type)
     }
 
-    @MainActor static func prepare(_ entry: Recent, oneX: Bool, folder: URL, selected: Bool) async throws -> Self {
+    @MainActor static func prepare(_ entry: Recent, oneX: Bool, folder: URL, selected: Bool,
+        type: UTType = .png) async throws -> Self {
         guard let photo = entry.screenshot else { throw ShotError(tr("没有可用的截图。")) }
         let scale = oneX ? entry.scale : 1
         let id = entry.id, name = entry.name
         let size = photo.originalSize
         if scale == 1 && photo.archived && photo.edits == Edits(crop: CGRect(origin: .zero, size: size)) {
-            // 未修改的 PNG 直接复制到交付目录，避免整图解码后再次压缩。交付文件可由接收方修改。
+            // 复用归档的无损成图，交付副本与原图隔离。
             let source = photo.file
             return try await Task.detached {
-                let file = try ImageActions.transferFile(name: name, in: folder) { url in
+                let file = try ImageActions.transferFile(name: name, in: folder, type: .png) { url in
                     try FileManager.default.copyItem(at: source, to: url)
                 }
-                return try prepare(id: id, file: file, size: size, selected: selected)
+                return try prepare(id: id, file: file, size: size, selected: selected, type: type)
             }.value
         }
         let art = try await photo.artwork()
         return try await Task.detached {
-            try prepare(id: id, art: art, name: name, scale: scale, folder: folder, selected: selected)
+            try prepare(id: id, art: art, name: name, scale: scale, folder: folder, selected: selected, type: type)
         }.value
     }
 
-    private static func prepare(id: UUID, file: URL, size: CGSize, selected: Bool) throws -> Self {
-        let transfer = Transfer(file)
+    private static func prepare(id: UUID, file: URL, size: CGSize, selected: Bool, type: UTType) throws -> Self {
+        let transfer = Transfer(file, type: type)
         guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
             let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 220,
             ] as CFDictionary) else { throw ShotError(tr("无法生成图片。")) }
+        // 拖出、复制与保存共用预先编码的文件，拼接和对比继续读取无损成图。
+        if type != .png {
+            guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw ShotError(tr("无法生成图片。")) }
+            try Artwork.write(image, to: transfer.url, type: type)
+        }
         return Self(id: id, transfer: transfer, thumbnail: thumb, size: size, selected: selected)
     }
 
@@ -222,7 +238,7 @@ extension BatchImage {
             try Task.checkCancellation()
             let frame = frames[index]
             try autoreleasepool {
-                let part = try Artwork.load(image.url)
+                let part = try Artwork.load(image.transfer.losslessURL)
                 g.drawUpright(part, in: frame)
             }
             if options.numbered {
@@ -253,7 +269,7 @@ extension Studio {
         finishOpenEdits()
         let selected = group != nil ? Set(entries.map(\.id)) : Set(previews.map { $0.entry.id }).intersection(entries.map(\.id))
         let view = BatchView(entries: entries, selectedIDs: selected.isEmpty ? [latest.id] : selected,
-            oneX: settings.output.saveAtOne, directory: sessionURL)
+            type: settings.format.type, oneX: settings.output.saveAtOne, directory: sessionURL)
         let window = NSWindow(contentViewController: NSHostingController(rootView: view.appLocale()))
         window.styleMask = [.titled, .closable]
         window.title = tr("批量处理截图…").replacingOccurrences(of: "…", with: "")
@@ -268,6 +284,7 @@ extension Studio {
 private struct BatchView: View {
     let entries: [Recent]
     let selectedIDs: Set<UUID>
+    let type: UTType
     let oneX: Bool
     let directory: URL
     @ViewState private var images: [BatchImage] = []
@@ -286,7 +303,7 @@ private struct BatchView: View {
                 else if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
                 if selected.count == 2 {
                     Button(tr("双图对比"), systemImage: "rectangle.split.2x1") {
-                        Studio.shared.compare(selected.map(\.url), retaining: selected)
+                        Studio.shared.compare(selected.map(\.transfer.losslessURL), retaining: selected)
                     }
                 }
                 Button(tr("全选")) { for i in images.indices { images[i].selected = true } }
@@ -348,7 +365,7 @@ private struct BatchView: View {
                     for entry in entries {
                         try Task.checkCancellation()
                         let item = try await BatchImage.prepare(entry, oneX: oneX, folder: directory,
-                            selected: selectedIDs.contains(entry.id))
+                            selected: selectedIDs.contains(entry.id), type: type)
                         try Task.checkCancellation()
                         images.append(item)
                     }

@@ -320,7 +320,7 @@ final class PrivacyReview: ObservableObject {
                         let name = settings.fileName(tr("隐私截图"))
                         let directory = transferDirectory
                         output = try await Task.detached(priority: .userInitiated) {
-                            try ImageActions.transferFile(name: name, in: directory) { try data.write(to: $0) }
+                            try ImageActions.transferFile(name: name, in: directory, type: .png) { try data.write(to: $0) }
                         }.value
                     }
                     do {

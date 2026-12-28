@@ -461,18 +461,151 @@ struct P0ScrollColorDPITests {
         }
     }
 
-    private func draggedFileURL(_ provider: NSItemProvider) async throws -> URL {
+    private func draggedData(_ provider: NSItemProvider, type: UTType) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    continuation.resume(returning: url)
-                } else {
-                    continuation.resume(throwing: ShotError("Missing fileURL data"))
-                }
+            provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, error in
+                if let data { continuation.resume(returning: data) }
+                else { continuation.resume(throwing: error ?? ShotError("Missing \(type.identifier) data")) }
             }
         }
+    }
+
+    private func draggedFileURL(_ provider: NSItemProvider) async throws -> URL {
+        let bytes = try await draggedData(provider, type: .fileURL)
+        return try #require(URL(dataRepresentation: bytes, relativeTo: nil))
+    }
+
+    private func checkImage(_ url: URL, type: UTType, width: Int, height: Int) throws {
+        #expect(url.pathExtension == type.preferredFilenameExtension)
+        let source = try #require(CGImageSourceCreateWithURL(url as CFURL, nil))
+        #expect(CGImageSourceGetType(source) as String? == type.identifier)
+        let decoded = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        #expect(decoded.width == width && decoded.height == height)
+    }
+
+    @Test("Editor and preview drags offer the selected file type and matching bytes", arguments: ScreenshotFormat.allCases)
+    @MainActor func dragOutputFormat(_ format: ScreenshotFormat) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suite = "modaShot.drag.format.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        settings.format = format
+        settings.output.saveAtOne = true
+        let image = try makeP3Image(width: 320, height: 200, rgba: (1, 0, 0, 1))
+        let type = format.type
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let photo = PhotoEntry(name: "A/B", source: image, url: directory.appendingPathComponent("source.png"), capture: true)
+        try Artwork.write(image, to: photo.file)
+        photo.scale = 2
+        let card = PreviewCard(Recent(media: .image(photo)), image: image, settings: settings)
+        #expect(!card.holdsFullRaster)
+        let provider = card.dragProvider(in: directory)
+        let editor = EditorModel(Artwork(image), name: photo.name, settings: settings) { _ in }
+        editor.sourceScale = 2
+        editor.format = type
+        settings.format = format == .png ? .jpeg : .png
+        let drag = ScreenshotDrag(editor: editor, directory: directory)
+        editor.format = settings.format.type
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let item = drag.pasteboardItem()
+        let imageType = NSPasteboard.PasteboardType(type.identifier)
+        #expect(item.types.contains(imageType))
+        #expect(provider.registeredTypeIdentifiers.contains(type.identifier))
+        if type != .png {
+            #expect(!item.types.contains(.png))
+            #expect(!provider.registeredTypeIdentifiers.contains(UTType.png.identifier))
+        }
+        try #require(board.writeObjects([item]))
+        let imageBytes = try #require(board.data(forType: imageType))
+        let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        let editorURL = try #require(files?.first)
+        #expect(try Data(contentsOf: editorURL) == imageBytes)
+        let previewURL = try await draggedFileURL(provider)
+        let data = try await draggedData(provider, type: type)
+        #expect(try Data(contentsOf: previewURL) == data)
+        let fileBytes: Data = try await withCheckedThrowingContinuation { continuation in
+            provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, error in
+                guard let url else {
+                    continuation.resume(throwing: error ?? ShotError("Missing image file"))
+                    return
+                }
+                continuation.resume(with: Result { try Data(contentsOf: url) })
+            }
+        }
+        #expect(fileBytes == data)
+        for url in [editorURL, previewURL] {
+            #expect(url.deletingPathExtension().lastPathComponent == "A-B")
+            try checkImage(url, type: type, width: 160, height: 100)
+        }
+    }
+
+    @Test("Batch drag and save use the requested type for archived and scaled captures", arguments: ScreenshotFormat.allCases)
+    @MainActor func batchDragFormat(_ format: ScreenshotFormat) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let image = try makeP3Image(width: 320, height: 200, rgba: (1, 0, 0, 1))
+        let png = folder.appendingPathComponent("original.png")
+        try Artwork.write(image, to: png)
+        let saved = SavedShot(id: UUID(), name: "Batch", date: Date(), size: CGSize(width: 320, height: 200),
+            scale: 2, bytes: try ExportSize.bytes(png))
+        let entry = Recent(media: .image(PhotoEntry(saved: saved, url: png, capture: true)))
+        let full = try await BatchImage.prepare(entry, oneX: false, folder: folder, selected: true, type: format.type)
+        let small = try await BatchImage.prepare(entry, oneX: true, folder: folder, selected: true, type: format.type)
+        let ordered = try BatchImage.orderedFiles([small, full]) as [URL]
+        try #require(ordered.count == 2)
+        #expect(ordered.map { $0.deletingPathExtension().lastPathComponent } == ["1 - Batch", "2 - Batch"])
+        try checkImage(ordered[0], type: format.type, width: 160, height: 100)
+        try checkImage(ordered[1], type: format.type, width: 320, height: 200)
+        try checkImage(full.transfer.losslessURL, type: .png, width: 320, height: 200)
+        let output = try await BatchImage.save([small, full], to: folder)
+        for url in ordered {
+            #expect(try Data(contentsOf: output.appendingPathComponent(url.lastPathComponent)) == Data(contentsOf: url))
+        }
+    }
+
+    @Test("Copy as file respects the editor choice and skips cached PNG bytes for JPEG")
+    @MainActor func copyFileOutputFormat() async throws {
+        let suite = "modaShot.copy.format.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let studio = Studio(defaults: defaults)
+        let board = NSPasteboard.withUniqueName()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: studio.sessionURL)
+            board.releaseGlobally()
+        }
+        studio.settings.format = .jpeg
+        let image = try makeP3Image(width: 320, height: 200, rgba: (1, 0, 0, 1))
+        let photo = PhotoEntry(name: "Copy", source: image, url: studio.sessionURL.appendingPathComponent("source.png"), capture: true)
+        let screen = try #require(NSScreen.main)
+        let action = ScreenshotAction(destination: .stay, copies: true, copyFormat: .file)
+        let delivery = studio.presentScreenshot(Recent(media: .image(photo)), image: image, screen: screen,
+            action: action, pasteboard: board, png: ImageActions.encodePNG(Artwork(image)))
+        let result = try #require(await delivery?.value)
+        try checkImage(result.url, type: .jpeg, width: 320, height: 200)
+
+        let preview = PreviewCard(Recent(media: .image(photo)), image: image, settings: studio.settings)
+        preview.transferDirectory = studio.sessionURL
+        board.clearContents()
+        preview.action(copy: true, pasteboard: board, format: .file)
+        for _ in 0..<100 where preview.working { try await Task.sleep(for: .milliseconds(25)) }
+        let previewFiles = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        try checkImage(#require(previewFiles?.first), type: .jpeg, width: 320, height: 200)
+
+        let editor = EditorModel(Artwork(image), name: photo.name, settings: studio.settings) { _ in }
+        editor.format = .heic
+        board.clearContents()
+        editor.copyImage(as: .file, pasteboard: board)
+        editor.format = .png
+        for _ in 0..<100 where editor.busy { try await Task.sleep(for: .milliseconds(25)) }
+        let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        let copied = try #require(files?.first)
+        defer { try? FileManager.default.removeItem(at: copied.deletingLastPathComponent()) }
+        try checkImage(copied, type: .heic, width: 320, height: 200)
     }
 
     @Test("Editor drags lock the edited PNG and save scale at drag start")
@@ -583,17 +716,7 @@ struct P0ScrollColorDPITests {
         #expect(fromFileRep.colorSpace?.name == CGColorSpace.displayP3)
         #expect(try sampleRGBA(fromFileRep, x: 8, y: 8) == (255, 0, 0, 255))
 
-        let pngData: Data = try await withCheckedThrowingContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let data {
-                    continuation.resume(returning: data)
-                } else {
-                    continuation.resume(throwing: ShotError("Missing PNG data representation"))
-                }
-            }
-        }
+        let pngData = try await draggedData(provider, type: .png)
         let pngSource = try #require(CGImageSourceCreateWithData(pngData as CFData, nil))
         let fromDataRep = try #require(CGImageSourceCreateImageAtIndex(pngSource, 0, nil))
         #expect(fromDataRep.colorSpace?.name == CGColorSpace.displayP3)

@@ -45,17 +45,19 @@ struct ClipboardRequest {
 
 extension ImageActions {
     nonisolated static func transferFile(
-        _ art: Artwork, name: String, in directory: URL, scale: CGFloat, cachedBase: CGImage? = nil
+        _ art: Artwork, name: String, in directory: URL, type: UTType, scale: CGFloat, cachedBase: CGImage? = nil
     ) throws -> URL {
-        try transferFile(name: name, in: directory) { url in
-            try Artwork.write(try art.renderForExport(scale: scale, cachedBase: cachedBase), to: url)
+        try transferFile(name: name, in: directory, type: type) { url in
+            try ExportSize.writeImage(art, to: url, type: type, scale: scale, limit: nil, cachedBase: cachedBase)
         }
     }
 
-    nonisolated static func transferFile(name: String, in directory: URL, write: (URL) throws -> Void) throws -> URL {
+    nonisolated static func transferFile(
+        name: String, in directory: URL, type: UTType, write: (URL) throws -> Void
+    ) throws -> URL {
         let folder = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let filename = CaptureName.sanitized(name, fallback: "modaShot")
-        let url = folder.appendingPathComponent(filename).appendingPathExtension("png")
+        let url = folder.appendingPathComponent(filename).appendingPathExtension(for: type)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         do {
             try write(url)
@@ -68,7 +70,7 @@ extension ImageActions {
 
     @discardableResult
     static func deliver(_ art: Artwork, name: String, format: CopyFormat, scale: CGFloat,
-        request: ClipboardRequest, directory: URL, existingFile: URL? = nil,
+        request: ClipboardRequest, directory: URL, fileType: UTType = .png, existingFile: URL? = nil,
         png: Task<Data, Error>? = nil, cachedBase: CGImage? = nil) async throws -> URL? {
         if format == .image {
             try await copy(art, scale: scale, request: request, png: png, cachedBase: cachedBase)
@@ -76,20 +78,21 @@ extension ImageActions {
         }
         let file: URL
         let created: Bool
-        if let existingFile, FileManager.default.fileExists(atPath: existingFile.path) {
+        if let existingFile, UTType(filenameExtension: existingFile.pathExtension) == fileType,
+            FileManager.default.fileExists(atPath: existingFile.path) {
             file = existingFile
             created = false
-        } else if let png, scale == 1 {
+        } else if fileType == .png, let png, scale == 1 {
             let data = try await png.value
             file = try await Task.detached(priority: .userInitiated) {
-                try transferFile(name: name, in: directory) { url in
+                try transferFile(name: name, in: directory, type: .png) { url in
                     try data.write(to: url, options: .atomic)
                 }
             }.value
             created = true
         } else {
             file = try await Task.detached(priority: .userInitiated) {
-                try transferFile(art, name: name, in: directory, scale: scale, cachedBase: cachedBase)
+                try transferFile(art, name: name, in: directory, type: fileType, scale: scale, cachedBase: cachedBase)
             }.value
             created = true
         }

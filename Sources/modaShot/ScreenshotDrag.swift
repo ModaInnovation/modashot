@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // 缩略图和接收方读取的两种表示都来自起拖时的同一份成图。
 final class ScreenshotDrag: NSObject, NSPasteboardItemDataProvider {
@@ -7,35 +8,36 @@ final class ScreenshotDrag: NSObject, NSPasteboardItemDataProvider {
     let name: String
     let scale: CGFloat
     private let directory: URL
-    private let file = DragFileCache()
+    private let file: DragFileCache
+    private var imageType: NSPasteboard.PasteboardType { .init(file.type.identifier) }
     private let lock = NSLock()
     private var transferError: Error?
     var error: Error? { lock.withLock { transferError } }
 
-    init(artwork: Artwork, name: String, scale: CGFloat, directory: URL) {
+    init(artwork: Artwork, name: String, type: UTType, scale: CGFloat, directory: URL) {
         self.artwork = artwork
         self.name = name
         self.scale = scale
+        self.file = DragFileCache(type: type)
         self.directory = directory
     }
 
     @MainActor convenience init(editor: EditorModel, directory: URL) {
         editor.canvas?.finishEditing()
         let scale = editor.settings?.output.saveAtOne == true ? editor.sourceScale : 1
-        self.init(artwork: editor.artwork, name: editor.name, scale: scale, directory: directory)
+        self.init(artwork: editor.artwork, name: editor.name, type: editor.format, scale: scale, directory: directory)
     }
 
     func pasteboardItem() -> NSPasteboardItem {
         let item = NSPasteboardItem()
-        item.setDataProvider(self, forTypes: [.fileURL, .png])
+        item.setDataProvider(self, forTypes: [.fileURL, imageType])
         return item
     }
 
     func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        guard type == .fileURL || type == imageType else { return }
         do {
-            let url = try file.resolve(in: directory) {
-                try ImageActions.transferFile(artwork, name: name, in: directory, scale: scale)
-            }
+            let url = try file.resolve(name: name, in: directory, scale: scale) { artwork }
             let data = type == .fileURL ? url.dataRepresentation : try Data(contentsOf: url, options: .mappedIfSafe)
             guard item.setData(data, forType: type) else { throw ShotError(tr("无法编码图片。")) }
         } catch {
