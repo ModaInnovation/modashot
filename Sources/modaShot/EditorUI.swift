@@ -376,6 +376,24 @@ private struct FloatingActionStyle: ButtonStyle {
     }
 }
 
+struct EditorDragHandle: View {
+    @ObservedObject var model: EditorModel
+
+    var body: some View {
+        let handle = ToolButton(
+            symbol: "circle.grid.3x3.fill", title: tr("拖出图片，或点按复制为文件"), size: 13, buttonSize: 28
+        ) { model.copyImage(as: .file) }
+        if model.busy || model.cropping != nil {
+            handle.disabled(true)
+        } else {
+            handle.pointerStyle(.grabIdle)
+                .onDrag { model.dragProvider() } preview: {
+                    Image(nsImage: NSWorkspace.shared.icon(for: .png)).resizable().frame(width: 40, height: 40)
+                }
+        }
+    }
+}
+
 struct EditorToolbarTools: View {
     @ObservedObject var model: EditorModel
 

@@ -461,6 +461,64 @@ struct P0ScrollColorDPITests {
         }
     }
 
+    private func draggedFileURL(_ provider: NSItemProvider) async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    continuation.resume(returning: url)
+                } else {
+                    continuation.resume(throwing: ShotError("Missing fileURL data"))
+                }
+            }
+        }
+    }
+
+    @Test("Editor drags lock the edited PNG and save scale at drag start")
+    @MainActor func editorDragSnapshot() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let suite = "modaShot.editor.drag.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        settings.output.saveAtOne = true
+        settings.output.copyAtOne = false
+        let image = try makeP3Image(width: 320, height: 200, rgba: (1, 0, 0, 1))
+        let editor = EditorModel(Artwork(image), name: "A/B", settings: settings) { _ in }
+        editor.sourceScale = 2
+        editor.cropping = CGRect(x: 40, y: 20, width: 240, height: 160)
+        editor.applyCrop()
+        var ink = Ink(.mosaic)
+        ink.redact = .solid
+        editor.put(Mark(tool: .mosaic, a: CGPoint(x: 100, y: 60), b: CGPoint(x: 220, y: 140), ink: ink))
+        let canvas = DrawingView(model: editor)
+        canvas.frame = CGRect(x: 0, y: 0, width: 640, height: 480)
+        editor.choose(.text)
+        canvas.beginText(at: CGPoint(x: 64, y: 32), index: nil)
+        try #require(canvas.editingTextView).string = "Note"
+
+        let first = editor.dragProvider(in: folder)
+        #expect(!canvas.isEditingText && editor.edits.marks.last?.text == "Note")
+        #expect(editor.hasPendingEdits)
+        #expect(first.hasItemConformingToTypeIdentifier(UTType.png.identifier))
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        editor.undo()
+        editor.undo()
+        settings.output.saveAtOne = false
+        let second = editor.dragProvider(in: folder)
+        let firstURL = try await draggedFileURL(first)
+        let secondURL = try await draggedFileURL(second)
+        #expect(firstURL != secondURL && firstURL.lastPathComponent == "A-B.png")
+        let masked = try Artwork.load(firstURL)
+        let unmasked = try Artwork.load(secondURL)
+        #expect(masked.width == 120 && masked.height == 80)
+        #expect(unmasked.width == 240 && unmasked.height == 160)
+        #expect(try sampleRGBA(masked, x: 60, y: 40).0 < 100)
+        #expect(try sampleRGBA(unmasked, x: 120, y: 80) == (255, 0, 0, 255))
+    }
+
     @Test("PreviewCard.dragProvider exposes memoized Display P3 PNG file and fileURL representations")
     @MainActor func previewCardDragFileRepresentation() async throws {
         let manager = FileManager.default
@@ -479,17 +537,7 @@ struct P0ScrollColorDPITests {
         #expect(provider.hasItemConformingToTypeIdentifier(UTType.png.identifier))
         #expect(provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier))
 
-        let fileURL: URL = try await withCheckedThrowingContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    continuation.resume(returning: url)
-                } else {
-                    continuation.resume(throwing: ShotError("Missing fileURL data"))
-                }
-            }
-        }
+        let fileURL = try await draggedFileURL(provider)
         #expect(fileURL.pathExtension == "png")
         #expect(fileURL.path.hasPrefix(tempDir.path))
         #expect(manager.fileExists(atPath: fileURL.path))
@@ -532,17 +580,7 @@ struct P0ScrollColorDPITests {
         #expect(try sampleRGBA(fromDataRep, x: 8, y: 8) == (255, 0, 0, 255))
 
         let secondProvider = card.dragProvider(in: tempDir)
-        let secondURL: URL = try await withCheckedThrowingContinuation { continuation in
-            secondProvider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    continuation.resume(returning: url)
-                } else {
-                    continuation.resume(throwing: ShotError("Missing second fileURL data"))
-                }
-            }
-        }
+        let secondURL = try await draggedFileURL(secondProvider)
         #expect(secondURL == fileURL)
 
         let subdirs = try manager.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)

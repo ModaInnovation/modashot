@@ -189,6 +189,9 @@
 "关闭全部浮窗" = "Dismiss All Previews";
 "关闭预览" = "Dismiss Preview";
 "打开截图并标注" = "Open in Editor";
+"点按标注，拖出图片" = "Click to annotate or drag the image out";
+"拖出图片" = "Drag Image Out";
+"拖出图片，或点按复制为文件" = "Drag the image out or click to copy it as a file";
 "截图分辨率" = "Screenshot Resolution";
 "保存与拖出" = "Save and drag";
 "截图原图历史" = "Original Screenshots";

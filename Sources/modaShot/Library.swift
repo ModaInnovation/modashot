@@ -309,7 +309,62 @@ enum ImageActions {
     }
 }
 
+// 一张成图只在接收方请求时编码一次，图片数据和文件地址共用同一份 PNG。
+private final class DragFileCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cached: (directory: URL, url: URL)?
+
+    private func resolve(in directory: URL, _ create: () throws -> URL) throws -> URL {
+        try lock.withLock {
+            if let cached, cached.directory == directory, FileManager.default.fileExists(atPath: cached.url.path) {
+                return cached.url
+            }
+            let created = try create()
+            cached = (directory, created)
+            return created
+        }
+    }
+
+    func provider(
+        name: String, in directory: URL, scale: CGFloat, artwork: @escaping @Sendable () throws -> Artwork
+    ) -> NSItemProvider {
+        let provider = NSItemProvider()
+        let name = CaptureName.sanitized(name, fallback: "modaShot")
+        provider.suggestedName = name
+        let resolveFile: @Sendable () throws -> URL = {
+            try self.resolve(in: directory) {
+                try ImageActions.transferFile(artwork(), name: name, in: directory, scale: scale)
+            }
+        }
+        provider.registerFileRepresentation(forTypeIdentifier: UTType.png.identifier, fileOptions: [], visibility: .all) { done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do { done(try resolveFile(), false, nil) }
+                catch { done(nil, false, error) }
+            }
+            return nil
+        }
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do { done(try resolveFile().dataRepresentation, nil) }
+                catch { done(nil, error) }
+            }
+            return nil
+        }
+        return provider
+    }
+}
+
 extension EditorModel {
+    func dragProvider(in directory: URL? = nil) -> NSItemProvider {
+        canvas?.finishEditing()
+        // 每次起拖锁定当前编辑结果，之后的修改只影响下一次拖出。
+        let snapshot = artwork
+        let scale = settings?.output.saveAtOne == true ? sourceScale : 1
+        return DragFileCache().provider(name: name, in: directory ?? Studio.shared.sessionURL, scale: scale) {
+            snapshot
+        }
+    }
+
     func copyImage(as format: CopyFormat = .image, close: Bool = false, pasteboard: NSPasteboard? = nil) {
         guard !busy else { return }
         canvas?.finishEditing()
@@ -597,52 +652,12 @@ final class PreviewCard: NSObject, ObservableObject {
         }
     }
 
-    private final class DragFileCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cached: (directory: URL, url: URL)?
-        func resolve(in directory: URL, _ create: () throws -> URL) throws -> URL {
-            try lock.withLock {
-                if let cached, cached.directory == directory,
-                    FileManager.default.fileExists(atPath: cached.url.path)
-                {
-                    return cached.url
-                }
-                let created = try create()
-                cached = (directory, created)
-                return created
-            }
+    func dragProvider(in directory: URL? = nil) -> NSItemProvider {
+        dragFileCache.provider(name: entry.name, in: directory ?? transferDirectory, scale: saveScale) { [raster] in
+            Artwork(try raster.loadFull())
         }
     }
 
-    func dragProvider(in directory: URL? = nil) -> NSItemProvider {
-        let targetDirectory = directory ?? Studio.shared.sessionURL
-        let provider = NSItemProvider()
-        let name = CaptureName.sanitized(entry.name, fallback: "modaShot")
-        provider.suggestedName = name
-        let raster = raster
-        let scale = saveScale
-        let cache = dragFileCache
-        let resolveFile: @Sendable () throws -> URL = {
-            try cache.resolve(in: targetDirectory) {
-                try ImageActions.transferFile(Artwork(try raster.loadFull()), name: name, in: targetDirectory, scale: scale)
-            }
-        }
-        provider.registerFileRepresentation(forTypeIdentifier: UTType.png.identifier, fileOptions: [], visibility: .all) { done in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do { done(try resolveFile(), false, nil) }
-                catch { done(nil, false, error) }
-            }
-            return nil
-        }
-        provider.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { done in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do { done(try resolveFile().dataRepresentation, nil) }
-                catch { done(nil, error) }
-            }
-            return nil
-        }
-        return provider
-    }
     func setPersistedFile(_ url: URL, scale: CGFloat) {
         guard scale == copyScale, url.pathExtension.lowercased() == "png" else { return }
         persistedFile = url
@@ -880,6 +895,9 @@ struct PreviewView: View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let isDark = colorScheme == .dark
         picture
+            .pointerStyle(.grabIdle)
+            .help(tr("点按标注，拖出图片"))
+            .accessibilityHint(tr("点按标注，拖出图片"))
             .frame(width: card.size.width, height: card.size.height)
             .background(Color(nsColor: Theme.workspace))
             .overlay(alignment: .top) {

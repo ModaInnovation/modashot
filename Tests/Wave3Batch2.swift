@@ -253,6 +253,8 @@ struct Wave3Batch2Tests {
         let ids = win.toolbarDefaultItemIdentifiers(bar)
         #expect(ids.first == .newCapture)
         #expect(ids.contains(.annotationTools))
+        let handle = try #require(bar.items.first { $0.itemIdentifier == .dragImage })
+        #expect(handle.view != nil && handle.visibilityPriority == .high)
         #expect(ids.contains(.copyImage))
         #expect(ids.contains(.saveImage))
         let newMenu = try #require(bar.items.first { $0.itemIdentifier == .newCapture } as? NSMenuToolbarItem)

@@ -15,6 +15,7 @@ extension NSToolbarItem.Identifier {
     static let pinImage = Self("pinImage")
     static let photoTools = Self("photoTools")
     static let recent = Self("recent")
+    static let dragImage = Self("dragImage")
     static let copyImage = Self("copyImage")
     static let saveImage = Self("saveImage")
     static let recordAgain = Self("recordAgain")
@@ -35,6 +36,15 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         if let editor {
             title = editor.name
             bar.centeredItemIdentifiers = [.annotationTools]
+            // 窄窗口使用系统紧凑工具栏，给拖出手柄和保存按钮同时留出位置。
+            NotificationCenter.default.publisher(for: NSWindow.didResizeNotification, object: self)
+                .compactMap { ($0.object as? NSWindow)?.frame.width }
+                .prepend(frame.width)
+                .map { $0 < 960 }
+                .removeDuplicates()
+                .sink { [weak self] compact in
+                    self?.toolbarStyle = compact ? .unifiedCompact : .unified
+                }.store(in: &toolbarUpdates)
             editor.$edits.map { $0.output.size }.removeDuplicates().combineLatest(editor.$format)
                 .sink { [weak self] size, format in
                     let name = (format.preferredFilenameExtension ?? "png").uppercased()
@@ -55,7 +65,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             return [
                 .newCapture, .flexibleSpace, .annotationTools, .flexibleSpace,
                 .scanText, .liveText, .pinImage, .photoTools, .recent, .space,
-                .copyImage, .saveImage,
+                .dragImage, .copyImage, .saveImage,
             ]
         }
         return [.flexibleSpace, .recent, .space, .recordAgain, .exportClip]
@@ -69,14 +79,20 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
-        if id == .annotationTools, let editor {
+        func hostedItem<Content: View>(_ label: String, _ content: Content) -> NSToolbarItem {
             let item = NSToolbarItem(itemIdentifier: id)
-            item.label = tr("标注工具")
-            let host = NSHostingView(rootView: EditorToolbarTools(model: editor).appLocale())
+            item.label = label
+            let host = NSHostingView(rootView: content.appLocale())
             host.setFrameSize(host.fittingSize)
             item.view = host
             item.visibilityPriority = .high
             return item
+        }
+        if id == .annotationTools, let editor {
+            return hostedItem(tr("标注工具"), EditorToolbarTools(model: editor))
+        }
+        if id == .dragImage, let editor {
+            return hostedItem(tr("拖出图片"), EditorDragHandle(model: editor))
         }
         let item: NSToolbarItem
         if [.newCapture, .shot, .recent, .copyImage, .saveImage, .photoTools].contains(id) {

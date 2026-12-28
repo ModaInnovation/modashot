@@ -1394,7 +1394,11 @@ final class DrawingView: NSView, NSTextViewDelegate {
             super.keyUp(with: event)
         }
     }
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        // 从工具栏拖回自己的画布时取消拖放，避免把当前成图再打开一次。
+        if let window, (sender.draggingSource as? NSView)?.window === window { return [] }
+        return .copy
+    }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         Studio.shared.importPasteboard(sender.draggingPasteboard)
     }

@@ -51,7 +51,8 @@ Built-in macOS screenshot tools stop at basic capture, while full-featured comme
 - **30-second reframe & restore**: Reframe a frozen area capture within 30 seconds, or restore a discarded capture that had annotations or stitched content within 30 seconds.
 - **Multi-area batch capture (up to 6 regions)**: Take up to six shots from a single frozen screen (`B` while selecting, or **Capture Multiple Areas**). Annotate each region independently, reorder them, save separate files, or stitch them into a vertical column, horizontal row, or numbered grid.
 - **4-direction scrolling capture**: Stitch vertically (down/up) or horizontally (right/left) across long chats, docs, or spreadsheets. Watch the live stitched preview grow beside your selection, get directional guidance if you scroll past the match point, undo steps (`⌘Z`), fine-tune seams by 1 px, or hover/click the speed-controlled **Auto-Scroll** zone (requires Accessibility permission).
-- **Flexible delivery & floating preview**: Send captures to the floating preview (bottom-left or bottom-right, stackable, S/M/L size, drag-and-drop), clipboard, editor, or folder. Export as **PNG**, **JPEG**, or **HEIC** with custom filename templates (`{type}`, `{date}`, `{time}`, `{ms}`), optional 1× export for Retina displays, and copy as image, file, or **file path**.
+- **Flexible delivery & floating preview**: Send captures to the floating preview (bottom-left or bottom-right, stackable, S/M/L size), clipboard, editor, or folder. Export as **PNG**, **JPEG**, or **HEIC** with custom filename templates (`{type}`, `{date}`, `{time}`, `{ms}`), optional 1× export for Retina displays, and copy as image, file, or **file path**.
+- **Drag and drop** the floating preview or the nine-dot handle in the editor toolbar into another app or folder. The PNG includes your annotations, applied crop, and redactions. Click the handle to copy the file.
 
 ### Inline & Editor Annotation, Design Review & Comparison
 
