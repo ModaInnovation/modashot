@@ -1550,7 +1550,7 @@ final class SelectionSession: ObservableObject {
             if let annotations = shot.annotations { artwork.edits = annotations }
             let scale = settings.output.saveAtOne ? source.screenshotScale : 1
             try begin(ScreenshotDrag(artwork: artwork, name: settings.fileName(tr("截屏")),
-                scale: scale, directory: Studio.shared.sessionURL))
+                type: settings.format.type, scale: scale, directory: Studio.shared.sessionURL))
             // 起拖即按复制交付同一帧。拖放取消也不重新显示选区或触发默认的保存、编辑、浮窗。
             shot.action = .clipboard
             finish(.dragged(source, view.screen, image))

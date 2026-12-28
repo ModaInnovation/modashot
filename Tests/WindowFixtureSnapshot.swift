@@ -20,6 +20,8 @@ struct WindowFixtureSnapshot {
         let deadline = ContinuousClock.now + .seconds(3)
         while true {
             try Task.checkCancellation()
+            // 并行测试可能让主线程在截止后才处理旧快照。用请求时间判断，超时前再查一次最新列表。
+            let requestedAt = ContinuousClock.now
             let current = try await SCShareableContent.currentProcess
             let listed = Set(current.windows.filter(\.isOnScreen).map(\.windowID))
             let visible = SelectionSession.visibleWindowIDs().filter(ids.contains)
@@ -28,10 +30,10 @@ struct WindowFixtureSnapshot {
                 order = visible
                 return
             }
-            if ContinuousClock.now >= deadline {
+            if requestedAt >= deadline {
                 throw ShotError("测试窗口未就绪，SC 缺少 \(ids.subtracting(listed))，CG 缺少 \(ids.subtracting(visible))。")
             }
-            await Task.yield()
+            try await Task.sleep(for: .milliseconds(16))
         }
     }
 }

@@ -158,6 +158,7 @@ struct P0FreezeLifecycleTests {
         settings.freezeScreen = true
         settings.action = .annotate
         settings.output.saveAtOne = true
+        settings.format = waitForFrame ? .heic : .jpeg
         var deliveries = 0
         var drag: ScreenshotDrag?
         let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: settings) { picker, result in
@@ -200,6 +201,7 @@ struct P0FreezeLifecycleTests {
             session.setFrame(frame, for: display.displayID)
         }
         let snapshot = try #require(drag)
+        #expect(snapshot.pasteboardItem().types.contains(NSPasteboard.PasteboardType(settings.format.type.identifier)))
         #expect(snapshot.artwork.source.width == Int(120 * scale))
         #expect(snapshot.artwork.edits.marks.first?.a == CGPoint(x: 10 * scale, y: 10 * scale))
         #expect(session.frozenDisplayIDs.isEmpty && !session.canDragSelection)

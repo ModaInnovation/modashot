@@ -309,17 +309,20 @@ enum ImageActions {
     }
 }
 
-// 一张成图只在接收方请求时编码一次，图片数据和文件地址共用同一份 PNG。
+// 一次拖动的格式固定，接收方请求图片数据和文件地址时共用同一份成图。
 final class DragFileCache: @unchecked Sendable {
+    let type: UTType
     private let lock = NSLock()
     private var cached: (directory: URL, url: URL)?
 
-    func resolve(in directory: URL, _ create: () throws -> URL) throws -> URL {
+    init(type: UTType) { self.type = type }
+
+    func resolve(name: String, in directory: URL, scale: CGFloat, artwork: () throws -> Artwork) throws -> URL {
         try lock.withLock {
             if let cached, cached.directory == directory, FileManager.default.fileExists(atPath: cached.url.path) {
                 return cached.url
             }
-            let created = try create()
+            let created = try ImageActions.transferFile(artwork(), name: name, in: directory, type: type, scale: scale)
             cached = (directory, created)
             return created
         }
@@ -332,11 +335,9 @@ final class DragFileCache: @unchecked Sendable {
         let name = CaptureName.sanitized(name, fallback: "modaShot")
         provider.suggestedName = name
         let resolveFile: @Sendable () throws -> URL = {
-            try self.resolve(in: directory) {
-                try ImageActions.transferFile(artwork(), name: name, in: directory, scale: scale)
-            }
+            try self.resolve(name: name, in: directory, scale: scale, artwork: artwork)
         }
-        provider.registerFileRepresentation(forTypeIdentifier: UTType.png.identifier, fileOptions: [], visibility: .all) { done in
+        provider.registerFileRepresentation(forTypeIdentifier: type.identifier, fileOptions: [], visibility: .all) { done in
             DispatchQueue.global(qos: .userInitiated).async {
                 do { done(try resolveFile(), false, nil) }
                 catch { done(nil, false, error) }
@@ -360,6 +361,7 @@ extension EditorModel {
         canvas?.finishEditing()
         busy = true
         let snapshot = artwork
+        let fileType = self.format
         let request = ClipboardRequest(pasteboard ?? self.pasteboard)
         let scale = settings?.output.copyAtOne == true ? sourceScale : 1
         let cachedBase = scale == 1 ? canvas?.exportBaseRaster(for: snapshot) : nil
@@ -367,7 +369,7 @@ extension EditorModel {
             defer { busy = false }
             do {
                 try await ImageActions.deliver(snapshot, name: name, format: format, scale: scale,
-                    request: request, directory: Studio.shared.sessionURL, cachedBase: cachedBase)
+                    request: request, directory: Studio.shared.sessionURL, fileType: fileType, cachedBase: cachedBase)
                 if close && edits == snapshot.edits && canvas?.isEditingText != true && rangeAction == nil {
                     canvas?.window?.performClose(nil)
                 } else {
@@ -554,7 +556,7 @@ final class PreviewCard: NSObject, ObservableObject {
     private var scanTask: Task<Void, Never>?
     private var localKeyMonitor: Any?
     private var hoverHotKeys: [UInt32] = []
-    private let dragFileCache = DragFileCache()
+    private lazy var dragFileCache = DragFileCache(type: saveType)
     private let raster: PreviewRaster
     private var rasterRelease: Task<Void, Never>?
     var onClose: (() -> Void)?
@@ -853,7 +855,7 @@ final class PreviewCard: NSObject, ObservableObject {
                 let art = Artwork(try fullResolutionImage())
                 if let request {
                     try await ImageActions.deliver(art, name: entry.name, format: format, scale: copyScale,
-                        request: request, directory: Studio.shared.sessionURL)
+                        request: request, directory: transferDirectory, fileType: saveType)
                 } else {
                     guard let destination = ExportDestination.choose(name: entry.name, type: saveType) else { return }
                     try await ImageActions.save(art, to: destination, type: saveType, scale: saveScale)

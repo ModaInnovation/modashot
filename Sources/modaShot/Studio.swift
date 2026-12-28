@@ -1259,7 +1259,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             let request = ClipboardRequest(pasteboard)
             let copyScale = output.copyAtOne ? entry.scale : 1
             let directory = sessionURL
-            let savedIsPNG = saveType == .png && saveScale == copyScale
+            let copyType: UTType = copyFormat == .file ? saveType : .png
             if copyFormat == .image {
                 Task {
                     do {
@@ -1273,11 +1273,11 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             } else {
                 copyFileTask = Task {
                     do {
-                        let saved = savedIsPNG ? await saveTask?.value : nil
+                        let saved = saveType == copyType && saveScale == copyScale ? await saveTask?.value : nil
                         let existing = saved?.scale == copyScale ? saved?.url : nil
                         let file = try await ImageActions.deliver(
                             Artwork(image), name: entry.name, format: copyFormat, scale: copyScale,
-                            request: request, directory: directory, existingFile: existing, png: png)
+                            request: request, directory: directory, fileType: copyType, existingFile: existing, png: png)
                         if let file {
                             propagateSavedFile(file, scale: copyScale, for: entry)
                         }
@@ -2075,7 +2075,7 @@ extension Studio {
                 let directory = sessionURL
                 do {
                     let file = try await Task.detached(priority: .userInitiated) {
-                        try ImageActions.transferFile(Artwork(output), name: name, in: directory, scale: 1)
+                        try ImageActions.transferFile(Artwork(output), name: name, in: directory, type: .png, scale: 1)
                     }.value
                     if pendingIntent?.id == id { finishPendingIntent(file.path) }
                 } catch {
@@ -2113,7 +2113,7 @@ extension Studio {
                     file = existing
                 } else {
                     file = try await Task.detached(priority: .userInitiated) {
-                        try ImageActions.transferFile(Artwork(output), name: name, in: directory, scale: copyScale)
+                        try ImageActions.transferFile(Artwork(output), name: name, in: directory, type: .png, scale: copyScale)
                     }.value
                     if let targetEntry {
                         propagateSavedFile(file, scale: copyScale, for: targetEntry)
