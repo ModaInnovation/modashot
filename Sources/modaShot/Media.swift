@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import ImageIO
+import ModaDiagnostics
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
@@ -251,7 +252,8 @@ struct CaptureSource {
         c.colorSpaceName = Self.colorSpaceName(for: displayID)
         if let options {
             c.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(options.fps))
-            c.queueDepth = 3
+            // macOS 27.3 上，H.264 录制使用三帧队列时可能从第 4 帧起停画，时长仍在增长。
+            c.queueDepth = 5
             c.capturesAudio = options.systemAudio
             c.captureMicrophone = options.mic
             c.microphoneCaptureDeviceID = options.microphoneID
@@ -435,6 +437,29 @@ struct CaptureSource {
 // 暂停时结束当前文件并释放采集流。只有收到系统的写入完成通知才允许读取该片段。
 @MainActor
 final class CaptureSegment: NSObject, SCRecordingOutputDelegate, SCStreamDelegate {
+    struct VideoInfo {
+        let duration: CMTime
+        var frames: Int64?
+        var lastFrame: CMTime?
+
+        init(url: URL) async throws {
+            let asset = AVURLAsset(url: url)
+            duration = try await asset.load(.duration)
+            guard duration.isNumeric, duration.seconds > 0,
+                let track = try await asset.loadTracks(withMediaType: .video).first
+            else {
+                throw ShotError(tr("这段录制时间太短，未收到有效画面。"))
+            }
+            // 从成片的样本表统计，避免采集回调额外持有像素。静止画面可以长期没有新帧。
+            guard let cursor = track.makeSampleCursor(presentationTimeStamp: .zero) else { return }
+            let first = cursor.presentationTimeStamp
+            frames = cursor.stepInPresentationOrder(byCount: .max) + 1
+            // H.264 的首帧时间戳可能带有编码偏移。
+            let offset = cursor.presentationTimeStamp - first
+            if offset.isNumeric, offset >= .zero { lastFrame = offset }
+        }
+    }
+
     struct FileProgress: Equatable, Sendable {
         let size: UInt64
         let modified: Date?
@@ -726,9 +751,10 @@ enum MediaExport {
         }
     }
 
-    static func validateGIF(_ url: URL) throws {
+    static func validateGIF(_ url: URL, expectedFrames: Int? = nil) throws {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetStatus(source) == .statusComplete,
             CGImageSourceGetCount(source) > 0,
+            expectedFrames == nil || CGImageSourceGetCount(source) == expectedFrames,
             CGImageSourceCreateImageAtIndex(source, CGImageSourceGetCount(source) - 1, nil) != nil else {
             throw ShotError(tr("无法验证导出文件。"))
         }
@@ -798,6 +824,7 @@ enum MediaExport {
 
     static func export(
         _ clip: Clip, from: Double, to: Double, url: URL, byteLimit: Int? = nil,
+        diagnostics: DiagnosticCenter = ModaShotDiagnostics.center,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws {
         let cache = RecordingStore.directory.resolvingSymlinksInPath().path + "/"
@@ -818,8 +845,23 @@ enum MediaExport {
         let range = CMTimeRange(
             start: CMTime(seconds: from, preferredTimescale: 60000),
             end: CMTime(seconds: end, preferredTimescale: 60000))
+        var gifStats = GIFStats()
+        var saved = false
+        defer {
+            if clip.mode == .gif {
+                // 限制大小时可能多次重编码。只记录最终结果，落盘后才计入导出帧数。
+                let outcome = saved ? "saved" : (Task.isCancelled ? "cancelled" : "failed")
+                diagnostics.record(level: outcome == "failed" ? .error : .info, category: "recording",
+                    event: "gif_export", fields: [
+                        "outcome": outcome, "fps": String(clip.fps), "segments": String(clip.files.count),
+                        "durationMs": String(range.duration.convertScale(1000, method: .default).value),
+                        "frames": String(saved ? gifStats.frames : 0), "decodedFrames": String(gifStats.decoded),
+                        "heldFrames": String(gifStats.held), "paletteFallbacks": String(gifStats.paletteFallbacks),
+                    ])
+            }
+        }
         try await write(to: url, verify: { file in
-            if clip.mode == .gif { try validateGIF(file) }
+            if clip.mode == .gif { try validateGIF(file, expectedFrames: gifStats.frames) }
             else { try await validateVideo(file, expected: range.duration.seconds) }
         }) { temp in
             if clip.mode == .gif {
@@ -829,7 +871,8 @@ enum MediaExport {
                     scale = min(1, CGFloat(limit) / max(size.width, size.height, 1))
                 }
                 for _ in 0..<5 {
-                    try await gif(asset: asset, range: range, fps: clip.fps, output: temp, scale: scale, progress: progress)
+                    gifStats = try await gif(asset: asset, range: range, fps: clip.fps, output: temp, scale: scale,
+                        progress: progress)
                     guard let byteLimit else { return }
                     let size = try ExportSize.bytes(temp)
                     if size <= byteLimit { return }
@@ -867,12 +910,23 @@ enum MediaExport {
                 try await session.export(to: destination, as: .mp4)
             }
         }
+        saved = true
+    }
+
+    struct GIFStats {
+        var decoded = 0
+        var frames = 0
+        var held = 0
+        var paletteFallbacks = 0
     }
 
     private static func gif(asset: AVAsset, range: CMTimeRange, fps: Int, output: URL, scale: CGFloat, progress: (Double) -> Void)
-        async throws
+        async throws -> GIFStats
     {
-        let count = max(1, Int((range.duration.seconds * Double(fps)).rounded()))
+        let requested = (range.duration.seconds * Double(fps)).rounded()
+        guard fps > 0, let count = Int(exactly: max(1, requested)) else {
+            throw ShotError(tr("无法创建 GIF 文件。"))
+        }
         let mode = gifPaletteMode
         var palette: GIFPalette?
         if mode != .local {
@@ -883,7 +937,7 @@ enum MediaExport {
                 palette = sampled.palette
             }
         }
-        try await writeGIF(
+        return try await writeGIF(
             asset: asset, range: range, fps: fps, count: count, output: output, scale: scale, palette: palette
         ) { value in
             progress(palette == nil ? value : 0.12 + value * 0.88)
@@ -892,7 +946,7 @@ enum MediaExport {
 
     private struct GIFPalette {
         var colors: [(UInt8, UInt8, UInt8)]
-        var lookup: [UInt8]
+        var lookup: [UInt8?]
     }
 
     private struct GIFSample {
@@ -919,7 +973,7 @@ enum MediaExport {
     private static func writeGIF(
         asset: AVAsset, range: CMTimeRange, fps: Int, count: Int, output: URL, scale: CGFloat, palette: GIFPalette?,
         progress: (Double) -> Void
-    ) async throws {
+    ) async throws -> GIFStats {
         guard
             let writer = CGImageDestinationCreateWithURL(
                 output as CFURL, UTType.gif.identifier as CFString, count, nil)
@@ -928,20 +982,30 @@ enum MediaExport {
         }
         CGImageDestinationSetProperties(
             writer, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
-        try await forEachGIFFrame(asset: asset, range: range, fps: fps, count: count, scale: scale) { index, image, delay in
-            let frame = try palette.flatMap { try indexedGIFImage(image, palette: $0) } ?? image
+        var fallbacks = 0
+        var stats = try await forEachGIFFrame(
+            asset: asset, range: range, fps: fps, count: count, scale: scale
+        ) { index, image, delay in
+            let indexed = try palette.flatMap { try indexedGIFImage(image, palette: $0) }
+            if palette != nil && indexed == nil { fallbacks += 1 }
             CGImageDestinationAddImage(
-                writer, frame,
+                writer, indexed ?? image,
                 [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay]] as CFDictionary)
             if index % 4 == 0 { progress(Double(index + 1) / Double(count)) }
         }
         guard CGImageDestinationFinalize(writer) else { throw ShotError(tr("GIF 写入失败，请检查可用空间。")) }
+        stats.paletteFallbacks = fallbacks
+        return stats
     }
 
+    @discardableResult
     static func forEachGIFFrame(
         asset: AVAsset, range: CMTimeRange, fps: Int, count: Int, scale: CGFloat, sampleStep: Int = 1,
         body: (Int, CGImage, Double) throws -> Void
-    ) async throws {
+    ) async throws -> GIFStats {
+        guard let slots = Int32(exactly: count), slots > 0, let rate = CMTimeScale(exactly: fps), rate > 0 else {
+            throw ShotError(tr("无法创建 GIF 文件。"))
+        }
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw ShotError(tr("录制文件没有视频轨道。"))
         }
@@ -958,31 +1022,59 @@ enum MediaExport {
         guard reader.startReading() else { throw reader.error ?? ShotError(tr("无法读取录制片段。")) }
         defer { reader.cancelReading() }
         var next = frames.copyNextSampleBuffer()
+        var stats = GIFStats()
+        let step = CMTime(value: 1, timescale: rate)
+        let continuousGap = CMTimeMultiplyByRatio(step, multiplier: 3, divisor: 2)
+        let jitter = CMTimeMultiplyByRatio(step, multiplier: 1, divisor: 8)
+        var time = range.start
+        var lastTime: CMTime?
         // 非采样点也会推进解码器。只暂存最新的有效像素，等下个采样点再栅格化一次。
         var pending: CVPixelBuffer?
         var image: CGImage?
         for index in 0..<count {
             try Task.checkCancellation()
             try autoreleasepool {
-                let time = range.start.seconds + Double(index) / Double(fps)
-                while let sample = next,
-                    sample.presentationTimeStamp.seconds <= time + 0.0005 || (pending == nil && image == nil)
-                {
-                    if let pixel = sample.imageBuffer { pending = pixel }
+                // 帧数经过取整，把所选时间段均分，避免余量全部挤在最后一帧。
+                let nextTime = range.start + CMTimeMultiplyByRatio(
+                    range.duration, multiplier: Int32(index + 1), divisor: slots)
+                defer { time = nextTime }
+                let finalTick = index > 0 && index == count - 1
+                var advanced = false
+                while let sample = next {
+                    let pts = sample.presentationTimeStamp
+                    guard pts.isNumeric, let pixel = sample.imageBuffer else {
+                        next = frames.copyNextSampleBuffer()
+                        continue
+                    }
+                    guard pts < range.end else { break }
+                    // 优先使用已到达的新帧。即将重复时才接纳本格内的连续帧，
+                    // 静止后恢复只容忍八分之一帧抖动。末格保留裁剪终点前的最后画面。
+                    if pts > time, !finalTick, let lastTime {
+                        guard !advanced, pts < nextTime,
+                            pts - lastTime <= continuousGap || pts - time <= jitter else { break }
+                    }
                     next = frames.copyNextSampleBuffer()
+                    pending = pixel
+                    lastTime = pts
+                    advanced = true
+                    stats.decoded += 1
                 }
                 guard sampleStep <= 1 || index % sampleStep == 0 || index == count - 1 else { return }
                 if let pixel = pending {
                     image = try rasterizeGIFFrame(pixel, orientation: orientation, scale: scale)
                     pending = nil
+                } else {
+                    stats.held += 1
                 }
                 guard let image else { throw reader.error ?? ShotError(tr("没有可用的视频画面。")) }
                 let tick = 100.0 / Double(fps)
                 let delay = ((Double(index + 1) * tick).rounded() - (Double(index) * tick).rounded()) / 100
                 try body(index, image, delay)
+                stats.frames += 1
             }
         }
         if let error = reader.error { throw error }
+        return stats
     }
 
     // 直接从 BGRA 像素缓冲栅格化，避免每帧再走一遍 Core Image 中间图。
@@ -1019,12 +1111,14 @@ enum MediaExport {
             return image
         }
         let box = CGRect(x: 0, y: 0, width: width, height: height).applying(orientation)
+        guard !box.isEmpty else { throw ShotError(tr("没有可用的视频画面。")) }
         let outW = max(1, Int((abs(box.width) * scale).rounded()))
         let outH = max(1, Int((abs(box.height) * scale).rounded()))
         guard let context = Artwork.bitmap(outW, outH) else { throw ShotError(tr("没有可用的视频画面。")) }
         context.interpolationQuality = .high
         context.translateBy(x: 0, y: CGFloat(outH))
-        context.scaleBy(x: scale, y: -scale)
+        // 对齐取整后的画布边缘，避免缩放重试产生半透明边缘并触发额外的局部调色。
+        context.scaleBy(x: CGFloat(outW) / box.width, y: -CGFloat(outH) / box.height)
         context.concatenate(orientation)
         context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
         guard let image = context.makeImage() else { throw ShotError(tr("没有可用的视频画面。")) }
@@ -1048,9 +1142,10 @@ enum MediaExport {
         let stepX = max(1, image.width / 48)
         let stepY = max(1, image.height / 48)
         let little = image.bitmapInfo.contains(.byteOrder32Little) || bpp == 4 && image.alphaInfo == .premultipliedFirst
-        for y in stride(from: 0, to: image.height, by: stepY) {
+        for (line, y) in stride(from: 0, to: image.height, by: stepY).enumerated() {
             let row = base + y * image.bytesPerRow
-            for x in stride(from: 0, to: image.width, by: stepX) {
+            // 逐行错开采样列，覆盖细线和文字的抗锯齿边缘。
+            for x in stride(from: line % stepX, to: image.width, by: stepX) {
                 let p = row + x * bpp
                 let r = little ? p[2] : p[0]
                 let g = p[1]
@@ -1090,7 +1185,10 @@ enum MediaExport {
             let b = box.reduce(0) { $0 + $1.b * $1.count } / total
             return (UInt8(min(255, r << 3)), UInt8(min(255, g << 3)), UInt8(min(255, b << 3)))
         }
-        var lookup = [UInt8](repeating: 0, count: 32 * 32 * 32)
+        // 预先标出与最近颜色相距超过三个量化级的色格。单色样片遇到其他色格就需要局部调色。
+        let tolerance = colors.count == 1 ? 0 : 24
+        let maxDistance = gifPaletteMode == .automatic ? tolerance * tolerance : Int.max
+        var lookup = [UInt8?](repeating: nil, count: 32 * 32 * 32)
         colors.withUnsafeBufferPointer { palette in
             lookup.withUnsafeMutableBufferPointer { table in
                 DispatchQueue.concurrentPerform(iterations: 32) { r in
@@ -1113,7 +1211,9 @@ enum MediaExport {
                                     if distance == 0 { break }
                                 }
                             }
-                            table[(r << 10) | (g << 5) | b] = UInt8(best)
+                            if bestDistance <= maxDistance {
+                                table[(r << 10) | (g << 5) | b] = UInt8(best)
+                            }
                         }
                     }
                 }
@@ -1155,7 +1255,7 @@ enum MediaExport {
         return (Array(sorted[..<mid]), Array(sorted[mid...]))
     }
 
-    private static func indexedGIFImage(_ image: CGImage, palette: GIFPalette) throws -> CGImage {
+    private static func indexedGIFImage(_ image: CGImage, palette: GIFPalette) throws -> CGImage? {
         guard let source = image.dataProvider?.data, let base = CFDataGetBytePtr(source) else {
             throw ShotError(tr("没有可用的视频画面。"))
         }
@@ -1163,23 +1263,33 @@ enum MediaExport {
         let height = image.height
         let bpp = max(1, image.bitsPerPixel / 8)
         var indices = [UInt8](repeating: 0, count: width * height)
+        var missingRows = [Bool](repeating: false, count: height)
         let little = image.bitmapInfo.contains(.byteOrder32Little) || image.alphaInfo == .premultipliedFirst
         let bytesPerRow = image.bytesPerRow
         palette.lookup.withUnsafeBufferPointer { lookup in
             indices.withUnsafeMutableBufferPointer { output in
-                DispatchQueue.concurrentPerform(iterations: height) { y in
-                    let row = base + y * bytesPerRow
-                    let dest = y * width
-                    for x in 0..<width {
-                        let p = row + x * bpp
-                        let r = little ? p[2] : p[0]
-                        let g = p[1]
-                        let b = little ? p[0] : p[2]
-                        output[dest + x] = lookup[(Int(r) >> 3) << 10 | (Int(g) >> 3) << 5 | (Int(b) >> 3)]
+                missingRows.withUnsafeMutableBufferPointer { missing in
+                    DispatchQueue.concurrentPerform(iterations: height) { y in
+                        let row = base + y * bytesPerRow
+                        let dest = y * width
+                        for x in 0..<width {
+                            let p = row + x * bpp
+                            let r = little ? p[2] : p[0]
+                            let g = p[1]
+                            let b = little ? p[0] : p[2]
+                            let key = (Int(r) >> 3) << 10 | (Int(g) >> 3) << 5 | (Int(b) >> 3)
+                            guard let index = lookup[key] else {
+                                missing[y] = true
+                                return
+                            }
+                            output[dest + x] = index
+                        }
                     }
                 }
             }
         }
+        // 仅缺色的这一帧交给 ImageIO 生成局部调色板。
+        if missingRows.contains(true) { return nil }
         var table = [UInt8](repeating: 0, count: 256 * 3)
         for (index, color) in palette.colors.enumerated() {
             table[index * 3] = color.0

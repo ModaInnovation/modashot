@@ -4,6 +4,7 @@ import CoreAudio
 import CoreGraphics
 import CoreVideo
 import Foundation
+import ModaDiagnostics
 import os
 import ScreenCaptureKit
 import Testing
@@ -524,10 +525,11 @@ struct Wave3BSlice2Tests {
             FrozenFrame(image: try #require(Artwork.bitmap(16, 16)?.makeImage()), size: CGSize(width: 16, height: 16)),
             region: CGRect(x: 0, y: 0, width: 16, height: 16), for: UUID())
         var recorderOutcome: (cancelled: Bool, called: Bool) = (true, false)
+        let diagnostics = DiagnosticCenter(directoryURL: root, appName: "modaShot")
         let recFolder = try store.create(name: "sleep-rec", mode: .video, fps: 30)
         let rec = Recorder(
             .video, source: nil, options: RecordingOptions(.video, defaults: defaults),
-            screen: screen, directory: recFolder, name: "sleep-rec"
+            screen: screen, directory: recFolder, name: "sleep-rec", diagnostics: diagnostics
         ) { _, _ in recorderOutcome = (false, true) }
         rec.setStateForTest(.recording, seconds: 2)
         studio.setRecorderForTest(rec)
@@ -537,6 +539,9 @@ struct Wave3BSlice2Tests {
         #expect(!studio.hasActiveScroll && scroll.cancelled && scroll.done)
         #expect(!studio.discarded.available && studio.recall.frame == nil)
         #expect(recorderOutcome.called && !recorderOutcome.cancelled)
+        let stopped = try #require(diagnostics.recentEntries(category: "recording").last)
+        #expect(stopped.event == "recording_finished" && stopped.fields["reason"] == "sleep")
+        #expect(stopped.fields["elapsedMs"] == "2000")
         studio.setRecorderForTest(nil)
 
         // 3. Display disconnect closes orphan pins only on disconnected display and stops only matching recordings
@@ -552,7 +557,7 @@ struct Wave3BSlice2Tests {
             region: nil, displayID: 88_888)
         let taggedRec = Recorder(
             .video, source: extSource, options: RecordingOptions(.video, defaults: defaults),
-            screen: nil, directory: recFolder, name: "ext-rec"
+            screen: nil, directory: recFolder, name: "ext-rec", diagnostics: diagnostics
         ) { _, _ in disconnectedStopped = true }
         taggedRec.setStateForTest(.recording, seconds: 1)
         studio.setRecorderForTest(taggedRec)
@@ -561,6 +566,9 @@ struct Wave3BSlice2Tests {
         #expect(orphanPin.panel == nil)
         #expect(keepPin.panel != nil)
         #expect(disconnectedStopped)
+        #expect(diagnostics.recentEntries(category: "recording").last?.fields["reason"] == "displayRemoved")
+        let log = await diagnostics.recentLogsAsync()
+        #expect(!log.contains("sleep-rec") && !log.contains("ext-rec") && !log.contains(recFolder.path))
         studio.setRecorderForTest(nil)
 
         // 4. didWake cleans stale temp dirs/files while preserving current session, fresh files, unrelated dirs, symlinks, and transferring files

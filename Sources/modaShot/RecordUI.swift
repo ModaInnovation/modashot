@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import AppKit
+import ModaDiagnostics
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -114,6 +115,7 @@ private final class RecordingRegionBorderView: NSView {
 @MainActor
 final class Recorder: ObservableObject {
     enum State { case starting, recording, pausing, paused, finishing }
+    enum StopReason: String { case user, quit, sleep, displayRemoved, diskSpace, interrupted }
     let source: CaptureSource?
     private var activeSource: CaptureSource?
     @Published private(set) var options: RecordingOptions
@@ -155,11 +157,12 @@ final class Recorder: ObservableObject {
     static func shouldConfirmCancel(elapsed: TimeInterval) -> Bool { elapsed > cancelConfirmThreshold }
     private var done = false
     private(set) var cancelled = false
-    private var stopAfterTransition = false
+    private var stopReason: StopReason?
     private(set) var cancelAfterTransition = false
     private var confirmingCancel = false
     var confirmCancel: ((Double) -> Bool)?
     private let name: String
+    private let diagnostics: DiagnosticCenter
     var targetDisplayID: CGDirectDisplayID? { activeSource?.displayID ?? source?.displayID ?? screen?.displayID }
     var changing: Bool { state != .recording && state != .paused }
     var elapsed: TimeInterval {
@@ -167,7 +170,8 @@ final class Recorder: ObservableObject {
     }
     init(
         _ mode: Mode, source: CaptureSource?, options: RecordingOptions, screen: NSScreen?, directory: URL,
-        name: String, completion: @escaping (Clip?, Error?) -> Void
+        name: String, diagnostics: DiagnosticCenter = ModaShotDiagnostics.center,
+        completion: @escaping (Clip?, Error?) -> Void
     ) {
         self.mode = mode
         self.source = source
@@ -177,6 +181,7 @@ final class Recorder: ObservableObject {
         self.directory = directory
         self.completion = completion
         self.name = name
+        self.diagnostics = diagnostics
     }
     private func makeBorderPanel(for region: CGRect, on screen: NSScreen) -> NSPanel {
         let frame = ScrollOverlayLayout.borderPanelFrame(for: region, on: screen.frame)
@@ -256,6 +261,9 @@ final class Recorder: ObservableObject {
                 segment.interrupted = { [weak owner = self] error in owner?.interruption(error) }
                 state = .recording
                 started = ProcessInfo.processInfo.systemUptime
+                diagnostics.info(category: "recording", event: "segment_started", fields: [
+                    "mode": mode.diagnosticKey, "fps": String(options.fps), "segment": String(files.count + 1),
+                ])
                 microphone = RecordingSignal(lastSound: previous)
                 system = RecordingSignal(lastSound: previous)
                 nextCheck = 0
@@ -263,7 +271,7 @@ final class Recorder: ObservableObject {
                 timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak owner = self] _ in
                     MainActor.assumeIsolated { owner?.tick() }
                 }
-                if stopAfterTransition { stop() }
+                if stopReason != nil { endSegment(pausing: false) }
             } catch { finish(error: cancelAfterTransition ? nil : error, cancelled: cancelAfterTransition) }
         }
     }
@@ -286,7 +294,7 @@ final class Recorder: ObservableObject {
                 let text = space < 1_000_000_000 ? tr("磁盘剩余 %@", ByteCountFormatter.string(fromByteCount: space, countStyle: .file)) : ""
                 if diskWarning != text { diskWarning = text }
                 if space < 128_000_000 {
-                    interruption(ShotError(tr("磁盘空间不足，录制已停止。")))
+                    interruption(ShotError(tr("磁盘空间不足，录制已停止。")), reason: .diskSpace)
                     return
                 }
             }
@@ -338,18 +346,20 @@ final class Recorder: ObservableObject {
             } catch { announce(tr("麦克风切换失败，请检查设备。")) }
         }
     }
-    private func interruption(_ error: Error?) {
+    private func interruption(_ error: Error?, reason: StopReason = .interrupted) {
         guard state == .recording else { return }
+        stopReason = reason
         endSegment(pausing: false, external: error)
     }
     func toggle() {
         if state == .recording { endSegment(pausing: true) } else if state == .paused { resume() }
     }
-    func stop() {
+    func stop(reason: StopReason = .user) {
+        if stopReason == nil { stopReason = reason }
         switch state {
         case .paused: finish()
         case .recording: endSegment(pausing: false)
-        default: stopAfterTransition = true
+        default: break
         }
     }
     func requestCancel() {
@@ -370,6 +380,7 @@ final class Recorder: ObservableObject {
             finish(cancelled: true)
         case .recording:
             guard let current else { finish(cancelled: true); return }
+            seconds = elapsed
             deviceCheck?.cancel()
             deviceCheck = nil
             timer?.invalidate()
@@ -397,7 +408,7 @@ final class Recorder: ObservableObject {
             return
         }
         if let file { files.append(file) }
-        if pausing && !stopAfterTransition && external == nil {
+        if pausing && stopReason == nil && external == nil {
             state = .paused
         } else {
             finish(error: external)
@@ -436,13 +447,8 @@ final class Recorder: ObservableObject {
                     finish(cancelled: true)
                     return
                 }
-                let asset = AVURLAsset(url: url)
-                let duration = try await asset.load(.duration)
-                guard duration.isNumeric, duration.seconds > 0,
-                    try await !asset.loadTracks(withMediaType: .video).isEmpty
-                else {
-                    throw ShotError(tr("这段录制时间太短，未收到有效画面。"))
-                }
+                let info = try await CaptureSegment.VideoInfo(url: url)
+                logSegment(info, action: pausing ? "pause" : "stop")
                 completeSegment(file: url, pausing: pausing, external: external)
             } catch {
                 if cancelAfterTransition {
@@ -452,10 +458,22 @@ final class Recorder: ObservableObject {
                 }
                 // 中断回调与文件写完的顺序可能相反，先尝试读取磁盘上已经完整的片段。
                 let recovered = (try? await MediaExport.validateVideo(current.url)) != nil ? current.url : nil
+                if let recovered, let info = try? await CaptureSegment.VideoInfo(url: recovered) {
+                    logSegment(info, action: "recovered")
+                }
                 self.current = nil
                 completeSegment(file: recovered, pausing: false, external: error)
             }
         }
+    }
+    private func logSegment(_ info: CaptureSegment.VideoInfo, action: String) {
+        var fields = [
+            "action": action, "segment": String(files.count + 1),
+            "durationMs": String(info.duration.convertScale(1000, method: .default).value),
+        ]
+        if let frames = info.frames { fields["frames"] = String(frames) }
+        if let last = info.lastFrame { fields["lastFrameMs"] = String(last.convertScale(1000, method: .default).value) }
+        diagnostics.info(category: "recording", event: "segment_finished", fields: fields)
     }
     private func finish(error: Error? = nil, cancelled: Bool = false) {
         guard !done else { return }
@@ -477,6 +495,11 @@ final class Recorder: ObservableObject {
         panel?.contentView = nil
         panel = nil
         let clip = (discarded || files.isEmpty) ? nil : Clip(files: files, mode: mode, fps: options.fps, name: name)
+        let reason = discarded ? "cancel" : (stopReason?.rawValue ?? "failure")
+        diagnostics.info(category: "recording", event: "recording_finished", fields: [
+            "mode": mode.diagnosticKey, "reason": reason, "segments": String(files.count),
+            "elapsedMs": String(Int((seconds * 1000).rounded())), "failed": String(error != nil && !discarded),
+        ])
         if discarded { files.removeAll() }
         completion(clip, discarded ? nil : error)
     }
