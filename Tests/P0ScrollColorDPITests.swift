@@ -499,17 +499,37 @@ struct P0ScrollColorDPITests {
         canvas.beginText(at: CGPoint(x: 64, y: 32), index: nil)
         try #require(canvas.editingTextView).string = "Note"
 
-        let first = editor.dragProvider(in: folder)
+        let first = ScreenshotDrag(editor: editor, directory: folder)
         #expect(!canvas.isEditingText && editor.edits.marks.last?.text == "Note")
         #expect(editor.hasPendingEdits)
-        #expect(first.hasItemConformingToTypeIdentifier(UTType.png.identifier))
+        let dragItem = try first.draggingItem(at: CGPoint(x: 50, y: 50))
+        #expect(dragItem.draggingFrame.contains(CGPoint(x: 50, y: 50)))
+        #expect(dragItem.draggingFrame.size == CGSize(width: 160, height: 160 * 2.0 / 3.0))
+        let preview = try #require(dragItem.imageComponents?.first?.contents as? NSImage)
+        let pixels = try #require(preview.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        // AppKit 的 Retina 缩略图可能是每像素 64 位的浮点图像。
+        let bitmap = NSBitmapImageRep(cgImage: pixels)
+        let center = try #require(bitmap.colorAt(x: pixels.width / 2, y: pixels.height / 2)?.usingColorSpace(.sRGB))
+        let corner = try #require(bitmap.colorAt(x: 2, y: 2)?.usingColorSpace(.sRGB))
+        #expect(center.redComponent < 0.4 && corner.redComponent > 0.8)
         #expect(!FileManager.default.fileExists(atPath: folder.path))
         editor.undo()
         editor.undo()
         settings.output.saveAtOne = false
-        let second = editor.dragProvider(in: folder)
-        let firstURL = try await draggedFileURL(first)
-        let secondURL = try await draggedFileURL(second)
+        let second = ScreenshotDrag(editor: editor, directory: folder)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        func read(_ drag: ScreenshotDrag) throws -> URL {
+            board.clearContents()
+            try #require(board.writeObjects([drag.pasteboardItem()]))
+            let bytes = try #require(board.data(forType: .fileURL))
+            let url = try #require(URL(dataRepresentation: bytes, relativeTo: nil))
+            let png = try #require(board.data(forType: .png))
+            #expect(try Data(contentsOf: url) == png)
+            return url
+        }
+        let firstURL = try read(first)
+        let secondURL = try read(second)
         #expect(firstURL != secondURL && firstURL.lastPathComponent == "A-B.png")
         let masked = try Artwork.load(firstURL)
         let unmasked = try Artwork.load(secondURL)

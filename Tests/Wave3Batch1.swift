@@ -319,7 +319,7 @@ struct Wave3Batch1Tests {
         }
 
         let grid = CGRect(x: 0, y: 0, width: 24, height: 24)
-        for glyph in [ActionGlyph.copy, .save, .ocr, .pin, .edit, .pen, .rect, .mosaic, .scrollCapture] {
+        for glyph in [ActionGlyph.copy, .save, .dragImage, .ocr, .pin, .edit, .pen, .rect, .mosaic, .scrollCapture] {
             let bounds = glyph.path(in: grid).boundingRect
             #expect(!bounds.isEmpty, "Empty path for \(glyph)")
             #expect(bounds.minX >= 3.8 && bounds.maxX <= 20.2, "X out of bounds for \(glyph): \(bounds)")

@@ -263,6 +263,34 @@ struct Wave3Batch2Tests {
         #expect(titles.contains(tr("录视频")))
     }
 
+    @Test("Editor drags hide the window, restore edits on cancellation, and close on acceptance")
+    @MainActor func editorDragWindow() throws {
+        _ = NSApplication.shared
+        let image = try #require(Artwork.bitmap(200, 150)?.makeImage())
+        let model = EditorModel(Artwork(image), name: "drag-test") { _ in }
+        model.put(Mark(tool: .rect, a: .zero, b: CGPoint(x: 40, y: 50), ink: Ink(.rect)))
+        let win = MainWindow(contentRect: CGRect(x: 30, y: 30, width: 200, height: 150),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.editor = model
+        let button = ScreenshotDragButton.Button(origin: .editor(model))
+        win.contentView = button
+        win.orderFrontRegardless()
+        defer { win.orderOut(nil) }
+        let original = win.frame
+        button.hideEditor()
+        #expect(!win.isVisible)
+        win.contentView = nil
+        button.finishDrag([])
+        #expect(win.isVisible && win.frame == original)
+        #expect(win.editor === model && model.edits.marks.count == 1 && model.canUndo)
+        win.contentView = button
+        win.delegate = Studio.shared
+        button.hideEditor()
+        button.finishDrag(.copy)
+        #expect(win.editor == nil && !win.isVisible)
+    }
+
     @Test("Wave 3 Batch 2 localized strings exist in English catalog")
     func localizationCoverage() throws {
         let stringsURL = URL(fileURLWithPath: #filePath)
@@ -272,6 +300,7 @@ struct Wave3Batch2Tests {
         let table = try #require(NSDictionary(contentsOf: stringsURL) as? [String: String])
 
         let requiredKeys = [
+            "拖出并复制截图，取消拖放后仍可粘贴",
             "输入标注，↩ 确认，⇧↩ 换行",
             "新建",
             "新建截图 / GIF / 录视频",

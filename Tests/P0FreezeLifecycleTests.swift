@@ -1,5 +1,6 @@
 import AppKit
 import ScreenCaptureKit
+import SwiftUI
 import Testing
 @testable import modaShot
 
@@ -142,6 +143,69 @@ struct P0FreezeLifecycleTests {
         session.updateArea(view.selection)
         session.confirm(action: .copyPath)
         #expect(delivered)
+    }
+
+    @Test("Dragging from a selection copies the same annotated frame and exits before the drop", arguments: [false, true])
+    @MainActor func selectionDrag(waitForFrame: Bool) async throws {
+        _ = NSApplication.shared
+        let content = try await SCShareableContent.currentProcess
+        let screen = try #require(NSScreen.main)
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let suite = "modaShot.selection.drag.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        settings.freezeScreen = true
+        settings.action = .annotate
+        settings.output.saveAtOne = true
+        var deliveries = 0
+        var drag: ScreenshotDrag?
+        let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: settings) { picker, result in
+            deliveries += 1
+            guard case .dragged(let source, _, let image) = result else {
+                Issue.record("拖出时应直接交付起拖画面")
+                return
+            }
+            #expect(picker.isClosed && !picker.suspended)
+            #expect(picker.shot.action == .clipboard)
+            #expect(image === drag?.artwork.source)
+            #expect(picker.shot.annotations == drag?.artwork.edits)
+            #expect(drag?.scale == source.screenshotScale)
+        }
+        defer { session.abandon() }
+        let view = SelectionView(session: session, display: display, screen: screen)
+        session.activate(view)
+        #expect(!session.canDragSelection)
+        view.selection = CGRect(x: 10, y: 10, width: 120, height: 80)
+        session.updateArea(view.selection)
+        session.shot.isPrivate = true
+        #expect(!session.canDragSelection)
+        session.shot.isPrivate = false
+        let editor = try #require(session.inlineEditor)
+        let scale = screen.backingScaleFactor
+        editor.put(Mark(tool: .rect, a: CGPoint(x: 20 * scale, y: 20 * scale),
+            b: CGPoint(x: 50 * scale, y: 60 * scale), ink: Ink(.rect)))
+        #expect(session.canDragSelection)
+        let bar = NSHostingView(rootView: CaptureBar(session: session, availableWidth: 616).fixedSize())
+        #expect(bar.fittingSize.width <= 616)
+        let frame = try makeFrame(width: Int(160 * scale), height: Int(100 * scale), size: CGSize(width: 160, height: 100))
+        if waitForFrame {
+            session.simulatePendingSecondaryFreeze()
+        } else {
+            session.setFrame(frame, for: display.displayID)
+        }
+        session.dragSelection { drag = $0 }
+        if waitForFrame {
+            #expect(drag == nil && deliveries == 0)
+            session.setFrame(frame, for: display.displayID)
+        }
+        let snapshot = try #require(drag)
+        #expect(snapshot.artwork.source.width == Int(120 * scale))
+        #expect(snapshot.artwork.edits.marks.first?.a == CGPoint(x: 10 * scale, y: 10 * scale))
+        #expect(session.frozenDisplayIDs.isEmpty && !session.canDragSelection)
+        session.cancel()
+        session.confirm()
+        #expect(deliveries == 1)
     }
 
     @Test("Confirming a selection immediately releases unused display freeze frames")
@@ -1088,6 +1152,7 @@ struct P0FreezeLifecycleTests {
                 multiArea: batch, windowOrder: []) { _, outcome in
                 switch outcome {
                 case .capture(let source, _): captures.append(source)
+                case .dragged: Issue.record("普通确认不应发起拖放")
                 case .batch(let regions): batches.append(regions)
                 case .dismissed: dismissals += 1
                 case .failed: Issue.record("选区交付失败")

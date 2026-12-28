@@ -192,6 +192,7 @@
 "点按标注，拖出图片" = "Click to annotate or drag the image out";
 "拖出图片" = "Drag Image Out";
 "拖出图片，或点按复制为文件" = "Drag the image out or click to copy it as a file";
+"拖出并复制截图，取消拖放后仍可粘贴" = "Drag to copy the screenshot. You can still paste it if you cancel the drag.";
 "截图分辨率" = "Screenshot Resolution";
 "保存与拖出" = "Save and drag";
 "截图原图历史" = "Original Screenshots";

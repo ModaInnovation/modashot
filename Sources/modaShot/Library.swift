@@ -310,11 +310,11 @@ enum ImageActions {
 }
 
 // 一张成图只在接收方请求时编码一次，图片数据和文件地址共用同一份 PNG。
-private final class DragFileCache: @unchecked Sendable {
+final class DragFileCache: @unchecked Sendable {
     private let lock = NSLock()
     private var cached: (directory: URL, url: URL)?
 
-    private func resolve(in directory: URL, _ create: () throws -> URL) throws -> URL {
+    func resolve(in directory: URL, _ create: () throws -> URL) throws -> URL {
         try lock.withLock {
             if let cached, cached.directory == directory, FileManager.default.fileExists(atPath: cached.url.path) {
                 return cached.url
@@ -355,16 +355,6 @@ private final class DragFileCache: @unchecked Sendable {
 }
 
 extension EditorModel {
-    func dragProvider(in directory: URL? = nil) -> NSItemProvider {
-        canvas?.finishEditing()
-        // 每次起拖锁定当前编辑结果，之后的修改只影响下一次拖出。
-        let snapshot = artwork
-        let scale = settings?.output.saveAtOne == true ? sourceScale : 1
-        return DragFileCache().provider(name: name, in: directory ?? Studio.shared.sessionURL, scale: scale) {
-            snapshot
-        }
-    }
-
     func copyImage(as format: CopyFormat = .image, close: Bool = false, pasteboard: NSPasteboard? = nil) {
         guard !busy else { return }
         canvas?.finishEditing()
