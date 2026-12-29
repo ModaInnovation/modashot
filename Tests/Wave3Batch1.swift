@@ -315,6 +315,7 @@ struct Wave3Batch1Tests {
         for glyph in ActionGlyph.allCases {
             for rect in invalidRects {
                 #expect(glyph.path(in: rect).isEmpty, "Expected empty path for \(glyph) in \(rect)")
+                #expect(glyph.fillPath(in: rect).isEmpty, "Expected empty fillPath for \(glyph) in \(rect)")
             }
         }
 
@@ -337,12 +338,76 @@ struct Wave3Batch1Tests {
             #expect(abs(bounds.midX - 12.0) <= 0.5, "midX drift for \(glyph): \(bounds.midX)")
             #expect(abs(bounds.midY - 12.0) <= 0.5, "midY drift for \(glyph): \(bounds.midY)")
         }
+
+        let mosaicFill = ActionGlyph.mosaic.fillPath(in: grid)
+        #expect(!mosaicFill.isEmpty, "Expected non-empty fillPath for .mosaic")
+        let fillBounds = mosaicFill.boundingRect
+        #expect(fillBounds.minX >= 4.5 && fillBounds.maxX <= 19.5, "Mosaic fill X out of bounds: \(fillBounds)")
+        #expect(fillBounds.minY >= 4.5 && fillBounds.maxY <= 19.5, "Mosaic fill Y out of bounds: \(fillBounds)")
+        #expect(abs(fillBounds.midX - 12.0) <= 0.5, "Mosaic fill midX drift: \(fillBounds.midX)")
+        #expect(abs(fillBounds.midY - 12.0) <= 0.5, "Mosaic fill midY drift: \(fillBounds.midY)")
+
+        let filledPoints = [
+            CGPoint(x: 6.6, y: 6.6),
+            CGPoint(x: 13.8, y: 6.6),
+            CGPoint(x: 10.2, y: 10.2),
+            CGPoint(x: 17.4, y: 17.4),
+        ]
+        for pt in filledPoints {
+            #expect(mosaicFill.contains(pt), "Expected filled checkerboard cell at \(pt)")
+        }
+        let emptyPoints = [
+            CGPoint(x: 10.2, y: 6.6),
+            CGPoint(x: 17.4, y: 6.6),
+            CGPoint(x: 6.6, y: 10.2),
+            CGPoint(x: 6.6, y: 17.4),
+        ]
+        for pt in emptyPoints {
+            #expect(!mosaicFill.contains(pt), "Expected empty checkerboard cell at \(pt)")
+        }
+        for glyph in ActionGlyph.allCases where glyph != .mosaic {
+            #expect(glyph.fillPath(in: grid).isEmpty, "Expected empty fillPath for \(glyph)")
+        }
+
         let moreImage = ActionGlyph.more.image(size: 15.5, strokeWidthRatio: 2.0 / 24.0)
         #expect(moreImage.isTemplate)
         #expect(moreImage.size == NSSize(width: 15.5, height: 15.5))
         let chevronImage = ActionGlyph.chevronDown.image(size: 10, strokeWidthRatio: 2.2 / 24.0, color: .white)
         #expect(!chevronImage.isTemplate)
         #expect(chevronImage.size == NSSize(width: 10, height: 10))
+
+        let mosaicTemplate = ActionGlyph.mosaic.image(size: 15.5, strokeWidthRatio: 1.9 / 24.0)
+        #expect(mosaicTemplate.isTemplate)
+        #expect(mosaicTemplate.size == NSSize(width: 15.5, height: 15.5))
+        var proposed = CGRect(x: 0, y: 0, width: 15.5, height: 15.5)
+        let cgImage = mosaicTemplate.cgImage(forProposedRect: &proposed, context: nil, hints: nil)
+        #expect(cgImage != nil)
+        if let cgImage {
+            let width = cgImage.width
+            let height = cgImage.height
+            var bytes = [UInt8](repeating: 0, count: width * height * 4)
+            let space = CGColorSpaceCreateDeviceRGB()
+            let ctx = CGContext(
+                data: &bytes,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+            ctx?.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            let nonZeroAlpha = stride(from: 3, to: bytes.count, by: 4).contains { bytes[$0] > 0 }
+            #expect(nonZeroAlpha, "Expected rendered mosaic template image to contain non-zero alpha pixels")
+        }
+
+        let mosaicLight = ActionGlyph.mosaic.image(
+            size: 15.5,
+            strokeWidthRatio: 1.9 / 24.0,
+            color: NSColor.white.withAlphaComponent(0.92)
+        )
+        #expect(!mosaicLight.isTemplate)
+        #expect(mosaicLight.size == NSSize(width: 15.5, height: 15.5))
     }
 
     @Test("Batch 1 localization strings exist and catalogs contain no duplicate keys")

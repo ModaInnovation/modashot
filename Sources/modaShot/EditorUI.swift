@@ -28,22 +28,6 @@ enum Theme {
     static let hudInnerStroke = Color.white.opacity(0.14)
 }
 
-private struct MosaicIcon: View {
-    var body: some View {
-        Canvas { context, size in
-            let shades = [0.28, 0.68, 0.44, 0.94, 0.8, 0.42, 1, 0.32,
-                          0.52, 1, 0.26, 0.7, 0.94, 0.36, 0.74, 0.48]
-            let side = size.width / 4
-            for (index, shade) in shades.enumerated() {
-                let rect = CGRect(x: CGFloat(index % 4) * side, y: CGFloat(index / 4) * side,
-                                  width: side, height: side)
-                context.opacity = shade
-                context.fill(Path(rect), with: .foreground)
-            }
-        }.frame(width: 20, height: 20).clipShape(RoundedRectangle(cornerRadius: 3))
-    }
-}
-
 enum ActionGlyph: CaseIterable, Equatable {
     case copy, save, dragImage, ocr, pin, edit, check
     case close, pen, arrow, rect, text, mosaic, scrollCapture, more, chevronUp, chevronDown
@@ -211,18 +195,10 @@ enum ActionGlyph: CaseIterable, Equatable {
             path.addLine(to: pt(15, 19))
 
         case .mosaic:
-            let corner = CGSize(width: 1.5 * sx, height: 1.5 * sy)
-            for origin in [(4.0, 4.0), (13.5, 4.0), (4.0, 13.5), (13.5, 13.5)] {
-                path.addRoundedRect(
-                    in: CGRect(
-                        x: rect.minX + origin.0 * sx,
-                        y: rect.minY + origin.1 * sy,
-                        width: 6.5 * sx,
-                        height: 6.5 * sy
-                    ),
-                    cornerSize: corner
-                )
-            }
+            path.addRoundedRect(
+                in: CGRect(x: rect.minX + 4 * sx, y: rect.minY + 4 * sy, width: 16 * sx, height: 16 * sy),
+                cornerSize: CGSize(width: 2.0 * sx, height: 2.0 * sy)
+            )
 
         case .scrollCapture:
             // Omni-directional 4-way scroll capture frame bounding 4...20
@@ -268,15 +244,67 @@ enum ActionGlyph: CaseIterable, Equatable {
         return path
     }
 
+    func fillPath(in rect: CGRect) -> Path {
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite, rect.size.width.isFinite, rect.size.height.isFinite, rect.size.width > 0, rect.size.height > 0 else { return Path() }
+        switch self {
+        case .mosaic:
+            let sx = rect.width / 24
+            let sy = rect.height / 24
+            let origin = 4.8
+            let cell = 3.6
+            var path = Path()
+            for row in 0..<4 {
+                for col in 0..<4 where (row + col).isMultiple(of: 2) {
+                    path.addRect(
+                        CGRect(
+                            x: rect.minX + (origin + Double(col) * cell) * sx,
+                            y: rect.minY + (origin + Double(row) * cell) * sy,
+                            width: cell * sx,
+                            height: cell * sy
+                        )
+                    )
+                }
+            }
+            return path
+        default:
+            return Path()
+        }
+    }
+
     func image(size: CGFloat = 16, strokeWidthRatio: CGFloat = 1.9 / 24.0, color: NSColor? = nil) -> NSImage {
         let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            ctx.addPath(self.path(in: rect).cgPath)
-            ctx.setStrokeColor((color ?? NSColor.black).cgColor)
-            ctx.setLineWidth(size * strokeWidthRatio)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.round)
-            ctx.strokePath()
+            let strokeCGPath = self.path(in: rect).cgPath
+            let fillCGPath = self.fillPath(in: rect).cgPath
+            let hasStroke = !strokeCGPath.isEmpty
+            let hasFill = !fillCGPath.isEmpty
+            let drawColor = color ?? NSColor.black
+            let alpha = drawColor.alphaComponent
+            let needsLayer = hasStroke && hasFill && alpha < 0.999
+            let layerColor = needsLayer ? drawColor.withAlphaComponent(1.0).cgColor : drawColor.cgColor
+
+            if needsLayer {
+                ctx.saveGState()
+                ctx.setAlpha(alpha)
+                ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            }
+            if hasFill {
+                ctx.addPath(fillCGPath)
+                ctx.setFillColor(layerColor)
+                ctx.fillPath()
+            }
+            if hasStroke {
+                ctx.addPath(strokeCGPath)
+                ctx.setStrokeColor(layerColor)
+                ctx.setLineWidth(size * strokeWidthRatio)
+                ctx.setLineCap(.round)
+                ctx.setLineJoin(.round)
+                ctx.strokePath()
+            }
+            if needsLayer {
+                ctx.endTransparencyLayer()
+                ctx.restoreGState()
+            }
             return true
         }
         image.isTemplate = (color == nil)
@@ -292,20 +320,38 @@ private struct ActionGlyphShape: Shape {
     }
 }
 
+private struct ActionGlyphFillShape: Shape {
+    let glyph: ActionGlyph
+
+    func path(in rect: CGRect) -> Path {
+        glyph.fillPath(in: rect)
+    }
+}
+
 struct ActionGlyphView: View {
     let glyph: ActionGlyph
     var size: CGFloat = 16
     var strokeWidthRatio: CGFloat = 1.9 / 24.0
 
     var body: some View {
-        ActionGlyphShape(glyph: glyph)
-            .stroke(
-                style: StrokeStyle(
-                    lineWidth: size * strokeWidthRatio,
-                    lineCap: .round,
-                    lineJoin: .round
-                )
-            )
+        Rectangle()
+            .fill()
+            .mask {
+                ZStack {
+                    ActionGlyphFillShape(glyph: glyph)
+                        .fill(Color.white)
+                    ActionGlyphShape(glyph: glyph)
+                        .stroke(
+                            Color.white,
+                            style: StrokeStyle(
+                                lineWidth: size * strokeWidthRatio,
+                                lineCap: .round,
+                                lineJoin: .round
+                            )
+                        )
+                }
+                .compositingGroup()
+            }
             .frame(width: size, height: size)
             .accessibilityHidden(true)
     }
@@ -458,8 +504,11 @@ struct ToolButton: View {
                 } else if let symbol {
                     Image(systemName: symbol).font(.system(size: size, weight: .medium))
                 } else {
-                    MosaicIcon()
-                        .scaleEffect(buttonSize < 32 ? 0.78 : 1.0)
+                    ActionGlyphView(
+                        glyph: .mosaic,
+                        size: buttonSize < 32 ? 16.5 : 20,
+                        strokeWidthRatio: 1.9 / 24.0
+                    )
                 }
             }
             .frame(width: buttonSize, height: buttonSize).contentShape(Circle())

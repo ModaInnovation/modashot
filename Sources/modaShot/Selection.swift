@@ -2995,9 +2995,11 @@ private struct DirectToolButton: View {
             Group {
                 if let glyph = CaptureBar.directToolGlyph(for: tool) {
                     ActionGlyphView(glyph: glyph, size: 15.5, strokeWidthRatio: 1.9 / 24.0)
-                } else {
-                    Image(systemName: tool.symbol ?? "checkerboard.rectangle")
+                } else if let symbol = tool.symbol {
+                    Image(systemName: symbol)
                         .font(.system(size: 13, weight: .regular))
+                } else {
+                    ActionGlyphView(glyph: .mosaic, size: 15.5, strokeWidthRatio: 1.9 / 24.0)
                 }
             }
             .frame(width: 26, height: 26)

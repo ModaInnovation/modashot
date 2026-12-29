@@ -56,12 +56,31 @@ struct SelectionTools: View {
                 Menu {
                     ForEach(tools, id: \.self) { tool in
                         Button { model.choose(tool) } label: {
-                            Label(tr(tool.rawValue) + "　" + tool.key.uppercased(), systemImage: tool.symbol ?? "checkerboard.rectangle")
+                            if let symbol = tool.symbol {
+                                Label(tr(tool.rawValue) + "　" + tool.key.uppercased(), systemImage: symbol)
+                            } else {
+                                Label {
+                                    Text(tr(tool.rawValue) + "　" + tool.key.uppercased())
+                                } icon: {
+                                    Image(nsImage: ActionGlyph.mosaic.image(size: 15, strokeWidthRatio: 1.9 / 24.0))
+                                }
+                            }
                         }
                     }
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: model.tool.symbol ?? "checkerboard.rectangle").font(.system(size: 14, weight: .medium))
+                        if let symbol = model.tool.symbol {
+                            Image(systemName: symbol).font(.system(size: 14, weight: .medium))
+                        } else {
+                            Image(
+                                nsImage: ActionGlyph.mosaic.image(
+                                    size: 15.5,
+                                    strokeWidthRatio: 1.9 / 24.0,
+                                    color: NSColor.white.withAlphaComponent(0.92)
+                                )
+                            )
+                            .renderingMode(.original)
+                        }
                         Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).opacity(0.75)
                     }
                     .frame(minWidth: 34, minHeight: 26)
@@ -197,7 +216,7 @@ struct SelectionTools: View {
                 } else if let symbol = tool.symbol {
                     Image(systemName: symbol).font(.system(size: 13.5, weight: .medium))
                 } else {
-                    Image(systemName: "checkerboard.rectangle").font(.system(size: 13.5, weight: .medium))
+                    ActionGlyphView(glyph: .mosaic, size: 15.5, strokeWidthRatio: 1.9 / 24.0)
                 }
             }
             .frame(width: 26, height: 26)
