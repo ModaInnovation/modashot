@@ -30,7 +30,7 @@ enum Theme {
 
 enum ActionGlyph: CaseIterable, Equatable {
     case copy, save, dragImage, ocr, pin, edit, check
-    case close, pen, arrow, rect, text, mosaic, scrollCapture, more, chevronUp, chevronDown
+    case close, pen, arrow, rect, text, mosaic, shadow, scrollCapture, more, chevronUp, chevronDown
 
     func path(in rect: CGRect) -> Path {
         guard rect.origin.x.isFinite, rect.origin.y.isFinite, rect.size.width.isFinite, rect.size.height.isFinite, rect.size.width > 0, rect.size.height > 0 else { return Path() }
@@ -43,25 +43,23 @@ enum ActionGlyph: CaseIterable, Equatable {
         var path = Path()
         switch self {
         case .dragImage:
-            // 图片右下角叠加伸出边框的鼠标指针。
-            path.move(to: pt(9, 17))
-            path.addLine(to: pt(6, 17))
-            path.addQuadCurve(to: pt(4, 15), control: pt(4, 17))
+            // 开放式圆角图框 + 右下角向外拖出箭头。
+            path.move(to: pt(10.5, 16))
+            path.addLine(to: pt(6, 16))
+            path.addQuadCurve(to: pt(4, 14), control: pt(4, 16))
             path.addLine(to: pt(4, 6))
             path.addQuadCurve(to: pt(6, 4), control: pt(4, 4))
-            path.addLine(to: pt(16, 4))
-            path.addQuadCurve(to: pt(18, 6), control: pt(18, 4))
-            path.addLine(to: pt(18, 9))
-            path.move(to: pt(4, 13.5))
-            path.addLine(to: pt(8.5, 9))
-            path.addLine(to: pt(10, 10.5))
-            path.move(to: pt(11.5, 11.5))
-            path.addLine(to: pt(20, 14.5))
-            path.addLine(to: pt(16, 16))
-            path.addLine(to: pt(14.5, 20))
-            path.closeSubpath()
-            path.move(to: pt(16, 16))
+            path.addLine(to: pt(14, 4))
+            path.addQuadCurve(to: pt(16, 6), control: pt(16, 4))
+            path.addLine(to: pt(16, 10.5))
+            path.move(to: pt(4, 13.2))
+            path.addLine(to: pt(7.8, 9.6))
+            path.addLine(to: pt(10.2, 12.0))
+            path.move(to: pt(12.2, 12.2))
             path.addLine(to: pt(20, 20))
+            path.move(to: pt(15.5, 20))
+            path.addLine(to: pt(20, 20))
+            path.addLine(to: pt(20, 15.5))
 
         case .copy:
             let front = CGRect(
@@ -200,6 +198,12 @@ enum ActionGlyph: CaseIterable, Equatable {
                 cornerSize: CGSize(width: 2.0 * sx, height: 2.0 * sy)
             )
 
+        case .shadow:
+            path.addRoundedRect(
+                in: CGRect(x: rect.minX + 4 * sx, y: rect.minY + 4 * sy, width: 11.5 * sx, height: 11.5 * sy),
+                cornerSize: CGSize(width: 2.0 * sx, height: 2.0 * sy)
+            )
+
         case .scrollCapture:
             // Omni-directional 4-way scroll capture frame bounding 4...20
             path.addRoundedRect(
@@ -265,6 +269,25 @@ enum ActionGlyph: CaseIterable, Equatable {
                     )
                 }
             }
+            return path
+        case .shadow:
+            let sx = rect.width / 24
+            let sy = rect.height / 24
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: rect.minX + x * sx, y: rect.minY + y * sy)
+            }
+            var path = Path()
+            path.move(to: pt(15.5, 8.0))
+            path.addLine(to: pt(18.0, 8.0))
+            path.addQuadCurve(to: pt(20.0, 10.0), control: pt(20.0, 8.0))
+            path.addLine(to: pt(20.0, 18.0))
+            path.addQuadCurve(to: pt(18.0, 20.0), control: pt(20.0, 20.0))
+            path.addLine(to: pt(10.0, 20.0))
+            path.addQuadCurve(to: pt(8.0, 18.0), control: pt(8.0, 20.0))
+            path.addLine(to: pt(8.0, 15.5))
+            path.addLine(to: pt(13.5, 15.5))
+            path.addQuadCurve(to: pt(15.5, 13.5), control: pt(15.5, 15.5))
+            path.closeSubpath()
             return path
         default:
             return Path()
@@ -448,13 +471,27 @@ struct EditorDragHandle: View {
 
     var body: some View {
         ScreenshotDragButton(origin: .editor(model))
-            .frame(width: 28, height: 28)
+            .frame(width: 34, height: 28)
             .disabled(model.busy || model.cropping != nil)
     }
 }
 
 struct EditorToolbarTools: View {
     @ObservedObject var model: EditorModel
+    @ObservedObject var settings: ScreenshotSettings
+
+    init(model: EditorModel, settings: ScreenshotSettings? = nil) {
+        self.model = model
+        self.settings = settings ?? model.settings ?? Studio.shared.settings
+    }
+
+    private var toolGroups: [[DrawingTool]] {
+        let visible = settings.visibleEditorTools
+        let leading = visible.filter { $0 == .select }
+        let shapes = visible.filter { [.pen, .marker, .line, .arrow, .rect, .oval].contains($0) }
+        let extras = visible.filter { [.text, .number, .mosaic, .measure, .magnify, .crop].contains($0) }
+        return [leading, shapes, extras].filter { !$0.isEmpty }
+    }
 
     var body: some View {
         HStack(spacing: 1) {
@@ -465,18 +502,20 @@ struct EditorToolbarTools: View {
                 model.undo(true)
             }.disabled(!model.canRedo)
             Divider().frame(height: 16).padding(.horizontal, 4)
-            ForEach(DrawingTool.allCases, id: \.self) { tool in
-                if tool == .pen || tool == .text {
+            ForEach(Array(toolGroups.enumerated()), id: \.offset) { groupIndex, group in
+                if groupIndex > 0 {
                     Divider().frame(height: 16).padding(.horizontal, 2)
                 }
-                ToolButton(
-                    symbol: tool.symbol,
-                    title: tr(tool.rawValue) + "　" + tool.key.uppercased(),
-                    active: model.tool == tool,
-                    size: 14,
-                    buttonSize: 28
-                ) {
-                    model.choose(tool)
+                ForEach(group, id: \.self) { tool in
+                    ToolButton(
+                        symbol: tool.symbol,
+                        title: tr(tool.rawValue) + "　" + tool.key.uppercased(),
+                        active: model.tool == tool,
+                        size: 14,
+                        buttonSize: 28
+                    ) {
+                        model.choose(tool)
+                    }
                 }
             }
         }
@@ -710,6 +749,29 @@ struct EditorView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(model.ink.label ? .isSelected : [])
+            }
+            if ![.select, .crop, .mosaic, .magnify].contains(tool) {
+                Divider().frame(height: 14)
+                Button {
+                    var ink = model.ink
+                    ink.shadow.toggle()
+                    model.updateInk(ink)
+                } label: {
+                    HStack(spacing: 4) {
+                        ActionGlyphView(glyph: .shadow, size: 13.5, strokeWidthRatio: 1.9 / 24.0)
+                        Text(tr("阴影"))
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .foregroundStyle(model.ink.shadow ? Theme.accent : .primary)
+                    .background(model.ink.shadow ? Theme.accent.opacity(0.15) : .clear, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(model.ink.shadow ? tr("关闭阴影") : tr("开启阴影"))
+                .accessibilityLabel(tr("阴影"))
+                .accessibilityAddTraits(model.ink.shadow ? .isSelected : [])
             }
             if tool == .select {
                 Text(tr("点选标注可调整端点或属性"))

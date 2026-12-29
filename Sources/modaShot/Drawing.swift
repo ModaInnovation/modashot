@@ -134,7 +134,7 @@ struct Ink: Equatable, Codable {
         }
     }
     var bold = true
-    var shadow = true
+    var shadow = false
     var outline = false
     var label = true
     var dashed = false
@@ -146,20 +146,16 @@ struct Ink: Equatable, Codable {
             color = Self.palette[2]
             width = 18
             opacity = 0.5
-            shadow = false
         case .pen:
-            shadow = false
             width = 3
         case .number:
             fontSize = 30
             outline = true
         case .mosaic:
             width = 12
-            shadow = false
         case .measure, .magnify:
             color = Self.palette[5]
             width = 2
-            shadow = false
         default: break
         }
     }

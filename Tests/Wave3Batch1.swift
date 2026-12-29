@@ -269,10 +269,13 @@ struct Wave3Batch1Tests {
         }
     }
 
-    @Test("CaptureBar shows direct Pen tool, keeps expand toggle on compact widths, and disambiguates symbols")
+    @Test("CaptureBar shows direct tools in default order, supports custom order, keeps expand toggle on compact widths, and disambiguates symbols")
     @MainActor func captureBarDirectPenAndCompactExpand() {
-        #expect(CaptureBar.directAnnotationTools(compact: false) == [.pen, .arrow, .rect, .text, .mosaic])
-        #expect(CaptureBar.directAnnotationTools(compact: true) == [.pen, .arrow, .rect])
+        #expect(CaptureBar.directAnnotationTools(compact: false) == [.arrow, .rect, .mosaic, .text, .pen])
+        #expect(CaptureBar.directAnnotationTools(compact: true) == [.arrow, .rect, .mosaic])
+        let customOrder: [DrawingTool] = [.mosaic, .pen, .number, .arrow]
+        #expect(CaptureBar.directAnnotationTools(compact: false, configured: customOrder) == customOrder)
+        #expect(CaptureBar.directAnnotationTools(compact: true, configured: customOrder) == [.mosaic, .pen, .number])
         #expect(CaptureBar.directToolTooltip(for: .pen, annotating: false) == tr("画笔（标注中 P）"))
         #expect(CaptureBar.directToolTooltip(for: .pen, annotating: true) == tr("画笔") + "　P")
         #expect(CaptureBar.directToolTooltip(for: .arrow, annotating: false) == tr("箭头") + "　A")
@@ -284,6 +287,64 @@ struct Wave3Batch1Tests {
         #expect(CaptureBar.directToolGlyph(for: .text) == .text)
         #expect(CaptureBar.directToolGlyph(for: .mosaic) == .mosaic)
         #expect(CaptureBar.directToolGlyph(for: .select) == nil)
+    }
+
+    @Test("All drawing tools default shadow off while rememberStyles persists explicit shadow on")
+    @MainActor func shadowDefaultsOffAndPersistsWhenEnabled() throws {
+        for tool in DrawingTool.allCases {
+            #expect(Ink(tool).shadow == false, "Expected shadow off by default for \(tool)")
+        }
+        let suite = "modaShot.shadow.persist.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        var lineInk = Ink(.line)
+        lineInk.shadow = true
+        settings.store(lineInk, for: DrawingTool.line.key)
+        let reloaded = ScreenshotSettings(defaults: defaults)
+        #expect(reloaded.inks[DrawingTool.line.key]?.shadow == true)
+    }
+
+    @Test("Quick tools and editor hidden tools normalize, reorder, persist, and reset")
+    @MainActor func toolCustomizationPersistenceAndNormalization() throws {
+        let suite = "modaShot.tools.custom.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        #expect(settings.quickTools == ScreenshotSettings.defaultQuickTools)
+        #expect(settings.editorHiddenTools.isEmpty)
+
+        // Normalization removes select/crop, dedupes, caps at 6, and falls back when empty.
+        let messy: [DrawingTool] = [.select, .mosaic, .mosaic, .crop, .arrow, .pen, .rect, .text, .line, .oval]
+        #expect(ScreenshotSettings.normalizedQuickTools(messy) == [.mosaic, .arrow, .pen, .rect, .text, .line])
+        #expect(ScreenshotSettings.normalizedQuickTools([]) == ScreenshotSettings.defaultQuickTools)
+        #expect(ScreenshotSettings.normalizedQuickTools([.select, .crop]) == ScreenshotSettings.defaultQuickTools)
+
+        // Toggle respects maxQuickTools = 6 and minimum 1.
+        settings.toggleQuickTool(.line)
+        #expect(settings.quickTools.count == 6)
+        settings.toggleQuickTool(.oval)
+        #expect(settings.quickTools.count == 6)
+        settings.moveQuickTool(.mosaic, offset: -1)
+        #expect(settings.quickTools[1] == .mosaic)
+
+        // Editor hidden tools exclude select/crop and persist across reloads.
+        settings.toggleEditorTool(.select)
+        settings.toggleEditorTool(.crop)
+        #expect(settings.editorHiddenTools.isEmpty)
+        settings.toggleEditorTool(.measure)
+        settings.toggleEditorTool(.magnify)
+        #expect(!settings.visibleEditorTools.contains(.measure))
+        #expect(!settings.visibleEditorTools.contains(.magnify))
+
+        let reloaded = ScreenshotSettings(defaults: defaults)
+        #expect(reloaded.quickTools == settings.quickTools)
+        #expect(reloaded.editorHiddenTools == settings.editorHiddenTools)
+
+        reloaded.resetQuickTools()
+        reloaded.resetEditorTools()
+        #expect(reloaded.quickTools == ScreenshotSettings.defaultQuickTools)
+        #expect(reloaded.editorHiddenTools.isEmpty)
     }
 
     @Test("CaptureBar primary symbols and PreviewView Copy label collapse behave as specified")
@@ -365,9 +426,22 @@ struct Wave3Batch1Tests {
         for pt in emptyPoints {
             #expect(!mosaicFill.contains(pt), "Expected empty checkerboard cell at \(pt)")
         }
-        for glyph in ActionGlyph.allCases where glyph != .mosaic {
+        for glyph in ActionGlyph.allCases where glyph != .mosaic && glyph != .shadow {
             #expect(glyph.fillPath(in: grid).isEmpty, "Expected empty fillPath for \(glyph)")
         }
+
+        let shadowFill = ActionGlyph.shadow.fillPath(in: grid)
+        #expect(!shadowFill.isEmpty, "Expected non-empty fillPath for .shadow")
+        let shadowFillBounds = shadowFill.boundingRect
+        #expect(shadowFillBounds.minX >= 7.8 && shadowFillBounds.maxX <= 20.2, "Shadow fill X out of bounds: \(shadowFillBounds)")
+        #expect(shadowFillBounds.minY >= 7.8 && shadowFillBounds.maxY <= 20.2, "Shadow fill Y out of bounds: \(shadowFillBounds)")
+        let shadowUnion = ActionGlyph.shadow.path(in: grid).boundingRect.union(shadowFillBounds)
+        #expect(shadowUnion.minX >= 3.8 && shadowUnion.maxX <= 20.2, "Shadow union X out of bounds: \(shadowUnion)")
+        #expect(shadowUnion.minY >= 3.8 && shadowUnion.maxY <= 20.2, "Shadow union Y out of bounds: \(shadowUnion)")
+        #expect(shadowUnion.width >= 14.5 && shadowUnion.width <= 16.2, "Shadow width drift: \(shadowUnion.width)")
+        #expect(shadowUnion.height >= 14.5 && shadowUnion.height <= 16.2, "Shadow height drift: \(shadowUnion.height)")
+        #expect(abs(shadowUnion.midX - 12.0) <= 0.5, "Shadow midX drift: \(shadowUnion.midX)")
+        #expect(abs(shadowUnion.midY - 12.0) <= 0.5, "Shadow midY drift: \(shadowUnion.midY)")
 
         let moreImage = ActionGlyph.more.image(size: 15.5, strokeWidthRatio: 2.0 / 24.0)
         #expect(moreImage.isTemplate)

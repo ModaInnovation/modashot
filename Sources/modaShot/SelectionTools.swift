@@ -188,6 +188,24 @@ struct SelectionTools: View {
                 }
                 Divider().frame(height: 16).opacity(0.35)
             }
+            if ![.select, .crop, .mosaic, .magnify].contains(model.activeTool) {
+                Button {
+                    var ink = model.ink
+                    ink.shadow.toggle()
+                    model.updateInk(ink)
+                } label: {
+                    ActionGlyphView(glyph: .shadow, size: 15.0, strokeWidthRatio: 1.9 / 24.0)
+                        .frame(width: 26, height: 26)
+                        .foregroundStyle(model.ink.shadow ? Theme.accent : Color.white.opacity(0.84))
+                        .background(model.ink.shadow ? Theme.accent.opacity(0.22) : .clear, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(model.ink.shadow ? tr("关闭阴影") : tr("开启阴影"))
+                .accessibilityLabel(tr("阴影"))
+                .accessibilityAddTraits(model.ink.shadow ? .isSelected : [])
+                Divider().frame(height: 16).opacity(0.35)
+            }
             Button { model.undo() } label: {
                 Image(systemName: "arrow.uturn.backward").font(.system(size: 12.5, weight: .medium))
                     .frame(width: 26, height: 26).contentShape(Circle())
@@ -211,7 +229,9 @@ struct SelectionTools: View {
         let active = model.tool == tool
         return Button { model.choose(tool) } label: {
             Group {
-                if tool.symbol == "textformat" {
+                if let glyph = CaptureBar.directToolGlyph(for: tool) {
+                    ActionGlyphView(glyph: glyph, size: 15.5, strokeWidthRatio: 1.9 / 24.0)
+                } else if tool.symbol == "textformat" {
                     Text("T").font(.system(size: 15, weight: .semibold, design: .serif))
                 } else if let symbol = tool.symbol {
                     Image(systemName: symbol).font(.system(size: 13.5, weight: .medium))
