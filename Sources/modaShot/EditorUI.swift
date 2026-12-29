@@ -28,25 +28,9 @@ enum Theme {
     static let hudInnerStroke = Color.white.opacity(0.14)
 }
 
-private struct MosaicIcon: View {
-    var body: some View {
-        Canvas { context, size in
-            let shades = [0.28, 0.68, 0.44, 0.94, 0.8, 0.42, 1, 0.32,
-                          0.52, 1, 0.26, 0.7, 0.94, 0.36, 0.74, 0.48]
-            let side = size.width / 4
-            for (index, shade) in shades.enumerated() {
-                let rect = CGRect(x: CGFloat(index % 4) * side, y: CGFloat(index / 4) * side,
-                                  width: side, height: side)
-                context.opacity = shade
-                context.fill(Path(rect), with: .foreground)
-            }
-        }.frame(width: 20, height: 20).clipShape(RoundedRectangle(cornerRadius: 3))
-    }
-}
-
 enum ActionGlyph: CaseIterable, Equatable {
     case copy, save, dragImage, ocr, pin, edit, check
-    case close, pen, arrow, rect, text, mosaic, scrollCapture, more, chevronUp, chevronDown
+    case close, pen, arrow, rect, text, mosaic, shadow, scrollCapture, more, chevronUp, chevronDown
 
     func path(in rect: CGRect) -> Path {
         guard rect.origin.x.isFinite, rect.origin.y.isFinite, rect.size.width.isFinite, rect.size.height.isFinite, rect.size.width > 0, rect.size.height > 0 else { return Path() }
@@ -59,25 +43,23 @@ enum ActionGlyph: CaseIterable, Equatable {
         var path = Path()
         switch self {
         case .dragImage:
-            // 图片右下角叠加伸出边框的鼠标指针。
-            path.move(to: pt(9, 17))
-            path.addLine(to: pt(6, 17))
-            path.addQuadCurve(to: pt(4, 15), control: pt(4, 17))
+            // 开放式圆角图框 + 右下角向外拖出箭头。
+            path.move(to: pt(10.5, 16))
+            path.addLine(to: pt(6, 16))
+            path.addQuadCurve(to: pt(4, 14), control: pt(4, 16))
             path.addLine(to: pt(4, 6))
             path.addQuadCurve(to: pt(6, 4), control: pt(4, 4))
-            path.addLine(to: pt(16, 4))
-            path.addQuadCurve(to: pt(18, 6), control: pt(18, 4))
-            path.addLine(to: pt(18, 9))
-            path.move(to: pt(4, 13.5))
-            path.addLine(to: pt(8.5, 9))
-            path.addLine(to: pt(10, 10.5))
-            path.move(to: pt(11.5, 11.5))
-            path.addLine(to: pt(20, 14.5))
-            path.addLine(to: pt(16, 16))
-            path.addLine(to: pt(14.5, 20))
-            path.closeSubpath()
-            path.move(to: pt(16, 16))
+            path.addLine(to: pt(14, 4))
+            path.addQuadCurve(to: pt(16, 6), control: pt(16, 4))
+            path.addLine(to: pt(16, 10.5))
+            path.move(to: pt(4, 13.2))
+            path.addLine(to: pt(7.8, 9.6))
+            path.addLine(to: pt(10.2, 12.0))
+            path.move(to: pt(12.2, 12.2))
             path.addLine(to: pt(20, 20))
+            path.move(to: pt(15.5, 20))
+            path.addLine(to: pt(20, 20))
+            path.addLine(to: pt(20, 15.5))
 
         case .copy:
             let front = CGRect(
@@ -211,18 +193,16 @@ enum ActionGlyph: CaseIterable, Equatable {
             path.addLine(to: pt(15, 19))
 
         case .mosaic:
-            let corner = CGSize(width: 1.5 * sx, height: 1.5 * sy)
-            for origin in [(4.0, 4.0), (13.5, 4.0), (4.0, 13.5), (13.5, 13.5)] {
-                path.addRoundedRect(
-                    in: CGRect(
-                        x: rect.minX + origin.0 * sx,
-                        y: rect.minY + origin.1 * sy,
-                        width: 6.5 * sx,
-                        height: 6.5 * sy
-                    ),
-                    cornerSize: corner
-                )
-            }
+            path.addRoundedRect(
+                in: CGRect(x: rect.minX + 4 * sx, y: rect.minY + 4 * sy, width: 16 * sx, height: 16 * sy),
+                cornerSize: CGSize(width: 2.0 * sx, height: 2.0 * sy)
+            )
+
+        case .shadow:
+            path.addRoundedRect(
+                in: CGRect(x: rect.minX + 4 * sx, y: rect.minY + 4 * sy, width: 11.5 * sx, height: 11.5 * sy),
+                cornerSize: CGSize(width: 2.0 * sx, height: 2.0 * sy)
+            )
 
         case .scrollCapture:
             // Omni-directional 4-way scroll capture frame bounding 4...20
@@ -268,15 +248,86 @@ enum ActionGlyph: CaseIterable, Equatable {
         return path
     }
 
+    func fillPath(in rect: CGRect) -> Path {
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite, rect.size.width.isFinite, rect.size.height.isFinite, rect.size.width > 0, rect.size.height > 0 else { return Path() }
+        switch self {
+        case .mosaic:
+            let sx = rect.width / 24
+            let sy = rect.height / 24
+            let origin = 4.8
+            let cell = 3.6
+            var path = Path()
+            for row in 0..<4 {
+                for col in 0..<4 where (row + col).isMultiple(of: 2) {
+                    path.addRect(
+                        CGRect(
+                            x: rect.minX + (origin + Double(col) * cell) * sx,
+                            y: rect.minY + (origin + Double(row) * cell) * sy,
+                            width: cell * sx,
+                            height: cell * sy
+                        )
+                    )
+                }
+            }
+            return path
+        case .shadow:
+            let sx = rect.width / 24
+            let sy = rect.height / 24
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: rect.minX + x * sx, y: rect.minY + y * sy)
+            }
+            var path = Path()
+            path.move(to: pt(15.5, 8.0))
+            path.addLine(to: pt(18.0, 8.0))
+            path.addQuadCurve(to: pt(20.0, 10.0), control: pt(20.0, 8.0))
+            path.addLine(to: pt(20.0, 18.0))
+            path.addQuadCurve(to: pt(18.0, 20.0), control: pt(20.0, 20.0))
+            path.addLine(to: pt(10.0, 20.0))
+            path.addQuadCurve(to: pt(8.0, 18.0), control: pt(8.0, 20.0))
+            path.addLine(to: pt(8.0, 15.5))
+            path.addLine(to: pt(13.5, 15.5))
+            path.addQuadCurve(to: pt(15.5, 13.5), control: pt(15.5, 15.5))
+            path.closeSubpath()
+            return path
+        default:
+            return Path()
+        }
+    }
+
     func image(size: CGFloat = 16, strokeWidthRatio: CGFloat = 1.9 / 24.0, color: NSColor? = nil) -> NSImage {
         let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            ctx.addPath(self.path(in: rect).cgPath)
-            ctx.setStrokeColor((color ?? NSColor.black).cgColor)
-            ctx.setLineWidth(size * strokeWidthRatio)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.round)
-            ctx.strokePath()
+            let strokeCGPath = self.path(in: rect).cgPath
+            let fillCGPath = self.fillPath(in: rect).cgPath
+            let hasStroke = !strokeCGPath.isEmpty
+            let hasFill = !fillCGPath.isEmpty
+            let drawColor = color ?? NSColor.black
+            let alpha = drawColor.alphaComponent
+            let needsLayer = hasStroke && hasFill && alpha < 0.999
+            let layerColor = needsLayer ? drawColor.withAlphaComponent(1.0).cgColor : drawColor.cgColor
+
+            if needsLayer {
+                ctx.saveGState()
+                ctx.setAlpha(alpha)
+                ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            }
+            if hasFill {
+                ctx.addPath(fillCGPath)
+                ctx.setFillColor(layerColor)
+                ctx.fillPath()
+            }
+            if hasStroke {
+                ctx.addPath(strokeCGPath)
+                ctx.setStrokeColor(layerColor)
+                ctx.setLineWidth(size * strokeWidthRatio)
+                ctx.setLineCap(.round)
+                ctx.setLineJoin(.round)
+                ctx.strokePath()
+            }
+            if needsLayer {
+                ctx.endTransparencyLayer()
+                ctx.restoreGState()
+            }
             return true
         }
         image.isTemplate = (color == nil)
@@ -292,20 +343,38 @@ private struct ActionGlyphShape: Shape {
     }
 }
 
+private struct ActionGlyphFillShape: Shape {
+    let glyph: ActionGlyph
+
+    func path(in rect: CGRect) -> Path {
+        glyph.fillPath(in: rect)
+    }
+}
+
 struct ActionGlyphView: View {
     let glyph: ActionGlyph
     var size: CGFloat = 16
     var strokeWidthRatio: CGFloat = 1.9 / 24.0
 
     var body: some View {
-        ActionGlyphShape(glyph: glyph)
-            .stroke(
-                style: StrokeStyle(
-                    lineWidth: size * strokeWidthRatio,
-                    lineCap: .round,
-                    lineJoin: .round
-                )
-            )
+        Rectangle()
+            .fill()
+            .mask {
+                ZStack {
+                    ActionGlyphFillShape(glyph: glyph)
+                        .fill(Color.white)
+                    ActionGlyphShape(glyph: glyph)
+                        .stroke(
+                            Color.white,
+                            style: StrokeStyle(
+                                lineWidth: size * strokeWidthRatio,
+                                lineCap: .round,
+                                lineJoin: .round
+                            )
+                        )
+                }
+                .compositingGroup()
+            }
             .frame(width: size, height: size)
             .accessibilityHidden(true)
     }
@@ -402,13 +471,27 @@ struct EditorDragHandle: View {
 
     var body: some View {
         ScreenshotDragButton(origin: .editor(model))
-            .frame(width: 28, height: 28)
+            .frame(width: 34, height: 28)
             .disabled(model.busy || model.cropping != nil)
     }
 }
 
 struct EditorToolbarTools: View {
     @ObservedObject var model: EditorModel
+    @ObservedObject var settings: ScreenshotSettings
+
+    init(model: EditorModel, settings: ScreenshotSettings? = nil) {
+        self.model = model
+        self.settings = settings ?? model.settings ?? Studio.shared.settings
+    }
+
+    private var toolGroups: [[DrawingTool]] {
+        let visible = settings.visibleEditorTools
+        let leading = visible.filter { $0 == .select }
+        let shapes = visible.filter { [.pen, .marker, .line, .arrow, .rect, .oval].contains($0) }
+        let extras = visible.filter { [.text, .number, .mosaic, .measure, .magnify, .crop].contains($0) }
+        return [leading, shapes, extras].filter { !$0.isEmpty }
+    }
 
     var body: some View {
         HStack(spacing: 1) {
@@ -419,18 +502,20 @@ struct EditorToolbarTools: View {
                 model.undo(true)
             }.disabled(!model.canRedo)
             Divider().frame(height: 16).padding(.horizontal, 4)
-            ForEach(DrawingTool.allCases, id: \.self) { tool in
-                if tool == .pen || tool == .text {
+            ForEach(Array(toolGroups.enumerated()), id: \.offset) { groupIndex, group in
+                if groupIndex > 0 {
                     Divider().frame(height: 16).padding(.horizontal, 2)
                 }
-                ToolButton(
-                    symbol: tool.symbol,
-                    title: tr(tool.rawValue) + "　" + tool.key.uppercased(),
-                    active: model.tool == tool,
-                    size: 14,
-                    buttonSize: 28
-                ) {
-                    model.choose(tool)
+                ForEach(group, id: \.self) { tool in
+                    ToolButton(
+                        symbol: tool.symbol,
+                        title: tr(tool.rawValue) + "　" + tool.key.uppercased(),
+                        active: model.tool == tool,
+                        size: 14,
+                        buttonSize: 28
+                    ) {
+                        model.choose(tool)
+                    }
                 }
             }
         }
@@ -458,8 +543,11 @@ struct ToolButton: View {
                 } else if let symbol {
                     Image(systemName: symbol).font(.system(size: size, weight: .medium))
                 } else {
-                    MosaicIcon()
-                        .scaleEffect(buttonSize < 32 ? 0.78 : 1.0)
+                    ActionGlyphView(
+                        glyph: .mosaic,
+                        size: buttonSize < 32 ? 16.5 : 20,
+                        strokeWidthRatio: 1.9 / 24.0
+                    )
                 }
             }
             .frame(width: buttonSize, height: buttonSize).contentShape(Circle())
@@ -661,6 +749,29 @@ struct EditorView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(model.ink.label ? .isSelected : [])
+            }
+            if ![.select, .crop, .mosaic, .magnify].contains(tool) {
+                Divider().frame(height: 14)
+                Button {
+                    var ink = model.ink
+                    ink.shadow.toggle()
+                    model.updateInk(ink)
+                } label: {
+                    HStack(spacing: 4) {
+                        ActionGlyphView(glyph: .shadow, size: 13.5, strokeWidthRatio: 1.9 / 24.0)
+                        Text(tr("阴影"))
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .foregroundStyle(model.ink.shadow ? Theme.accent : .primary)
+                    .background(model.ink.shadow ? Theme.accent.opacity(0.15) : .clear, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(model.ink.shadow ? tr("关闭阴影") : tr("开启阴影"))
+                .accessibilityLabel(tr("阴影"))
+                .accessibilityAddTraits(model.ink.shadow ? .isSelected : [])
             }
             if tool == .select {
                 Text(tr("点选标注可调整端点或属性"))

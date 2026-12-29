@@ -295,7 +295,78 @@ final class ScreenshotSettings: ObservableObject {
     }
     @Published var windowShadow: Bool { didSet { defaults.set(windowShadow, forKey: "windowShadow") } }
     @Published var windowClear: Bool { didSet { defaults.set(windowClear, forKey: "windowClear") } }
+    nonisolated static let defaultQuickTools: [DrawingTool] = [.arrow, .rect, .mosaic, .text, .pen]
+    nonisolated static let customizableTools: [DrawingTool] = DrawingTool.allCases.filter { $0 != .select && $0 != .crop }
+    nonisolated static let maxQuickTools = 6
+
+    nonisolated static func normalizedQuickTools(_ tools: [DrawingTool]) -> [DrawingTool] {
+        let allowed = Set(customizableTools)
+        var seen = Set<DrawingTool>()
+        var result: [DrawingTool] = []
+        for tool in tools where allowed.contains(tool) && !seen.contains(tool) {
+            seen.insert(tool)
+            result.append(tool)
+            if result.count == maxQuickTools { break }
+        }
+        return result.isEmpty ? defaultQuickTools : result
+    }
+
     @Published var firstTool: DrawingTool { didSet { defaults.set(firstTool.key, forKey: "firstTool") } }
+    @Published var quickTools: [DrawingTool] {
+        didSet {
+            let normalized = Self.normalizedQuickTools(quickTools)
+            if quickTools != normalized {
+                quickTools = normalized
+                return
+            }
+            defaults.set(normalized.map(\.key), forKey: "quickAnnotationTools")
+        }
+    }
+    @Published var editorHiddenTools: Set<String> {
+        didSet {
+            let allowed = Set(Self.customizableTools.map(\.key))
+            let filtered = editorHiddenTools.intersection(allowed)
+            if editorHiddenTools != filtered {
+                editorHiddenTools = filtered
+                return
+            }
+            defaults.set(Array(filtered).sorted(), forKey: "editorHiddenTools")
+        }
+    }
+    var visibleEditorTools: [DrawingTool] {
+        DrawingTool.allCases.filter { $0 == .select || $0 == .crop || !editorHiddenTools.contains($0.key) }
+    }
+    func toggleQuickTool(_ tool: DrawingTool) {
+        guard Self.customizableTools.contains(tool) else { return }
+        if let idx = quickTools.firstIndex(of: tool) {
+            guard quickTools.count > 1 else { return }
+            quickTools.remove(at: idx)
+        } else if quickTools.count < Self.maxQuickTools {
+            quickTools.append(tool)
+        }
+    }
+    func moveQuickTool(_ tool: DrawingTool, offset: Int) {
+        guard let idx = quickTools.firstIndex(of: tool) else { return }
+        let target = idx + offset
+        guard quickTools.indices.contains(target) else { return }
+        var copy = quickTools
+        copy.swapAt(idx, target)
+        quickTools = copy
+    }
+    func resetQuickTools() {
+        quickTools = Self.defaultQuickTools
+    }
+    func toggleEditorTool(_ tool: DrawingTool) {
+        guard Self.customizableTools.contains(tool) else { return }
+        if editorHiddenTools.contains(tool.key) {
+            editorHiddenTools.remove(tool.key)
+        } else {
+            editorHiddenTools.insert(tool.key)
+        }
+    }
+    func resetEditorTools() {
+        editorHiddenTools = []
+    }
     @Published var hideDesktopIcons: Bool { didSet { defaults.set(hideDesktopIcons, forKey: "hideDesktopIcons") } }
     @Published var nameTemplate: String { didSet { defaults.set(nameTemplate, forKey: "nameTemplate") } }
     @Published var rememberStyles: Bool {
@@ -412,6 +483,14 @@ final class ScreenshotSettings: ObservableObject {
         gifSize = storedGifSize > 0 ? storedGifSize : 960
         let toolKey = defaults.string(forKey: "firstTool")
         firstTool = DrawingTool.allCases.first { $0.key == toolKey } ?? .arrow
+        if let savedQuickKeys = defaults.stringArray(forKey: "quickAnnotationTools") {
+            let decoded = savedQuickKeys.compactMap { key in DrawingTool.allCases.first { $0.key == key } }
+            quickTools = Self.normalizedQuickTools(decoded)
+        } else {
+            quickTools = Self.defaultQuickTools
+        }
+        let allowedKeys = Set(Self.customizableTools.map(\.key))
+        editorHiddenTools = Set((defaults.stringArray(forKey: "editorHiddenTools") ?? []).filter { allowedKeys.contains($0) })
     }
 }
 
@@ -662,6 +741,10 @@ struct ScreenshotSettingsView: View {
                     Toggle(tr("记住每种工具的样式"), isOn: $settings.rememberStyles).labelsHidden()
                 }
                 ModaSettingsDivider()
+                QuickToolsCustomizer(settings: settings)
+                ModaSettingsDivider()
+                EditorToolsCustomizer(settings: settings)
+                ModaSettingsDivider()
                 ModaSettingRow(tr("重置所有标注样式"), "arrow.counterclockwise") {
                     Button(tr("重置")) { confirmingReset = true }
                         .buttonStyle(ActionStyle(destructive: true))
@@ -674,6 +757,259 @@ struct ScreenshotSettingsView: View {
                 }
             }
         }
+    }
+}
+
+private struct ToolGlyphBadge: View {
+    let tool: DrawingTool
+    var size: CGFloat = 13.5
+
+    var body: some View {
+        if let glyph = CaptureBar.directToolGlyph(for: tool) {
+            ActionGlyphView(glyph: glyph, size: size, strokeWidthRatio: 1.9 / 24.0)
+        } else if let symbol = tool.symbol {
+            Image(systemName: symbol).font(.system(size: size - 1.5, weight: .medium))
+        } else {
+            ActionGlyphView(glyph: .mosaic, size: size, strokeWidthRatio: 1.9 / 24.0)
+        }
+    }
+}
+
+private struct ToolChipFlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .greatestFiniteMagnitude
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            usedWidth = max(usedWidth, x + size.width)
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: proposal.width ?? usedWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+private struct QuickToolsCustomizer: View {
+    @ObservedObject var settings: ScreenshotSettings
+
+    private var isCustomized: Bool {
+        settings.quickTools != ScreenshotSettings.defaultQuickTools
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(tr("选区快捷工具"))
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(ModaTheme.ink)
+                    Text(tr("勾选并排序在截图快捷栏直接显示的工具（最多 6 个，窄屏显示前 3 个）。"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(ModaTheme.quiet)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                if isCustomized {
+                    Button(tr("恢复默认"), action: settings.resetQuickTools)
+                        .buttonStyle(ActionStyle(size: .small))
+                }
+            }
+
+            ToolChipFlowLayout(spacing: 6) {
+                ForEach(Array(settings.quickTools.enumerated()), id: \.element) { index, tool in
+                    HStack(spacing: 4) {
+                        ToolGlyphBadge(tool: tool, size: 13)
+                            .foregroundStyle(ModaTheme.accentText)
+                        Text(tr(tool.rawValue))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(ModaTheme.ink)
+                            .lineLimit(1)
+                        HStack(spacing: 1) {
+                            Button {
+                                settings.moveQuickTool(tool, offset: -1)
+                            } label: {
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .frame(width: 16, height: 18)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(index == 0)
+                            .opacity(index == 0 ? 0.3 : 0.75)
+                            .help(tr("左移"))
+                            .accessibilityLabel(tr("左移"))
+
+                            Button {
+                                settings.moveQuickTool(tool, offset: 1)
+                            } label: {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .frame(width: 16, height: 18)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(index == settings.quickTools.count - 1)
+                            .opacity(index == settings.quickTools.count - 1 ? 0.3 : 0.75)
+                            .help(tr("右移"))
+                            .accessibilityLabel(tr("右移"))
+
+                            if settings.quickTools.count > 1 {
+                                Button {
+                                    settings.toggleQuickTool(tool)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                        .frame(width: 16, height: 18)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .opacity(0.65)
+                                .help(tr("移除"))
+                                .accessibilityLabel(tr("移除"))
+                            }
+                        }
+                        .foregroundStyle(ModaTheme.ink)
+                    }
+                    .padding(.leading, 8)
+                    .padding(.trailing, 4)
+                    .frame(height: 26)
+                    .background(ModaTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(ModaTheme.accent.opacity(0.42), lineWidth: 0.8)
+                    )
+                }
+            }
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 6)], spacing: 6) {
+                ForEach(ScreenshotSettings.customizableTools, id: \.self) { tool in
+                    let selected = settings.quickTools.contains(tool)
+                    let lockedAtMax = !selected && settings.quickTools.count >= ScreenshotSettings.maxQuickTools
+                    Button {
+                        settings.toggleQuickTool(tool)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(selected ? ModaTheme.accent : ModaTheme.quiet)
+                            ToolGlyphBadge(tool: tool, size: 13)
+                                .foregroundStyle(selected ? ModaTheme.accentText : ModaTheme.ink)
+                            Text(tr(tool.rawValue))
+                                .font(.system(size: 12, weight: selected ? .medium : .regular))
+                                .foregroundStyle(ModaTheme.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 28)
+                        .background(
+                            selected ? ModaTheme.accent.opacity(0.12) : ModaTheme.card,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(selected ? ModaTheme.accent.opacity(0.45) : ModaTheme.line, lineWidth: 0.8)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(lockedAtMax || (selected && settings.quickTools.count == 1))
+                    .opacity(lockedAtMax ? 0.42 : 1)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        }
+        .padding(.vertical, 12)
+    }
+}
+
+private struct EditorToolsCustomizer: View {
+    @ObservedObject var settings: ScreenshotSettings
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(tr("编辑器工具栏"))
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(ModaTheme.ink)
+                    Text(tr("取消勾选不常用的标注工具可精简编辑器顶部工具栏。"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(ModaTheme.quiet)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                if !settings.editorHiddenTools.isEmpty {
+                    Button(tr("恢复默认"), action: settings.resetEditorTools)
+                        .buttonStyle(ActionStyle(size: .small))
+                }
+            }
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 6)], spacing: 6) {
+                ForEach(ScreenshotSettings.customizableTools, id: \.self) { tool in
+                    let visible = !settings.editorHiddenTools.contains(tool.key)
+                    Button {
+                        settings.toggleEditorTool(tool)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: visible ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(visible ? ModaTheme.accent : ModaTheme.quiet)
+                            ToolGlyphBadge(tool: tool, size: 13)
+                                .foregroundStyle(visible ? ModaTheme.accentText : ModaTheme.ink)
+                            Text(tr(tool.rawValue))
+                                .font(.system(size: 12, weight: visible ? .medium : .regular))
+                                .foregroundStyle(ModaTheme.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 28)
+                        .background(
+                            visible ? ModaTheme.accent.opacity(0.12) : ModaTheme.card,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(visible ? ModaTheme.accent.opacity(0.45) : ModaTheme.line, lineWidth: 0.8)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(visible ? .isSelected : [])
+                }
+            }
+        }
+        .padding(.vertical, 12)
     }
 }
 

@@ -2560,8 +2560,8 @@ struct CaptureBar: View {
         }
     }
 
-    static func directAnnotationTools(compact: Bool) -> [DrawingTool] {
-        compact ? [.pen, .arrow, .rect] : [.pen, .arrow, .rect, .text, .mosaic]
+    static func directAnnotationTools(compact: Bool, configured: [DrawingTool] = ScreenshotSettings.defaultQuickTools) -> [DrawingTool] {
+        compact ? Array(configured.prefix(3)) : configured
     }
 
     static func directToolTooltip(for tool: DrawingTool, annotating: Bool) -> String {
@@ -2588,7 +2588,7 @@ struct CaptureBar: View {
 
     @ViewBuilder private var directAnnotationStrip: some View {
         HStack(spacing: 1) {
-            ForEach(Self.directAnnotationTools(compact: compactBar), id: \.self) { tool in
+            ForEach(Self.directAnnotationTools(compact: compactBar, configured: settings.quickTools), id: \.self) { tool in
                 DirectToolButton(
                     tool: tool,
                     isActive: session.annotating && session.inlineEditor?.tool == tool,
@@ -2995,9 +2995,11 @@ private struct DirectToolButton: View {
             Group {
                 if let glyph = CaptureBar.directToolGlyph(for: tool) {
                     ActionGlyphView(glyph: glyph, size: 15.5, strokeWidthRatio: 1.9 / 24.0)
-                } else {
-                    Image(systemName: tool.symbol ?? "checkerboard.rectangle")
+                } else if let symbol = tool.symbol {
+                    Image(systemName: symbol)
                         .font(.system(size: 13, weight: .regular))
+                } else {
+                    ActionGlyphView(glyph: .mosaic, size: 15.5, strokeWidthRatio: 1.9 / 24.0)
                 }
             }
             .frame(width: 26, height: 26)

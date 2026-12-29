@@ -806,3 +806,12 @@
 "拖动即可划词取字，Esc 退出" = "Drag to select text. Press Esc to exit.";
 "划词取字失败" = "Select Text failed";
 "已复制所选文字" = "Copied selected text";
+"关闭阴影" = "Disable Shadow";
+"开启阴影" = "Enable Shadow";
+"选区快捷工具" = "Quick Selection Tools";
+"勾选并排序在截图快捷栏直接显示的工具（最多 6 个，窄屏显示前 3 个）。" = "Choose and reorder tools shown directly on the capture bar (up to 6; first 3 on narrow screens).";
+"编辑器工具栏" = "Editor Toolbar Tools";
+"取消勾选不常用的标注工具可精简编辑器顶部工具栏。" = "Uncheck less-used annotation tools to simplify the editor toolbar.";
+"左移" = "Move Left";
+"右移" = "Move Right";
+"复制图片　⌘C，点按箭头选择方式" = "Copy Image  ⌘C. Click the arrow for copy options.";

@@ -65,7 +65,7 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             return [
                 .newCapture, .flexibleSpace, .annotationTools, .flexibleSpace,
                 .scanText, .liveText, .pinImage, .photoTools, .recent, .space,
-                .dragImage, .copyImage, .saveImage,
+                .dragImage, .saveImage, .copyImage,
             ]
         }
         return [.flexibleSpace, .recent, .space, .recordAgain, .exportClip]
@@ -89,7 +89,18 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
             return item
         }
         if id == .annotationTools, let editor {
-            return hostedItem(tr("标注工具"), EditorToolbarTools(model: editor))
+            let settings = editor.settings ?? Studio.shared.settings
+            let item = hostedItem(tr("标注工具"), EditorToolbarTools(model: editor, settings: settings))
+            if let host = item.view {
+                settings.$editorHiddenTools
+                    .receive(on: RunLoop.main)
+                    .sink { [weak host] _ in
+                        guard let host else { return }
+                        host.layoutSubtreeIfNeeded()
+                        host.setFrameSize(host.fittingSize)
+                    }.store(in: &toolbarUpdates)
+            }
+            return item
         }
         if id == .dragImage, let editor {
             return hostedItem(tr("拖出图片"), EditorDragHandle(model: editor))
@@ -131,8 +142,11 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         case .pinImage: set(tr("置顶图片"), "pin", help: tr("置顶图片"))
         case .photoTools: set(tr("更多工具"), "ellipsis.circle")
         case .recent: set(tr("最近捕捉与打开图片"), "clock.arrow.circlepath")
-        case .copyImage: set(tr("复制"), "square.on.square", help: tr("复制图片　⌘C"))
-        case .saveImage: set(tr("保存"), help: tr("保存图片　⌘S，点按箭头选择格式"))
+        case .copyImage: set(tr("复制"), help: tr("复制图片　⌘C，点按箭头选择方式"))
+        case .saveImage:
+            item.label = tr("保存")
+            item.toolTip = tr("保存图片　⌘S，点按箭头选择格式")
+            item.image = ActionGlyph.save.image(size: 15.5, strokeWidthRatio: 1.9 / 24.0)
         case .recordAgain: set(tr("重录"), "arrow.counterclockwise", help: tr("重新录制"))
         case .exportClip:
             set(tr("导出 MP4"), help: tr("导出选定片段　⌘S"))
@@ -157,7 +171,10 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
                     item?.toolTip = key.title + (name.map { "　" + $0 } ?? "")
                 }.store(in: &toolbarUpdates)
         }
-        if id == .saveImage || id == .exportClip {
+        if id == .saveImage {
+            item.visibilityPriority = .high
+        }
+        if id == .copyImage || id == .exportClip {
             item.visibilityPriority = .high
             if #available(macOS 26.0, *) {
                 item.style = .prominent
