@@ -140,13 +140,16 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     private(set) var feedbackWindow: FeedbackWindow?
     private var restoreSettings = false
     let diagnostics: DiagnosticCenter
+    private var diagnosticRun: DiagnosticRun?
     let keys: GlobalKeys
     private var status: NSStatusItem?
     private var selection: SelectionSession? {
         didSet {
+            guard oldValue !== selection else { return }
+            oldValue?.trace?.stop()
             oldValue?.trace = nil
             if let selection {
-                selection.trace = SelectionDiagnostics(center: diagnostics, captureID: selection.diagnosticID)
+                selection.trace = DiagnosticSession(center: diagnostics, category: "selection", id: selection.diagnosticID)
                 selection.recordSelectionEvent(selection.suspended ? "restoring" : "started")
             }
         }
@@ -243,6 +246,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         guard launch.claimInstance(onReopenFailure: { [weak self] error in
             self?.diagnostics.recordError(error, category: "launch", event: "reopen_failed")
         }) else { exit(0) }
+        diagnosticRun = DiagnosticRun(center: diagnostics)
         diagnostics.info(
             category: "app",
             event: "launched",
@@ -1574,6 +1578,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         return .terminateNow
     }
     func applicationWillTerminate(_ notification: Notification) {
+        selection = nil
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         for observer in workspaceObservers { workspaceCenter.removeObserver(observer) }
         workspaceObservers.removeAll()
@@ -1585,6 +1590,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         keys.stop()
         _ = recordings.cleanExported(excluding: [])
         try? FileManager.default.removeItem(at: sessionURL)
+        diagnosticRun?.finish()
     }
 }
 
@@ -1867,10 +1873,11 @@ extension Studio {
                 picker.latestContent = { [displayCache, weak picker] in
                     try await displayCache.latest(excluding: picker?.overlayWindowIDs ?? [], for: generation)
                 }
+                let presenting = DispatchTime.now()
                 try await picker.present()
                 if selection === picker {
                     endOverlayCancelKeys()
-                    picker.recordSelectionEvent("interactive")
+                    picker.recordSelectionEvent("interactive", since: presenting)
                 }
             } catch {
                 guard selection === picker else { return }

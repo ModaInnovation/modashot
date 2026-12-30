@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import Combine
 import ModaDesign
+import ModaDiagnostics
 import ModaPermissions
 import ScreenCaptureKit
 import SwiftUI
@@ -432,11 +433,20 @@ struct SelectionCoordinates {
 
 @MainActor
 final class SelectionSession: ObservableObject {
-    lazy var diagnosticID = String(UUID().uuidString.prefix(8))
-    var trace: SelectionDiagnostics?
+    let diagnosticID = UUID()
+    var trace: DiagnosticSession?
 
-    func recordSelectionEvent(_ event: String, notice: NSWindow? = nil) {
-        trace?.record(event, picker: self, window: active?.window, notice: notice)
+    func recordSelectionEvent(_ event: StaticString, notice: NSWindow? = nil, since start: DispatchTime? = nil) {
+        guard let trace else { return }
+        var fields = DiagnosticEnvironment.windowFields(for: active?.window, prompt: notice)
+        fields["mode"] = mode.diagnosticKey
+        fields["scope"] = scope.diagnosticKey
+        fields["panels"] = String(visiblePanelCount)
+        fields["freezePending"] = String(freezeCapturePending)
+        fields["frozenDisplays"] = String(frames.count)
+        fields["annotating"] = String(annotating)
+        fields["hasMarks"] = String(hasAnnotations)
+        trace.record(event, fields: fields, since: start)
     }
 
     @Published private(set) var phase: CapturePhase = .picking
@@ -655,6 +665,7 @@ final class SelectionSession: ObservableObject {
         alert.addButton(withTitle: tr("继续滚动"))
         alert.addButton(withTitle: tr("取消")).keyEquivalent = "\u{1b}"
         scrollConfirmation = alert
+        let requested = DispatchTime.now()
         recordSelectionEvent("scroll_prompt_requested")
         alert.beginSheetModal(for: panel) { [weak self, weak alert] response in
             // AppKit 回调时确认框仍挂在父窗口上，等它拆下后再关闭遮罩或取回键盘。
@@ -662,15 +673,15 @@ final class SelectionSession: ObservableObject {
                 guard let self, let alert, self.scrollConfirmation === alert else { return }
                 self.scrollConfirmation = nil
                 if response == .alertFirstButtonReturn {
-                    self.recordSelectionEvent("scroll_prompt_confirmed")
+                    self.recordSelectionEvent("scroll_prompt_confirmed", since: requested)
                     self.beginScroll(axis, in: view)
                 } else {
                     view.window?.makeKey()
-                    self.recordSelectionEvent("scroll_prompt_cancelled")
+                    self.recordSelectionEvent("scroll_prompt_cancelled", since: requested)
                 }
             }
         }
-        recordSelectionEvent("scroll_prompt_shown")
+        recordSelectionEvent("scroll_prompt_shown", since: requested)
     }
 
     private func dismissScrollConfirmation() {

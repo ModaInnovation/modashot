@@ -147,7 +147,7 @@ struct OverlayLaunchTests {
         let suite = "modaShot.error.\(folder.lastPathComponent)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         let diagnostics = DiagnosticCenter(directoryURL: folder, appName: "modaShot")
-        let studio = Studio(defaults: defaults, diagnostics: diagnostics)
+        let studio = Studio(defaults: defaults, recordings: RecordingStore(root: folder), diagnostics: diagnostics)
         let content = try await SCShareableContent.currentProcess
         let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: studio.settings) { picker, outcome in
             studio.finishSelection(picker, outcome) { Issue.record($0) }
@@ -164,12 +164,15 @@ struct OverlayLaunchTests {
         let panels = visibleOverlayPanels(for: session)
         let panel = try #require(panels.first { $0.screen != NSScreen.pointerDisplay } ?? panels.first)
         let view = try #require(panel.selectionView)
+        panel.title = "PrivatePanelTitle"
+        session.shot.sourceApp = "PrivateSourceApp"
+        session.shot.folder = URL(fileURLWithPath: "/Users/Example/PrivateFolder")
         session.activate(view, onClick: true)
         view.selection = CGRect(x: 40, y: 50, width: 400, height: 334)
         session.updateArea(view.selection)
         session.setAnnotating(true, tool: .number)
         let model = try #require(session.inlineEditor)
-        model.put(Mark(tool: .number, a: view.selection.center, b: .zero, ink: Ink(.number), text: "7"))
+        model.put(Mark(tool: .text, a: view.selection.center, b: .zero, ink: Ink(.text), text: "PrivateAnnotation"))
         session.startScroll(.down)
         try await Smoke.respondToScrollConfirmation(on: panel, confirm: false)
 
@@ -193,50 +196,93 @@ struct OverlayLaunchTests {
         #expect(studio.discarded.available)
         #expect(session.trace == nil)
         let entries = diagnostics.recentEntries(category: "selection")
-        let captureID = try #require(entries.first?.fields["captureID"])
-        #expect(entries.allSatisfy { $0.fields["captureID"] == captureID })
+        let traceID = try #require(entries.first?.fields["traceID"])
+        #expect(entries.allSatisfy { $0.fields["traceID"] == traceID && $0.fields["elapsedMs"] != nil })
         #expect(entries.first?.event == "started" && entries.last?.event == "suspended")
         #expect(entries.contains { $0.event == "annotated" && $0.fields["hasMarks"] == "true" })
         #expect(entries.contains { $0.event == "scroll_prompt_shown" && $0.fields["focus"] == "sheet" })
-        #expect(entries.contains { $0.event == "scroll_prompt_cancelled" })
+        #expect(entries.contains { $0.event == "scroll_prompt_cancelled" && $0.fields["durationMs"] != nil })
         let error = try #require(entries.first { $0.event == "error_notice" })
         #expect(error.fields["mouseEnabled"] == "true" && error.fields["sameDisplay"] == "true")
         #expect(error.fields["promptLevel"] == String(notice.level.rawValue))
         #expect(error.fields["panelLevel"] == String(panel.level.rawValue))
+        #expect(error.fields["displayCount"] == String(NSScreen.screens.count))
+        #expect(error.fields["promptDisplay"] == error.fields["panelDisplay"])
+        #expect(error.fields["promptMouseEnabled"] == "false")
         #expect(entries.contains { $0.event == "cancel_requested" })
-        #expect(!entries.contains { $0.fields.values.contains("Test background error") })
-        let saved = await diagnostics.recentLogsAsync()
-        #expect(saved.contains(captureID) && saved.contains("scroll_prompt_cancelled"))
-    }
 
-    @Test("A stalled queue records a single warning, then the response latency")
-    func stalledSelectionQueue() async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let center = DiagnosticCenter(directoryURL: folder, appName: "modaShot")
-        let queue = DispatchQueue(label: "modaShot.tests.stalled-selection")
-        queue.suspend()
-        let watch = Task {
-            try await SelectionDiagnostics.watchMainQueue(
-                center: center, captureID: "test", queue: queue, interval: .milliseconds(10))
-        }
-        func waitForEvent(_ name: String) async {
-            for _ in 0..<100 {
-                if center.recentEntries(category: "selection").last?.event == name { return }
-                try? await Task.sleep(for: .milliseconds(10))
+        studio.restoreDiscarded()
+        #expect(studio.hasActiveSelection && !session.suspended)
+        #expect(session.inlineEditor === model && model.edits.marks.count == 1)
+        let resumed = try #require(session.trace)
+        #expect(resumed.traceID == traceID)
+        #expect(resumed.recentEntries(limit: 3).map(\.event) == ["suspended", "restoring", "restored"])
+        session.cancel()
+        let finished = diagnostics.recentEntries(category: "runtime").filter { $0.event == "activity_finished" }
+        #expect(finished.count == 2 && finished.allSatisfy { $0.fields["traceID"] == traceID })
+
+        let contributor = studio.makeDiagnosticContributor(editor: model)
+        let archive = folder.appendingPathComponent("diagnostics.zip")
+        try await DiagnosticBundleExporter.exportArchiveAsync(
+            center: diagnostics,
+            extraSectionsProvider: { contributor.diagnosticSections() },
+            extraAttachmentsProvider: { contributor.diagnosticAttachments() },
+            to: archive)
+        let output = folder.appendingPathComponent("export")
+        let unzip = Process()
+        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        unzip.arguments = ["-x", "-k", archive.path, output.path]
+        try unzip.run()
+        unzip.waitUntilExit()
+        try #require(unzip.terminationStatus == 0)
+        let files = try FileManager.default.contentsOfDirectory(atPath: output.path)
+        #expect(files.sorted() == ["environment.json", "report.md", "runtime.log", "sections.json"])
+        for file in files {
+            let text = try String(contentsOf: output.appendingPathComponent(file), encoding: .utf8)
+            for forbidden in ["PrivatePanelTitle", "PrivateSourceApp", "PrivateFolder", "PrivateAnnotation",
+                              "Test background error", "\"typedText\"", "\"characters\"", "\"note\"", "\"keyCode\""] {
+                #expect(!text.contains(forbidden))
+            }
+            if file == "runtime.log" {
+                #expect(text.contains(traceID) && text.contains("scroll_prompt_cancelled") && text.contains("restored"))
             }
         }
-        await waitForEvent("main_queue_delayed")
-        queue.resume()
-        await waitForEvent("main_queue_resumed")
-        watch.cancel()
-        _ = await watch.result
-        let entries = center.recentEntries(category: "selection")
-        #expect(entries.map(\.event) == ["main_queue_delayed", "main_queue_resumed"])
-        #expect(entries.first?.level == .warning)
-        #expect(entries.allSatisfy { $0.fields["captureID"] == "test" })
-        let delay = try #require(entries.last?.fields["delayMs"].flatMap(Int.init))
-        #expect(delay >= 30)
+    }
+
+    @Test("Failure and termination end the active trace even when a picker is retained")
+    @MainActor func selectionTraceLifetime() async throws {
+        _ = NSApplication.shared
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "modaShot.trace.\(folder.lastPathComponent)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let center = DiagnosticCenter(directoryURL: folder, appName: "modaShot")
+        let studio = Studio(defaults: defaults, recordings: RecordingStore(root: folder), diagnostics: center)
+        func begin() -> SelectionSession {
+            let picker = SelectionSession(mode: .shot, scope: .window, content: nil, settings: studio.settings) { picker, outcome in
+                studio.finishSelection(picker, outcome) { _ in }
+            }
+            studio.setSelectionForTest(picker)
+            return picker
+        }
+        let first = begin()
+        let trace = try #require(first.trace)
+        first.fail(ShotError("Private failure"))
+        #expect(first.trace == nil && !studio.hasActiveSelection)
+        let second = begin()
+        let next = try #require(second.trace)
+        #expect(next.traceID != trace.traceID)
+        trace.record("late")
+        #expect(trace.recentEntries().map(\.event) == ["started", "failed"])
+        studio.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        #expect(second.trace == nil)
+        next.record("late")
+        #expect(next.recentEntries().map(\.event) == ["started"])
+        let summaries = center.recentEntries(category: "runtime").filter { $0.event == "activity_finished" }
+        #expect(summaries.compactMap { $0.fields["traceID"] } == [trace.traceID, next.traceID])
         await center.flushAsync()
     }
 
