@@ -250,7 +250,7 @@ struct Smoke {
         try check(!review.annotating && model.tool == .select && view.canConfirmDoubleClick(at: view.selection.center),
             "收起标注工具后应恢复选择工具与双击确认。")
         key(view, kVK_ANSI_A, character: "a")
-        try check(review.annotating && model.tool == .arrow, "动作态按 A 应一步直接进入标注态并选中箭头工具。")
+        try check(review.annotationPanel == .quick && model.tool == .arrow, "动作态按 A 应直接打开箭头选项。")
         let sizeBefore = model.ink.width
         key(view, kVK_ANSI_RightBracket, character: "]")
         try check(model.ink.width > sizeBefore, "内联标注态按 ] 应增大线宽。")
@@ -258,7 +258,7 @@ struct Smoke {
         try check(model.ink.width == sizeBefore, "内联标注态按 [ 应减小线宽。")
         review.setAnnotating(false)
         key(view, kVK_ANSI_E, character: "e")
-        try check(review.annotating && model.tool == prefs.firstTool, "动作态按 E 应进入内联标注态并选中默认工具。")
+        try check(review.annotationPanel == .allTools && model.tool == prefs.firstTool, "动作态按 E 应展开全部工具并选中默认工具。")
         key(view, kVK_ANSI_L, character: "l")
         try check(review.annotating && model.tool == .line && results.isEmpty, "标注态按 L 应切直线而非触发滚动长图。")
         key(view, kVK_ANSI_O, character: "o")

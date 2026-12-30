@@ -255,6 +255,11 @@ struct Wave3Batch2Tests {
         #expect(ids.contains(.annotationTools))
         let handle = try #require(bar.items.first { $0.itemIdentifier == .dragImage })
         #expect(handle.view != nil && handle.visibilityPriority == .high)
+        let actionIDs: [NSToolbarItem.Identifier] = [.scanText, .liveText, .pinImage, .photoTools, .recent, .saveImage]
+        for id in actionIDs {
+            let icon = try #require(bar.items.first { $0.itemIdentifier == id }?.image)
+            #expect(icon.isTemplate && icon.size == NSSize(width: 20, height: 20))
+        }
         let saveIndex = try #require(ids.firstIndex(of: .saveImage))
         let copyIndex = try #require(ids.firstIndex(of: .copyImage))
         #expect(saveIndex < copyIndex)
@@ -284,6 +289,7 @@ struct Wave3Batch2Tests {
         win.isReleasedWhenClosed = false
         win.editor = model
         let button = ScreenshotDragButton.Button(origin: .editor(model))
+        #expect(button.image?.isTemplate == true)
         win.contentView = button
         win.orderFrontRegardless()
         defer { win.orderOut(nil) }

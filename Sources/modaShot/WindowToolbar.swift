@@ -123,10 +123,13 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         if id != .newCapture && id != .recent && id != .photoTools {
             item.action = #selector(performToolbarAction(_:))
         }
-        func set(_ name: String, _ symbol: String? = nil, help: String? = nil) {
+        func set(_ name: String, _ symbol: String? = nil, glyph: ActionGlyph? = nil, help: String? = nil) {
             item.label = name
             item.toolTip = help ?? name
-            if let symbol {
+            if let glyph {
+                item.image = glyph.editorToolbarImage
+                item.image?.accessibilityDescription = name
+            } else if let symbol {
                 item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)
             } else {
                 item.title = name
@@ -137,16 +140,13 @@ extension MainWindow: NSToolbarDelegate, NSMenuDelegate {
         case .shot: set(tr("截图"), Mode.shot.symbol)
         case .gif: set("GIF")
         case .movie: set(tr("录视频"), Mode.video.symbol)
-        case .scanText: set(tr("识别文字"), "text.viewfinder", help: tr("识别并复制文字"))
-        case .liveText: set(tr("划词取字"), "character.cursor.ibeam", help: tr("划词取字　Esc 退出"))
-        case .pinImage: set(tr("置顶图片"), "pin", help: tr("置顶图片"))
-        case .photoTools: set(tr("更多工具"), "ellipsis.circle")
-        case .recent: set(tr("最近捕捉与打开图片"), "clock.arrow.circlepath")
+        case .scanText: set(tr("识别文字"), glyph: .ocr, help: tr("识别并复制文字"))
+        case .liveText: set(tr("划词取字"), glyph: .liveText, help: tr("划词取字　Esc 退出"))
+        case .pinImage: set(tr("置顶图片"), glyph: .pin)
+        case .photoTools: set(tr("更多工具"), glyph: .moreCircle)
+        case .recent: set(tr("最近捕捉与打开图片"), glyph: .recent)
         case .copyImage: set(tr("复制"), help: tr("复制图片　⌘C，点按箭头选择方式"))
-        case .saveImage:
-            item.label = tr("保存")
-            item.toolTip = tr("保存图片　⌘S，点按箭头选择格式")
-            item.image = ActionGlyph.save.image(size: 15.5, strokeWidthRatio: 1.9 / 24.0)
+        case .saveImage: set(tr("保存"), glyph: .save, help: tr("保存图片　⌘S，点按箭头选择格式"))
         case .recordAgain: set(tr("重录"), "arrow.counterclockwise", help: tr("重新录制"))
         case .exportClip:
             set(tr("导出 MP4"), help: tr("导出选定片段　⌘S"))

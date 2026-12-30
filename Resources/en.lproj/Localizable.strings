@@ -733,6 +733,7 @@
 "重置「%@」？" = "Reset “%@”?";
 "方案名称、范围、截图后动作和保存位置会恢复默认，快捷键不受影响。" = "The name, scope, after-capture action and save location return to their defaults. The shortcut is kept.";
 "收起标注工具　E" = "Collapse Annotation Tools  E";
+"[ / ] 粗细　⌘Z 撤销　E 展开全部工具　↩ 完成　Esc 取消" = "[ / ] Size   ⌘Z Undo   E All Tools   ↩ Done   Esc Cancel";
 "V/A/R/O/T 切换工具　E 收起工具　Esc 取消" = "V/A/R/O/T Tools   E Close Tools   Esc Cancel";
 "V/A/R/O/T/M 切换工具　[ / ] 粗细　⌘Z 撤销　E 收起工具　↩ 完成　Esc 取消" = "V/A/R/O/T/M Tools   [ / ] Size   ⌘Z Undo   E Close Tools   ↩ Done   Esc Cancel";
 "展开或收起标注工具" = "Show or Hide Annotation Tools";

@@ -114,7 +114,10 @@ struct Ink: Equatable, Codable {
             blue = rgb.blueComponent
         }
     }
-    private var rgb = RGB(palette[0])
+    // 与保存画笔时走同一次色彩空间转换，避免直接比较两种表示的 NSColor。
+    private static let paletteRGB = palette.map(RGB.init)
+    private var rgb = paletteRGB[0]
+    var paletteIndex: Int? { Self.paletteRGB.firstIndex(of: rgb) }
     var color: NSColor {
         get { NSColor(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1) }
         set { rgb = RGB(newValue) }
