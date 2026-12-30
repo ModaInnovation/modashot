@@ -842,6 +842,11 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         showErrorAlert(error)
     }
     private func showErrorAlert(_ error: Error) {
+        // 上一次保存或导出的错误可能迟到。模态框会落在新选区背后，阻断鼠标和键盘。
+        if let selection, let screen = selection.activeScreen ?? NSScreen.pointerDisplay ?? NSScreen.main {
+            showScanNotice(error.localizedDescription, on: screen, duration: .seconds(5))
+            return
+        }
         let a = NSAlert()
         a.messageText = "modaShot"
         a.informativeText = error.localizedDescription
@@ -2132,14 +2137,15 @@ extension Studio {
         scanNoticeText = nil
     }
 
-    func showScanNotice(_ text: String, on screen: NSScreen, action: (title: String, perform: () -> Void)? = nil) {
+    func showScanNotice(_ text: String, on screen: NSScreen, duration: Duration? = nil,
+        action: (title: String, perform: () -> Void)? = nil) {
         dismissScanNotice()
         let frame = screen.visibleFrame
         let measured = NSAttributedString(
             string: text + (action?.title ?? ""),
             attributes: [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize(for: .regular), weight: .medium)]
         ).size().width
-        let width = max(208, ceil(measured) + (action == nil ? 44 : 84))
+        let width = min(frame.width - 24, max(208, ceil(measured) + (action == nil ? 44 : 84)))
         let panel = floatingPanel(
             HStack(spacing: 6) {
                 Text(text).font(.callout.weight(.medium)).lineLimit(1)
@@ -2161,7 +2167,7 @@ extension Studio {
         scanNotice = panel
         scanNoticeText = text
         Task { [weak self, weak panel] in
-            try? await Task.sleep(for: action == nil ? .milliseconds(1250) : .seconds(6))
+            try? await Task.sleep(for: duration ?? (action == nil ? .milliseconds(1250) : .seconds(6)))
             guard let self, let panel, scanNotice === panel else { return }
             dismissScanNotice()
         }

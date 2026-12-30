@@ -769,6 +769,7 @@ final class SelectionSession: ObservableObject {
         })
     }
     var isClosed: Bool { closed }
+    var activeScreen: NSScreen? { active?.screen }
     var hasShareableContent: Bool { content != nil }
     var visiblePanelCount: Int { panels.filter(\.isVisible).count }
     // 第一帧取到后调用，返回最新的窗口列表。

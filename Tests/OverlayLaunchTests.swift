@@ -1,4 +1,5 @@
 import AppKit
+import ModaDiagnostics
 import ScreenCaptureKit
 import Testing
 @testable import modaShot
@@ -137,6 +138,58 @@ struct OverlayLaunchTests {
         #expect(first.visiblePanelCount == 0)
         second.cancel()
         #expect(second.visiblePanelCount == 0)
+    }
+
+    @Test("A delayed error during annotation leaves the active overlay interactive")
+    @MainActor func errorDuringSelection() async throws {
+        _ = NSApplication.shared
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "modaShot.error.\(folder.lastPathComponent)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let diagnostics = DiagnosticCenter(directoryURL: folder, appName: "modaShot")
+        let studio = Studio(defaults: defaults, diagnostics: diagnostics)
+        let content = try await SCShareableContent.currentProcess
+        let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: studio.settings) { picker, outcome in
+            studio.finishSelection(picker, outcome) { Issue.record($0) }
+        }
+        defer {
+            session.abandon()
+            studio.dismissScanNotice()
+            studio.discarded.clear()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        studio.setSelectionForTest(session)
+        session.show()
+        let panels = visibleOverlayPanels(for: session)
+        let panel = try #require(panels.first { $0.screen != NSScreen.pointerDisplay } ?? panels.first)
+        let view = try #require(panel.selectionView)
+        session.activate(view, onClick: true)
+        view.selection = CGRect(x: 40, y: 50, width: 400, height: 334)
+        session.updateArea(view.selection)
+        session.setAnnotating(true, tool: .number)
+        let model = try #require(session.inlineEditor)
+        model.put(Mark(tool: .number, a: view.selection.center, b: .zero, ink: Ink(.number), text: "7"))
+
+        // 旧实现会进入隐藏的模态循环，回归时终止该循环并让断言报错。
+        let abortIfModal = Timer(timeInterval: 0.3, repeats: false) { _ in
+            MainActor.assumeIsolated { NSApp.abortModal() }
+        }
+        RunLoop.main.add(abortIfModal, forMode: .modalPanel)
+        studio.error(ShotError("Test background error"))
+        abortIfModal.invalidate()
+        let notice = try #require(studio.scanNotice)
+        #expect(notice.isVisible && notice.ignoresMouseEvents && notice.screen == panel.screen)
+        #expect(notice.level.rawValue > panel.level.rawValue)
+        #expect(diagnostics.recentErrors().last?.event == "error")
+        #expect(session.inlineEditor === model && model.edits.marks.count == 1)
+        let esc = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: panel.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53))
+        panel.sendEvent(esc)
+        #expect(!studio.hasActiveSelection && session.suspended && session.visiblePanelCount == 0)
+        #expect(studio.discarded.available)
+        await diagnostics.flushAsync()
     }
 
     @Test @MainActor func teardownClearsLatestContentHandler() throws {
