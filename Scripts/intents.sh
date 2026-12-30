@@ -99,11 +99,17 @@ if [[ -f "$repo_root/Package.swift" ]]; then
         *) scratch="$repo_root/$scratch" ;;
     esac
     bin_dir=$(swift build -c release --arch arm64 --package-path "$repo_root" --scratch-path "$scratch" --show-bin-path)
-    if [[ ! -e "$bin_dir/ModaDesign.swiftmodule" && ! -e "$bin_dir/Modules/ModaDesign.swiftmodule" ]]; then
-        swift build -c release --arch arm64 --package-path "$repo_root" --scratch-path "$scratch"
-        bin_dir=$(swift build -c release --arch arm64 --package-path "$repo_root" --scratch-path "$scratch" --show-bin-path)
+    # 独立的 swiftc 也需要 ModaDiagnostics 依赖的 C 模块映射。Swift Build 和原生 SwiftPM 的产物布局不同。
+    if [[ "$bin_dir" == */Products/Release ]]; then
+        diagnostics_map="${bin_dir%/Products/Release}/Intermediates.noindex/GeneratedModuleMaps/CModaDiagnostics.modulemap"
+    else
+        diagnostics_map="$bin_dir/CModaDiagnostics.build/module.modulemap"
     fi
-    extra_flags+=(-I "$bin_dir" -F "$bin_dir")
+    if [[ ! -f "$diagnostics_map" ||
+          ( ! -e "$bin_dir/ModaDesign.swiftmodule" && ! -e "$bin_dir/Modules/ModaDesign.swiftmodule" ) ]]; then
+        swift build -c release --arch arm64 --package-path "$repo_root" --scratch-path "$scratch"
+    fi
+    extra_flags+=(-I "$bin_dir" -F "$bin_dir" -Xcc "-fmodule-map-file=$diagnostics_map")
     if [[ -d "$bin_dir/Modules" ]]; then
         extra_flags+=(-I "$bin_dir/Modules")
     fi
