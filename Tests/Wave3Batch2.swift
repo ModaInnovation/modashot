@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import ModaAppCore
+import ScreenCaptureKit
 import SwiftUI
 import Testing
 @testable import modaShot
@@ -402,14 +403,53 @@ struct Wave3Batch2Tests {
         #expect(decision == .excludeApp)
     }
 
-    @Test("Discard-annotations alert sits above fullscreen SelectionPanel")
-    @MainActor func discardAnnotationsAlertLevel() {
-        let panelLevel = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
-        let alert = NSAlert()
-        SelectionSession.configureDiscardAnnotationsAlert(alert)
-        #expect(alert.window.level.rawValue > panelLevel.rawValue)
-        #expect(alert.window.collectionBehavior.contains(.canJoinAllSpaces))
-        #expect(alert.window.collectionBehavior.contains(.fullScreenAuxiliary))
+    @Test("Scrolling confirmation stays on the active display and preserves annotations on cancel")
+    @MainActor func discardAnnotationsAlertLevel() async throws {
+        _ = NSApplication.shared
+        let content = try await SCShareableContent.currentProcess
+        let suite = "modaShot.scroll.confirm.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var captures = 0
+        let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: ScreenshotSettings(defaults: defaults)) {
+            _, outcome in
+            if case .capture = outcome { captures += 1 }
+        }
+        defer { session.abandon() }
+        session.show()
+        let panels = NSApp.windows.compactMap { $0 as? SelectionPanel }.filter { $0.selectionView?.session === session }
+        let panel = try #require(panels.first { $0.screen != NSScreen.screens.first } ?? panels.first)
+        let view = try #require(panel.selectionView)
+        session.activate(view, onClick: true)
+        view.selection = CGRect(x: 40, y: 50, width: 400, height: 334)
+        session.updateArea(view.selection)
+        session.setAnnotating(true, tool: .number)
+        let model = try #require(session.inlineEditor)
+        model.put(Mark(tool: .number, a: view.selection.center, b: .zero, ink: Ink(.number), text: "7"))
+
+        session.startScroll(.right)
+        let sheet = try #require(panel.attachedSheet)
+        #expect(sheet.isVisible && sheet.screen == panel.screen)
+        #expect(sheet.level.rawValue >= panel.level.rawValue)
+        #expect(sheet.sheetParent === panel)
+        session.startScroll(.down)
+        #expect(panel.sheets.count == 1)
+        try await Smoke.respondToScrollConfirmation(on: panel, confirm: false)
+        #expect(panel.attachedSheet == nil && captures == 0)
+        #expect(session.annotating && session.inlineEditor === model && model.edits.marks.count == 1)
+
+        session.startScroll(.down)
+        #expect(panel.attachedSheet != nil)
+        session.cancel()
+        #expect(session.suspended && panel.attachedSheet == nil)
+        session.resume()
+        #expect(session.inlineEditor === model && model.edits.marks.count == 1)
+
+        session.startScroll(.right)
+        try await Smoke.respondToScrollConfirmation(on: panel, confirm: true)
+        #expect(session.isClosed && captures == 1)
+        #expect(session.shot.scroll == .right && session.shot.annotations == nil)
+        #expect(session.visiblePanelCount == 0)
     }
 
     @Test("Long single-line text does not soft-wrap during editing and matches committed height")

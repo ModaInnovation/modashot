@@ -433,7 +433,7 @@ struct SelectionCoordinates {
 @MainActor
 final class SelectionSession: ObservableObject {
     @Published private(set) var phase: CapturePhase = .picking
-    var confirmDiscardAnnotations: (() -> Bool)?
+    private var scrollConfirmation: NSAlert?
     @Published var mode: Mode {
         didSet {
             if mode != oldValue {
@@ -628,12 +628,44 @@ final class SelectionSession: ObservableObject {
     }
 
     func startScroll(_ axis: ScrollAxis = .down) {
-        guard !closed, !multiArea, !shot.isPrivate, let view = active, scope == .area,
+        guard !closed, !suspended, scrollConfirmation == nil, !multiArea, !shot.isPrivate,
+            let view = active, scope == .area,
             view.selection.width >= 4, view.selection.height >= 4 else { return }
-        if hasAnnotations {
-            let confirmed = confirmDiscardAnnotations?() ?? Self.presentDiscardAnnotationsAlert()
-            guard confirmed else { return }
+        guard hasAnnotations else {
+            beginScroll(axis, in: view)
+            return
         }
+        // runModal 会把确认框降到全屏遮罩下方。把它挂在选区所在的面板上，随面板一起显示和关闭。
+        guard let panel = view.window else { return }
+        pendingAction = nil
+        let alert = NSAlert()
+        alert.messageText = tr("清空当前标注并开始滚动长图？")
+        alert.informativeText = tr("选区上的内联标注在滚动长图中无法保留。")
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: tr("继续滚动"))
+        alert.addButton(withTitle: tr("取消")).keyEquivalent = "\u{1b}"
+        scrollConfirmation = alert
+        alert.beginSheetModal(for: panel) { [weak self, weak alert] response in
+            // AppKit 回调时确认框仍挂在父窗口上，等它拆下后再关闭遮罩或取回键盘。
+            DispatchQueue.main.async {
+                guard let self, let alert, self.scrollConfirmation === alert else { return }
+                self.scrollConfirmation = nil
+                if response == .alertFirstButtonReturn {
+                    self.beginScroll(axis, in: view)
+                } else {
+                    view.window?.makeKey()
+                }
+            }
+        }
+    }
+
+    private func dismissScrollConfirmation() {
+        guard let sheet = scrollConfirmation?.window else { return }
+        scrollConfirmation = nil
+        sheet.sheetParent?.endSheet(sheet, returnCode: .cancel)
+    }
+
+    private func beginScroll(_ axis: ScrollAxis, in view: SelectionView) {
         annotationPanel = .hidden
         inspecting = false
         inlineEditor?.canvas?.finishEditing(cancel: true)
@@ -646,25 +678,6 @@ final class SelectionSession: ObservableObject {
         if mode != .shot { mode = .shot }
         transition(to: .scrolling)
         confirm()
-    }
-
-    static let discardAlertLevel = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
-
-    static func configureDiscardAnnotationsAlert(_ alert: NSAlert) {
-        alert.messageText = tr("清空当前标注并开始滚动长图？")
-        alert.informativeText = tr("选区上的内联标注在滚动长图中无法保留。")
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: tr("继续滚动"))
-        alert.addButton(withTitle: tr("取消"))
-        alert.window.level = discardAlertLevel
-        alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-    }
-
-    private static func presentDiscardAnnotationsAlert() -> Bool {
-        let alert = NSAlert()
-        configureDiscardAnnotationsAlert(alert)
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        return alert.runModal() == .alertFirstButtonReturn
     }
 
     private func detachEditor() {
@@ -1267,6 +1280,7 @@ final class SelectionSession: ObservableObject {
         guard view !== active, !closed else { return }
         // 鼠标经过另一块屏幕时保留当前选区，按下后才开始重新框选。
         guard !reviewing || onClick else { return }
+        dismissScrollConfirmation()
         pendingAction = nil
         detachEditor()
         active?.suspendArea()
@@ -1393,6 +1407,7 @@ final class SelectionSession: ObservableObject {
     }
     func cancel() {
         guard !closed, !suspended else { return }
+        dismissScrollConfirmation()
         // 正在输入的文字先落成标注，恢复时才不会少。
         inlineEditor?.canvas?.finishEditing()
         let marked = panels.contains { $0.selectionView?.draftEditor?.edits.marks.isEmpty == false }
@@ -1419,6 +1434,7 @@ final class SelectionSession: ObservableObject {
     func abandon() {
         guard !closed else { return }
         closed = true
+        dismissScrollConfirmation()
         suspendedFailure = nil
         transition(to: .idle)
         annotationPanel = .hidden
