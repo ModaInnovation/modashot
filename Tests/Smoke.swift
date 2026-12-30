@@ -179,12 +179,16 @@ struct Smoke {
 
     @MainActor static func respondToScrollConfirmation(on panel: SelectionPanel, confirm: Bool) async throws {
         guard let sheet = panel.attachedSheet else { throw ShotError("未显示清空标注确认框。") }
+        // 并发 UI 测试共用一个应用，其他测试的窗口会暂时抢走默认按钮的回车键。
+        if !sheet.isKeyWindow { sheet.makeKey() }
         let key = confirm ? "\r" : "\u{1b}"
         let event = NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
             windowNumber: sheet.windowNumber, context: nil, characters: key, charactersIgnoringModifiers: key,
             isARepeat: false, keyCode: UInt16(confirm ? kVK_Return : kVK_Escape))
-        guard let event, sheet.performKeyEquivalent(with: event) else { throw ShotError("确认框未响应按键。") }
+        guard let event, panel.attachedSheet === sheet, sheet.performKeyEquivalent(with: event) else {
+            throw ShotError(confirm ? "确认框未响应回车。" : "确认框未响应 Esc。")
+        }
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }

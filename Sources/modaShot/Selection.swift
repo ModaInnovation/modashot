@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import Combine
 import ModaDesign
+import ModaDiagnostics
 import ModaPermissions
 import ScreenCaptureKit
 import SwiftUI
@@ -432,6 +433,22 @@ struct SelectionCoordinates {
 
 @MainActor
 final class SelectionSession: ObservableObject {
+    let diagnosticID = UUID()
+    var trace: DiagnosticSession?
+
+    func recordSelectionEvent(_ event: StaticString, notice: NSWindow? = nil, since start: DispatchTime? = nil) {
+        guard let trace else { return }
+        var fields = DiagnosticEnvironment.windowFields(for: active?.window, prompt: notice)
+        fields["mode"] = mode.diagnosticKey
+        fields["scope"] = scope.diagnosticKey
+        fields["panels"] = String(visiblePanelCount)
+        fields["freezePending"] = String(freezeCapturePending)
+        fields["frozenDisplays"] = String(frames.count)
+        fields["annotating"] = String(annotating)
+        fields["hasMarks"] = String(hasAnnotations)
+        trace.record(event, fields: fields, since: start)
+    }
+
     @Published private(set) var phase: CapturePhase = .picking
     private var scrollConfirmation: NSAlert?
     @Published var mode: Mode {
@@ -574,7 +591,10 @@ final class SelectionSession: ObservableObject {
                 guard let self else { return }
                 self.pendingAction = nil
                 let hasMarks = !edits.marks.isEmpty
-                if self.hasAnnotations != hasMarks { self.hasAnnotations = hasMarks }
+                if self.hasAnnotations != hasMarks {
+                    self.hasAnnotations = hasMarks
+                    if hasMarks { self.recordSelectionEvent("annotated") }
+                }
             }
     }
 
@@ -645,22 +665,28 @@ final class SelectionSession: ObservableObject {
         alert.addButton(withTitle: tr("继续滚动"))
         alert.addButton(withTitle: tr("取消")).keyEquivalent = "\u{1b}"
         scrollConfirmation = alert
+        let requested = DispatchTime.now()
+        recordSelectionEvent("scroll_prompt_requested")
         alert.beginSheetModal(for: panel) { [weak self, weak alert] response in
             // AppKit 回调时确认框仍挂在父窗口上，等它拆下后再关闭遮罩或取回键盘。
             DispatchQueue.main.async {
                 guard let self, let alert, self.scrollConfirmation === alert else { return }
                 self.scrollConfirmation = nil
                 if response == .alertFirstButtonReturn {
+                    self.recordSelectionEvent("scroll_prompt_confirmed", since: requested)
                     self.beginScroll(axis, in: view)
                 } else {
                     view.window?.makeKey()
+                    self.recordSelectionEvent("scroll_prompt_cancelled", since: requested)
                 }
             }
         }
+        recordSelectionEvent("scroll_prompt_shown", since: requested)
     }
 
     private func dismissScrollConfirmation() {
         guard let sheet = scrollConfirmation?.window else { return }
+        recordSelectionEvent("scroll_prompt_dismissed")
         scrollConfirmation = nil
         sheet.sheetParent?.endSheet(sheet, returnCode: .cancel)
     }
@@ -1249,8 +1275,11 @@ final class SelectionSession: ObservableObject {
     // 等系统把键盘交出去之后再取回，立即取回会被随后的切换覆盖。
     fileprivate func reclaimKeyboard() {
         DispatchQueue.main.async { [weak self] in
-            guard let self, !closed, !suspended, !freezing, NSApp.keyWindow == nil, NSApp.modalWindow == nil else { return }
+            guard let self, !closed, !suspended, !freezing else { return }
+            if active?.window?.isKeyWindow != true { recordSelectionEvent("focus_lost") }
+            guard NSApp.keyWindow == nil, NSApp.modalWindow == nil else { return }
             active?.window?.makeKey()
+            recordSelectionEvent("focus_reclaim_attempted")
         }
     }
     func show() {
@@ -1408,6 +1437,7 @@ final class SelectionSession: ObservableObject {
     }
     func cancel() {
         guard !closed, !suspended else { return }
+        recordSelectionEvent("cancel_requested")
         dismissScrollConfirmation()
         // 正在输入的文字先落成标注，恢复时才不会少。
         inlineEditor?.canvas?.finishEditing()
@@ -1420,6 +1450,7 @@ final class SelectionSession: ObservableObject {
         inspecting = false
         pendingAction = nil
         for panel in panels { panel.orderOut(nil) }
+        recordSelectionEvent("suspended")
         completion(self, .dismissed(active?.screen))
     }
     func resume() {
@@ -1431,6 +1462,7 @@ final class SelectionSession: ObservableObject {
         }
         for panel in panels { panel.orderFrontRegardless() }
         active?.window?.makeKey()
+        recordSelectionEvent("restored")
     }
     func abandon() {
         guard !closed else { return }
@@ -1680,6 +1712,11 @@ final class SelectionSession: ObservableObject {
     }
     func finish(_ outcome: Outcome) {
         guard !closed else { return }
+        switch outcome {
+        case .capture, .batch, .dragged: recordSelectionEvent("confirmed")
+        case .dismissed: recordSelectionEvent("dismissed")
+        case .failed: recordSelectionEvent("failed")
+        }
         if case .capture = outcome {
             if mode.isMovie {
                 transition(to: .recording)
