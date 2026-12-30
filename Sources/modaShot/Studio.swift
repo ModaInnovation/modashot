@@ -142,7 +142,15 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     let diagnostics: DiagnosticCenter
     let keys: GlobalKeys
     private var status: NSStatusItem?
-    private var selection: SelectionSession?
+    private var selection: SelectionSession? {
+        didSet {
+            oldValue?.trace = nil
+            if let selection {
+                selection.trace = SelectionDiagnostics(center: diagnostics, captureID: selection.diagnosticID)
+                selection.recordSelectionEvent(selection.suspended ? "restoring" : "started")
+            }
+        }
+    }
     let discarded = DiscardedCapture()
     private let displayCache = DisplayCaptureCache()
     var screenLayout = Studio.currentScreenLayout()
@@ -845,6 +853,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         // 上一次保存或导出的错误可能迟到。模态框会落在新选区背后，阻断鼠标和键盘。
         if let selection, let screen = selection.activeScreen ?? NSScreen.pointerDisplay ?? NSScreen.main {
             showScanNotice(error.localizedDescription, on: screen, duration: .seconds(5))
+            selection.recordSelectionEvent("error_notice", notice: scanNotice)
             return
         }
         let a = NSAlert()
@@ -1859,7 +1868,10 @@ extension Studio {
                     try await displayCache.latest(excluding: picker?.overlayWindowIDs ?? [], for: generation)
                 }
                 try await picker.present()
-                if selection === picker { endOverlayCancelKeys() }
+                if selection === picker {
+                    endOverlayCancelKeys()
+                    picker.recordSelectionEvent("interactive")
+                }
             } catch {
                 guard selection === picker else { return }
                 picker.fail(error)
@@ -2336,7 +2348,7 @@ extension Mode {
     }
 }
 
-private extension Scope {
+extension Scope {
     var diagnosticKey: String {
         switch self {
         case .area: "area"

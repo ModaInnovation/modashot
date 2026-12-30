@@ -170,6 +170,8 @@ struct OverlayLaunchTests {
         session.setAnnotating(true, tool: .number)
         let model = try #require(session.inlineEditor)
         model.put(Mark(tool: .number, a: view.selection.center, b: .zero, ink: Ink(.number), text: "7"))
+        session.startScroll(.down)
+        try await Smoke.respondToScrollConfirmation(on: panel, confirm: false)
 
         // 旧实现会进入隐藏的模态循环，回归时终止该循环并让断言报错。
         let abortIfModal = Timer(timeInterval: 0.3, repeats: false) { _ in
@@ -189,7 +191,53 @@ struct OverlayLaunchTests {
         panel.sendEvent(esc)
         #expect(!studio.hasActiveSelection && session.suspended && session.visiblePanelCount == 0)
         #expect(studio.discarded.available)
-        await diagnostics.flushAsync()
+        #expect(session.trace == nil)
+        let entries = diagnostics.recentEntries(category: "selection")
+        let captureID = try #require(entries.first?.fields["captureID"])
+        #expect(entries.allSatisfy { $0.fields["captureID"] == captureID })
+        #expect(entries.first?.event == "started" && entries.last?.event == "suspended")
+        #expect(entries.contains { $0.event == "annotated" && $0.fields["hasMarks"] == "true" })
+        #expect(entries.contains { $0.event == "scroll_prompt_shown" && $0.fields["focus"] == "sheet" })
+        #expect(entries.contains { $0.event == "scroll_prompt_cancelled" })
+        let error = try #require(entries.first { $0.event == "error_notice" })
+        #expect(error.fields["mouseEnabled"] == "true" && error.fields["sameDisplay"] == "true")
+        #expect(error.fields["promptLevel"] == String(notice.level.rawValue))
+        #expect(error.fields["panelLevel"] == String(panel.level.rawValue))
+        #expect(entries.contains { $0.event == "cancel_requested" })
+        #expect(!entries.contains { $0.fields.values.contains("Test background error") })
+        let saved = await diagnostics.recentLogsAsync()
+        #expect(saved.contains(captureID) && saved.contains("scroll_prompt_cancelled"))
+    }
+
+    @Test("A stalled queue records a single warning, then the response latency")
+    func stalledSelectionQueue() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let center = DiagnosticCenter(directoryURL: folder, appName: "modaShot")
+        let queue = DispatchQueue(label: "modaShot.tests.stalled-selection")
+        queue.suspend()
+        let watch = Task {
+            try await SelectionDiagnostics.watchMainQueue(
+                center: center, captureID: "test", queue: queue, interval: .milliseconds(10))
+        }
+        func waitForEvent(_ name: String) async {
+            for _ in 0..<100 {
+                if center.recentEntries(category: "selection").last?.event == name { return }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        await waitForEvent("main_queue_delayed")
+        queue.resume()
+        await waitForEvent("main_queue_resumed")
+        watch.cancel()
+        _ = await watch.result
+        let entries = center.recentEntries(category: "selection")
+        #expect(entries.map(\.event) == ["main_queue_delayed", "main_queue_resumed"])
+        #expect(entries.first?.level == .warning)
+        #expect(entries.allSatisfy { $0.fields["captureID"] == "test" })
+        let delay = try #require(entries.last?.fields["delayMs"].flatMap(Int.init))
+        #expect(delay >= 30)
+        await center.flushAsync()
     }
 
     @Test @MainActor func teardownClearsLatestContentHandler() throws {
