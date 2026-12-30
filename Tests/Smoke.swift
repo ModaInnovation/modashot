@@ -177,6 +177,19 @@ struct Smoke {
         print("系统语言匹配、英文资源、切换和持久化通过")
     }
 
+    @MainActor static func respondToScrollConfirmation(on panel: SelectionPanel, confirm: Bool) async throws {
+        guard let sheet = panel.attachedSheet else { throw ShotError("未显示清空标注确认框。") }
+        let key = confirm ? "\r" : "\u{1b}"
+        let event = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: sheet.windowNumber, context: nil, characters: key, charactersIgnoringModifiers: key,
+            isARepeat: false, keyCode: UInt16(confirm ? kVK_Return : kVK_Escape))
+        guard let event, sheet.performKeyEquivalent(with: event) else { throw ShotError("确认框未响应按键。") }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
     @MainActor static func checkSelectionReview() async throws {
         let content = try await SCShareableContent.currentProcess
         guard let screen = NSScreen.main,
@@ -455,9 +468,12 @@ struct Smoke {
             scrollResult = (outcome.source, picker.shot)
         }
         scrollPicker.onLiveCapture = { liveCaptureTriggered += 1 }
-        scrollPicker.confirmDiscardAnnotations = { true }
-        let scrollView = SelectionView(session: scrollPicker, display: display, screen: screen)
-        scrollPicker.activate(scrollView)
+        defer { scrollPicker.abandon() }
+        scrollPicker.show()
+        guard let panel = NSApp.windows.compactMap({ $0 as? SelectionPanel }).first(where: {
+            $0.selectionView?.session === scrollPicker && $0.screen == screen
+        }), let scrollView = panel.selectionView else { throw ShotError("未找到滚动截图选区。") }
+        scrollPicker.activate(scrollView, onClick: true)
         drag(scrollView, start, end)
         scrollPicker.setAnnotating(true)
         scrollPicker.inlineEditor?.put(Mark(tool: .rect, a: start, b: end, ink: Ink(.rect)))
@@ -465,6 +481,7 @@ struct Smoke {
         key(scrollView, kVK_ANSI_E, character: "e")
         try check(!scrollPicker.annotating && scrollResult == nil, "标注态按 E 应先退回动作态。")
         key(scrollView, kVK_ANSI_L, character: "l")
+        try await respondToScrollConfirmation(on: panel, confirm: true)
         try check(liveCaptureTriggered > 0 && !scrollPicker.annotating && scrollPicker.inlineEditor == nil
             && scrollResult?.1.scroll == .down && scrollResult?.1.annotations == nil
             && scrollResult?.0?.frozen == nil && scrollResult?.0?.region == scrollView.selection.integral,
