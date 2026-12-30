@@ -28,9 +28,20 @@ enum Theme {
     static let hudInnerStroke = Color.white.opacity(0.14)
 }
 
+extension DrawingTool {
+    var toolbarGlyph: ActionGlyph? {
+        switch self {
+        case .pen: .pen
+        case .marker: .marker
+        case .mosaic: .mosaic
+        default: nil
+        }
+    }
+}
+
 enum ActionGlyph: CaseIterable, Equatable {
-    case copy, save, dragImage, ocr, pin, edit, check
-    case close, pen, arrow, rect, text, mosaic, shadow, scrollCapture, more, chevronUp, chevronDown
+    case copy, save, dragImage, ocr, liveText, pin, moreCircle, recent, edit, check
+    case close, pen, marker, arrow, rect, text, mosaic, shadow, scrollCapture, more, chevronUp, chevronDown
 
     func path(in rect: CGRect) -> Path {
         guard rect.origin.x.isFinite, rect.origin.y.isFinite, rect.size.width.isFinite, rect.size.height.isFinite, rect.size.width > 0, rect.size.height > 0 else { return Path() }
@@ -43,23 +54,18 @@ enum ActionGlyph: CaseIterable, Equatable {
         var path = Path()
         switch self {
         case .dragImage:
-            // 开放式圆角图框 + 右下角向外拖出箭头。
-            path.move(to: pt(10.5, 16))
-            path.addLine(to: pt(6, 16))
-            path.addQuadCurve(to: pt(4, 14), control: pt(4, 16))
+            // 图框右下角为实心鼠标指针留白。
+            path.move(to: pt(10, 17))
+            path.addLine(to: pt(6, 17))
+            path.addQuadCurve(to: pt(4, 15), control: pt(4, 17))
             path.addLine(to: pt(4, 6))
             path.addQuadCurve(to: pt(6, 4), control: pt(4, 4))
-            path.addLine(to: pt(14, 4))
-            path.addQuadCurve(to: pt(16, 6), control: pt(16, 4))
-            path.addLine(to: pt(16, 10.5))
-            path.move(to: pt(4, 13.2))
-            path.addLine(to: pt(7.8, 9.6))
-            path.addLine(to: pt(10.2, 12.0))
-            path.move(to: pt(12.2, 12.2))
-            path.addLine(to: pt(20, 20))
-            path.move(to: pt(15.5, 20))
-            path.addLine(to: pt(20, 20))
-            path.addLine(to: pt(20, 15.5))
+            path.addLine(to: pt(17, 4))
+            path.addQuadCurve(to: pt(19, 6), control: pt(19, 4))
+            path.addLine(to: pt(19, 10))
+            path.move(to: pt(4, 14))
+            path.addLine(to: pt(8, 10))
+            path.addLine(to: pt(10, 12))
 
         case .copy:
             let front = CGRect(
@@ -118,17 +124,45 @@ enum ActionGlyph: CaseIterable, Equatable {
             path.move(to: pt(8, 15.3))
             path.addLine(to: pt(13, 15.3))
 
+        case .liveText:
+            path.move(to: pt(4, 18))
+            path.addLine(to: pt(8.5, 6))
+            path.addLine(to: pt(13, 18))
+            path.move(to: pt(5.6, 13.8))
+            path.addLine(to: pt(11.4, 13.8))
+            path.move(to: pt(15, 4))
+            path.addLine(to: pt(20, 4))
+            path.move(to: pt(17.5, 4))
+            path.addLine(to: pt(17.5, 20))
+            path.move(to: pt(15, 20))
+            path.addLine(to: pt(20, 20))
+
         case .pin:
-            // 45-degree symmetric diagonal pushpin across x + y = 24
-            path.move(to: pt(14.5, 4.5))
-            path.addLine(to: pt(19.5, 9.5))
-            path.addLine(to: pt(15.5, 12.2))
-            path.addQuadCurve(to: pt(14.2, 16.6), control: pt(15.8, 14.8))
-            path.addLine(to: pt(7.4, 9.8))
-            path.addQuadCurve(to: pt(11.8, 8.5), control: pt(9.2, 8.2))
+            path.move(to: pt(14, 4))
+            path.addLine(to: pt(20, 10))
+            path.addLine(to: pt(15.4, 12.3))
+            path.addQuadCurve(to: pt(14.2, 17), control: pt(15.8, 15.3))
+            path.addLine(to: pt(7, 9.8))
+            path.addQuadCurve(to: pt(11.7, 8.6), control: pt(8.7, 8.2))
             path.closeSubpath()
-            path.move(to: pt(4.5, 19.5))
-            path.addLine(to: pt(10.8, 13.2))
+            path.move(to: pt(4, 20))
+            path.addLine(to: pt(10.6, 13.4))
+
+        case .moreCircle:
+            path.addEllipse(in: CGRect(origin: pt(4, 4), size: CGSize(width: 16 * sx, height: 16 * sy)))
+
+        case .recent:
+            path.move(to: pt(4, 10))
+            path.addCurve(to: pt(12, 4), control1: pt(5, 6.5), control2: pt(8, 4))
+            path.addCurve(to: pt(20, 12), control1: pt(16.4, 4), control2: pt(20, 7.6))
+            path.addCurve(to: pt(12, 20), control1: pt(20, 16.4), control2: pt(16.4, 20))
+            path.addCurve(to: pt(5, 16), control1: pt(9, 20), control2: pt(6.5, 18.5))
+            path.move(to: pt(4, 5.5))
+            path.addLine(to: pt(4, 10))
+            path.addLine(to: pt(8.5, 10))
+            path.move(to: pt(12, 8))
+            path.addLine(to: pt(12, 12))
+            path.addLine(to: pt(15, 14.5))
 
         case .edit:
             // Open rounded square (4...19, 5...20) + diagonal pen nib
@@ -160,14 +194,27 @@ enum ActionGlyph: CaseIterable, Equatable {
             path.addLine(to: pt(6, 18))
 
         case .pen:
-            path.move(to: pt(16.2, 4.4))
-            path.addQuadCurve(to: pt(19.6, 7.8), control: pt(19.6, 4.4))
-            path.addLine(to: pt(8.8, 18.6))
-            path.addLine(to: pt(4.4, 19.6))
-            path.addLine(to: pt(5.4, 15.2))
+            // 细长笔杆与水滴形笔锋。
+            path.move(to: pt(8.6, 12.6))
+            path.addLine(to: pt(17, 4.7))
+            path.addQuadCurve(to: pt(19.4, 4.6), control: pt(18.4, 3.5))
+            path.addQuadCurve(to: pt(19.3, 7), control: pt(20.5, 5.6))
+            path.addLine(to: pt(11.4, 15.4))
             path.closeSubpath()
-            path.move(to: pt(14.0, 6.6))
-            path.addLine(to: pt(17.4, 10.0))
+
+        case .marker:
+            // 斜切扁头接触下方色带，笔肩与笔身分开。
+            path.move(to: pt(6.5, 11.4))
+            path.addLine(to: pt(12.5, 4))
+            path.addLine(to: pt(18.5, 8.3))
+            path.addLine(to: pt(12.5, 15.6))
+            path.addLine(to: pt(9.6, 15.3))
+            path.addLine(to: pt(8, 17))
+            path.addLine(to: pt(4, 17))
+            path.addLine(to: pt(7, 13.4))
+            path.closeSubpath()
+            path.move(to: pt(6.5, 11.4))
+            path.addLine(to: pt(12.5, 15.6))
 
         case .arrow:
             path.move(to: pt(6, 18))
@@ -250,13 +297,41 @@ enum ActionGlyph: CaseIterable, Equatable {
 
     func fillPath(in rect: CGRect) -> Path {
         guard rect.origin.x.isFinite, rect.origin.y.isFinite, rect.size.width.isFinite, rect.size.height.isFinite, rect.size.width > 0, rect.size.height > 0 else { return Path() }
+        let sx = rect.width / 24
+        let sy = rect.height / 24
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * sx, y: rect.minY + y * sy)
+        }
+        var path = Path()
         switch self {
+        case .dragImage:
+            path.addEllipse(in: CGRect(origin: pt(11, 6.5), size: CGSize(width: 2.6 * sx, height: 2.6 * sy)))
+            path.move(to: pt(11.4, 10.2))
+            path.addLine(to: pt(20, 14))
+            path.addLine(to: pt(16.9, 15.1))
+            path.addLine(to: pt(20, 18.5))
+            path.addLine(to: pt(18.5, 20))
+            path.addLine(to: pt(15.4, 16.5))
+            path.addLine(to: pt(14, 19.6))
+            path.closeSubpath()
+        case .pen:
+            path.move(to: pt(4, 19.6))
+            path.addCurve(to: pt(7, 13), control1: pt(7, 18.2), control2: pt(4.6, 15))
+            path.addCurve(to: pt(11.3, 17.3), control1: pt(10.1, 10.4), control2: pt(13.6, 14.4))
+            path.addQuadCurve(to: pt(4, 19.6), control: pt(9.2, 20.5))
+            path.closeSubpath()
+        case .marker:
+            path.addRoundedRect(
+                in: CGRect(origin: pt(4, 17.2), size: CGSize(width: 16 * sx, height: 2.8 * sy)),
+                cornerSize: CGSize(width: sx, height: sy)
+            )
+        case .moreCircle:
+            for x: CGFloat in [8, 12, 16] {
+                path.addEllipse(in: CGRect(origin: pt(x - 1.15, 10.85), size: CGSize(width: 2.3 * sx, height: 2.3 * sy)))
+            }
         case .mosaic:
-            let sx = rect.width / 24
-            let sy = rect.height / 24
             let origin = 4.8
             let cell = 3.6
-            var path = Path()
             for row in 0..<4 {
                 for col in 0..<4 where (row + col).isMultiple(of: 2) {
                     path.addRect(
@@ -269,14 +344,7 @@ enum ActionGlyph: CaseIterable, Equatable {
                     )
                 }
             }
-            return path
         case .shadow:
-            let sx = rect.width / 24
-            let sy = rect.height / 24
-            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-                CGPoint(x: rect.minX + x * sx, y: rect.minY + y * sy)
-            }
-            var path = Path()
             path.move(to: pt(15.5, 8.0))
             path.addLine(to: pt(18.0, 8.0))
             path.addQuadCurve(to: pt(20.0, 10.0), control: pt(20.0, 8.0))
@@ -288,11 +356,14 @@ enum ActionGlyph: CaseIterable, Equatable {
             path.addLine(to: pt(13.5, 15.5))
             path.addQuadCurve(to: pt(15.5, 13.5), control: pt(15.5, 15.5))
             path.closeSubpath()
-            return path
         default:
-            return Path()
+            break
         }
+        return path
     }
+
+    // 原生工具栏按钮和拖拽控件共用画布、可见范围与描边宽度。
+    var editorToolbarImage: NSImage { image(size: 20, strokeWidthRatio: 1.8 / 24) }
 
     func image(size: CGFloat = 16, strokeWidthRatio: CGFloat = 1.9 / 24.0, color: NSColor? = nil) -> NSImage {
         let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
@@ -374,6 +445,11 @@ struct ActionGlyphView: View {
                         )
                 }
                 .compositingGroup()
+            }
+            .overlay {
+                if glyph == .marker {
+                    ActionGlyphFillShape(glyph: glyph).fill(Color(nsColor: Ink.palette[2]))
+                }
             }
             .frame(width: size, height: size)
             .accessibilityHidden(true)
@@ -509,6 +585,7 @@ struct EditorToolbarTools: View {
                 ForEach(group, id: \.self) { tool in
                     ToolButton(
                         symbol: tool.symbol,
+                        glyph: tool.toolbarGlyph,
                         title: tr(tool.rawValue) + "　" + tool.key.uppercased(),
                         active: model.tool == tool,
                         size: 14,
@@ -526,6 +603,7 @@ struct EditorToolbarTools: View {
 
 struct ToolButton: View {
     let symbol: String?
+    var glyph: ActionGlyph? = nil
     let title: String
     var active = false
     var size: CGFloat = 17
@@ -538,16 +616,12 @@ struct ToolButton: View {
     var body: some View {
         Button(action: perform) {
             Group {
-                if symbol == "textformat" {
+                if let glyph {
+                    ActionGlyphView(glyph: glyph, size: buttonSize < 32 ? 18 : 20)
+                } else if symbol == "textformat" {
                     Text("T").font(.system(size: buttonSize < 32 ? 15 : 19, weight: .semibold, design: .serif))
                 } else if let symbol {
                     Image(systemName: symbol).font(.system(size: size, weight: .medium))
-                } else {
-                    ActionGlyphView(
-                        glyph: .mosaic,
-                        size: buttonSize < 32 ? 16.5 : 20,
-                        strokeWidthRatio: 1.9 / 24.0
-                    )
                 }
             }
             .frame(width: buttonSize, height: buttonSize).contentShape(Circle())
@@ -611,7 +685,11 @@ struct EditorView: View {
                 .padding(.leading, 14).padding([.vertical, .trailing], 4)
                 .floatingSurface(Capsule()).fixedSize()
             } else {
-                compactPropertiesBar
+                AnnotationProperties(model: model)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .floatingSurface(Capsule())
+                    .fixedSize()
             }
             Spacer(minLength: 0)
             inspectorToggle
@@ -619,24 +697,61 @@ struct EditorView: View {
         .frame(height: 36)
     }
 
-    private var compactPropertiesBar: some View {
-        let tool = model.activeTool
-        return HStack(spacing: 6) {
-            if ![.select, .crop, .mosaic].contains(tool) {
+    struct AnnotationProperties: View {
+        @ObservedObject var model: EditorModel
+        var inSelection = false
+        private var tool: DrawingTool { model.activeTool }
+        private var divider: some View { Divider().frame(height: 14) }
+
+        private func change<Value>(_ key: WritableKeyPath<Ink, Value>, _ value: Value) {
+            var ink = model.ink
+            ink[keyPath: key] = value
+            model.updateInk(ink)
+        }
+
+        var body: some View {
+            HStack(spacing: 6) {
+                if tool == .select {
+                    Text(tr("点选标注可调整端点或属性"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.secondary)
+                        .padding(.horizontal, 6)
+                } else if tool != .crop {
+                    colorOrRedaction
+                    sizes
+                    arrowStyles
+                    if inSelection { selectionStyles }
+                    if tool == .text {
+                        divider
+                        toggle(tr("底色标签"), \.label)
+                    }
+                    shadow
+                }
+            }
+        }
+
+        @ViewBuilder private var colorOrRedaction: some View {
+            if tool == .mosaic {
+                HStack(spacing: 2) {
+                    ForEach(RedactStyle.allCases, id: \.self) { style in
+                        option(tr(style.rawValue), selected: model.ink.redact == style) {
+                            change(\.redact, style)
+                        }
+                    }
+                }
+            } else {
+                let names = Ink.paletteNames
+                let selectedColor = model.ink.paletteIndex
                 HStack(spacing: 5) {
                     ForEach([0, 1, 2, 3, 5, 6, 8, 10], id: \.self) { i in
                         let color = Ink.palette[i]
-                        let isSelected = model.ink.color == color
-                        Button {
-                            var ink = model.ink
-                            ink.color = color
-                            model.updateInk(ink)
-                        } label: {
+                        let isSelected = selectedColor == i
+                        Button { change(\.color, color) } label: {
                             Circle().fill(Color(nsColor: color)).frame(width: 15, height: 15)
-                                .overlay(Circle().stroke(Theme.rule, lineWidth: 0.7))
+                                .overlay(Circle().stroke(inSelection ? Color.white.opacity(0.35) : Theme.rule, lineWidth: 0.7))
                                 .overlay(
                                     Circle().stroke(
-                                        isSelected ? (i == 10 ? Theme.accent : Color(nsColor: color)) : .clear,
+                                        isSelected ? (inSelection || i == 10 ? Theme.accent : Color(nsColor: color)) : .clear,
                                         lineWidth: 1.8
                                     ).padding(-2.5)
                                 )
@@ -644,50 +759,33 @@ struct EditorView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(Ink.paletteNames[i])
+                        .help(names[i])
+                        .accessibilityLabel(names[i])
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
-                Divider().frame(height: 14)
             }
-            if tool == .mosaic {
-                HStack(spacing: 2) {
-                    ForEach(RedactStyle.allCases, id: \.self) { style in
-                        let selected = model.ink.redact == style
-                        Button {
-                            var ink = model.ink
-                            ink.redact = style
-                            model.updateInk(ink)
-                        } label: {
-                            Text(tr(style.rawValue))
-                                .font(.system(size: 11.5, weight: .medium))
-                                .padding(.horizontal, 8)
-                                .frame(height: 24)
-                                .foregroundStyle(selected ? Theme.accent : .primary)
-                                .background(selected ? Theme.accent.opacity(0.15) : .clear, in: Capsule())
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(tr(style.rawValue))
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                    }
-                }
-                if model.ink.redact != .solid {
-                    Divider().frame(height: 14)
-                }
-            }
-            if ![.select, .crop].contains(tool) && !(tool == .mosaic && model.ink.redact == .solid) {
+        }
+
+        @ViewBuilder private var sizes: some View {
+            if tool != .mosaic || model.ink.redact != .solid {
+                divider
                 HStack(spacing: 2) {
                     ForEach(Array(model.sizePresets.enumerated()), id: \.offset) { idx, val in
                         let dot: CGFloat = idx == 0 ? 5 : (idx == 1 ? 8 : 11)
                         let active = model.selectedPreset == val
                         Button { model.applyPreset(val) } label: {
-                            Circle()
-                                .fill(active ? Theme.accent : Color.primary.opacity(0.65))
-                                .frame(width: dot, height: dot)
-                                .frame(width: 22, height: 24)
-                                .background(active ? Theme.accent.opacity(0.15) : .clear, in: Circle())
-                                .contentShape(Circle())
+                            Group {
+                                if inSelection && (tool == .text || tool == .number) {
+                                    Text("\(Int(val))").font(.system(size: 11.5, weight: .medium)).monospacedDigit()
+                                } else {
+                                    Circle().frame(width: dot, height: dot)
+                                }
+                            }
+                            .foregroundStyle(active ? Theme.accent : Color.primary.opacity(inSelection ? 0.88 : 0.65))
+                            .frame(width: 22, height: 24)
+                            .background(active ? Theme.accent.opacity(0.15) : .clear, in: Circle())
+                            .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .help(model.sizeLabel + " \(Int(val)) px　[ / ]")
@@ -696,21 +794,20 @@ struct EditorView: View {
                     }
                 }
             }
+        }
+
+        @ViewBuilder private var arrowStyles: some View {
             if tool == .arrow {
-                Divider().frame(height: 14)
+                divider
                 HStack(spacing: 2) {
                     ForEach(ArrowShape.allCases, id: \.self) { shape in
                         let selected = model.ink.arrow == shape
-                        Button {
-                            var ink = model.ink
-                            ink.arrow = shape
-                            model.updateInk(ink)
-                        } label: {
+                        Button { change(\.arrow, shape) } label: {
                             Canvas { context, _ in
                                 var ink = Ink(.arrow)
                                 ink.arrow = shape
                                 let path = Path(
-                                    Mark(tool: .arrow, a: CGPoint(x: 2, y: 12), b: CGPoint(x: 16, y: 2), ink: ink).path(0.2)
+                                    Mark(tool: .arrow, a: CGPoint(x: 2, y: 12), b: CGPoint(x: 16, y: 2), ink: ink).path(0.28)
                                 )
                                 let c = GraphicsContext.Shading.color(selected ? Theme.accent : Theme.text)
                                 if [.curved, .filled].contains(shape) {
@@ -733,36 +830,19 @@ struct EditorView: View {
                     }
                 }
             }
-            if tool == .text {
-                Divider().frame(height: 14)
-                Button {
-                    var ink = model.ink
-                    ink.label.toggle()
-                    model.updateInk(ink)
-                } label: {
-                    Text(tr("底色标签"))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .padding(.horizontal, 8)
-                        .frame(height: 24)
-                        .foregroundStyle(model.ink.label ? Theme.accent : .primary)
-                        .background(model.ink.label ? Theme.accent.opacity(0.15) : .clear, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(model.ink.label ? .isSelected : [])
-            }
-            if ![.select, .crop, .mosaic, .magnify].contains(tool) {
-                Divider().frame(height: 14)
-                Button {
-                    var ink = model.ink
-                    ink.shadow.toggle()
-                    model.updateInk(ink)
-                } label: {
+        }
+
+        @ViewBuilder private var shadow: some View {
+            if tool != .mosaic && tool != .magnify {
+                divider
+                Button { change(\.shadow, !model.ink.shadow) } label: {
                     HStack(spacing: 4) {
-                        ActionGlyphView(glyph: .shadow, size: 13.5, strokeWidthRatio: 1.9 / 24.0)
-                        Text(tr("阴影"))
-                            .font(.system(size: 11.5, weight: .medium))
+                        ActionGlyphView(glyph: .shadow, size: inSelection ? 15 : 13.5)
+                        if !inSelection {
+                            Text(tr("阴影")).font(.system(size: 11.5, weight: .medium))
+                        }
                     }
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, inSelection ? 5 : 8)
                     .frame(height: 24)
                     .foregroundStyle(model.ink.shadow ? Theme.accent : .primary)
                     .background(model.ink.shadow ? Theme.accent.opacity(0.15) : .clear, in: Capsule())
@@ -773,17 +853,64 @@ struct EditorView: View {
                 .accessibilityLabel(tr("阴影"))
                 .accessibilityAddTraits(model.ink.shadow ? .isSelected : [])
             }
-            if tool == .select {
-                Text(tr("点选标注可调整端点或属性"))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Theme.secondary)
-                    .padding(.horizontal, 6)
+        }
+
+        // 选区没有常驻检查器，直接提供当前工具最常用的样式。
+        @ViewBuilder private var selectionStyles: some View {
+            switch tool {
+            case .rect, .oval, .line:
+                divider
+                if tool != .line { toggle(tr("填充"), \.fill) }
+                toggle(tr("虚线"), \.dashed)
+            case .pen, .marker:
+                divider
+                Menu {
+                    ForEach([25, 50, 75, 100], id: \.self) { percent in
+                        Button("\(percent)%") { change(\.opacity, CGFloat(percent) / 100) }
+                    }
+                } label: {
+                    Text("\(Int((model.ink.opacity * 100).rounded()))%")
+                        .font(.system(size: 11.5, weight: .medium)).monospacedDigit()
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+                .help(tr("不透明度")).accessibilityLabel(tr("不透明度"))
+            case .text:
+                divider
+                toggle(tr("加粗"), \.bold)
+            case .number:
+                divider
+                toggle(tr("白色描边"), \.outline)
+            case .magnify:
+                divider
+                ForEach([2, 3, 4], id: \.self) { factor in
+                    option("\(factor)×", selected: (model.ink.magnification ?? 2) == factor) {
+                        change(\.magnification, factor)
+                    }
+                }
+            default:
+                EmptyView()
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .floatingSurface(Capsule())
-        .fixedSize()
+
+        private func toggle(_ title: String, _ key: WritableKeyPath<Ink, Bool>) -> some View {
+            let selected = model.ink[keyPath: key]
+            return option(title, selected: selected) { change(key, !selected) }
+        }
+
+        private func option(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+            Button(action: action) {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .foregroundStyle(selected ? Theme.accent : .primary)
+                    .background(selected ? Theme.accent.opacity(0.15) : .clear, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+        }
     }
 
     private var inspectorToggle: some View {
@@ -932,6 +1059,7 @@ struct Inspector: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: 6), spacing: 13) {
                 ForEach(Ink.palette.indices, id: \.self) { i in
                     let color = Ink.palette[i]
+                    let isSelected = model.ink.paletteIndex == i
                     Button {
                         change(\.color, color)
                     } label: {
@@ -939,12 +1067,12 @@ struct Inspector: View {
                             .overlay(Circle().stroke(Theme.rule, lineWidth: 0.8))
                             .overlay(
                                 Circle().stroke(
-                                    model.ink.color == color
+                                    isSelected
                                         ? (i == 10 ? Theme.accent : Color(nsColor: color)) : .clear, lineWidth: 1.8
                                 ).padding(-3))
                     }.buttonStyle(.plain).accessibilityLabel(
                         Ink.paletteNames[i])
-                        .accessibilityAddTraits(model.ink.color == color ? .isSelected : [])
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
                 if !inline {
                     ColorPicker(

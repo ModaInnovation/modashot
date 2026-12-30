@@ -488,7 +488,10 @@ final class SelectionSession: ObservableObject {
         }
     }
     @Published private(set) var hasHoveredWindow = false
-    @Published var annotating = false
+    enum AnnotationPanel { case hidden, quick, allTools }
+    @Published private(set) var annotationPanel: AnnotationPanel = .hidden
+    var annotating: Bool { annotationPanel != .hidden }
+    fileprivate var quickOptionsBelow: Bool { active?.fitsOptionsBelow == true }
     @Published private(set) var hasAnnotations = false
     private var editorEdits: AnyCancellable?
     private(set) var freezeTaskCount = 0
@@ -575,16 +578,28 @@ final class SelectionSession: ObservableObject {
             }
     }
 
+    func toggleQuickTool(_ tool: DrawingTool) {
+        let close = annotationPanel == .quick && inlineEditor?.tool == tool
+        setAnnotating(!close, tool: tool)
+    }
+
+    func toggleAnnotationTools() {
+        setAnnotating(annotationPanel != .allTools)
+    }
+
     func setAnnotating(_ active: Bool, tool: DrawingTool? = nil, pickDefaultTool: Bool = true) {
         if active {
             guard reviewing, !shot.isPrivate else { return }
             let wasAnnotating = annotating
-            annotating = true
             if let tool, tool != .crop {
-                inlineEditor?.choose(tool)
-            } else if !wasAnnotating, pickDefaultTool, let model = inlineEditor, model.tool == .select {
-                let initial = settings.firstTool == .crop || settings.firstTool == .select ? .arrow : settings.firstTool
-                model.choose(initial)
+                annotationPanel = multiArea ? .allTools : .quick
+                if inlineEditor?.tool != tool { inlineEditor?.choose(tool) }
+            } else {
+                annotationPanel = .allTools
+                if !wasAnnotating, pickDefaultTool, let model = inlineEditor, model.tool == .select {
+                    let initial = settings.firstTool == .crop || settings.firstTool == .select ? .arrow : settings.firstTool
+                    model.choose(initial)
+                }
             }
         } else {
             guard annotating else { return }
@@ -592,7 +607,7 @@ final class SelectionSession: ObservableObject {
             if let model = inlineEditor, model.tool != .select || model.selection != nil {
                 model.choose(.select)
             }
-            annotating = false
+            annotationPanel = .hidden
         }
     }
 
@@ -619,7 +634,7 @@ final class SelectionSession: ObservableObject {
             let confirmed = confirmDiscardAnnotations?() ?? Self.presentDiscardAnnotationsAlert()
             guard confirmed else { return }
         }
-        annotating = false
+        annotationPanel = .hidden
         inspecting = false
         inlineEditor?.canvas?.finishEditing(cancel: true)
         detachEditor()
@@ -653,7 +668,7 @@ final class SelectionSession: ObservableObject {
     }
 
     private func detachEditor() {
-        if annotating { annotating = false }
+        if annotating { annotationPanel = .hidden }
         guard let inlineEditor else { return }
         inlineEditor.canvas?.finishEditing()
         active?.installEditor(nil)
@@ -1406,7 +1421,7 @@ final class SelectionSession: ObservableObject {
         closed = true
         suspendedFailure = nil
         transition(to: .idle)
-        annotating = false
+        annotationPanel = .hidden
         active?.installEditor(nil)
         inlineEditor = nil
         cancelRemainingDisplayFreeze()
@@ -1778,9 +1793,16 @@ final class SelectionView: NSView {
         super.layout()
         placeBar()
     }
+    private var barBottomEdge: CGFloat {
+        bounds.height - max(26, visibleFrame.minY - screen.frame.minY + 16)
+    }
+    fileprivate var fitsOptionsBelow: Bool {
+        // 两行都能放在选区下方时，向下展开，保持鼠标下的快捷按钮原位。
+        selection.maxY + 14 + CaptureBar.expandedHeight <= barBottomEdge
+    }
     private func placeBar() {
         guard let bar else { return }
-        let bottom = bounds.height - bar.frame.height - max(26, visibleFrame.minY - screen.frame.minY + 16)
+        let bottom = barBottomEdge - bar.frame.height
         let top = max(26, screen.frame.maxY - visibleFrame.maxY + 16)
         var origin = CGPoint(x: bounds.midX - bar.frame.width / 2, y: bottom)
         if session?.reviewing == true {
@@ -2090,7 +2112,7 @@ final class SelectionView: NSView {
                     return
                 }
                 if key == "e" {
-                    session.setAnnotating(false)
+                    session.toggleAnnotationTools()
                     return
                 }
             }
@@ -2115,7 +2137,7 @@ final class SelectionView: NSView {
             }
             if session.reviewing, !session.shot.isPrivate, drag == nil, flags.isEmpty, !event.isARepeat {
                 if key == "e" {
-                    session.setAnnotating(true)
+                    session.toggleAnnotationTools()
                     return
                 }
                 // 选区确认后直接按 A / R / T / M 一步进入标注并激活对应工具。
@@ -2436,6 +2458,7 @@ struct CaptureBarTrailing: Equatable {
 }
 
 struct CaptureBar: View {
+    static let expandedHeight: CGFloat = 34 + 6 + 40
     @ObservedObject var session: SelectionSession
     @ObservedObject var settings: ScreenshotSettings
     let availableWidth: CGFloat
@@ -2451,21 +2474,30 @@ struct CaptureBar: View {
     private var trailing: CaptureBarTrailing { CaptureBarTrailing.resolve(for: session.shot.action, compact: compactBar) }
 
     var body: some View {
+        let below = session.annotationPanel == .quick && session.quickOptionsBelow
         VStack(spacing: 6) {
-            if session.reviewing, session.annotating, let model = session.inlineEditor {
-                SelectionTools(model: model, compact: availableWidth < 680)
-                    .padding(.horizontal, 7).padding(.vertical, 4)
-                    .darkHUDSurface(Capsule(style: .circular))
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
+            if !below { annotationRow }
             actionRow
                 .padding(.horizontal, 6).padding(.vertical, 4)
                 .darkHUDSurface(Capsule(style: .circular))
+            if below { annotationRow }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: session.annotating)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: session.annotationPanel)
         .foregroundStyle(Color.white.opacity(0.95))
         .environment(\.appearsActive, true)
         .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder private var annotationRow: some View {
+        if session.reviewing, session.annotating, let model = session.inlineEditor {
+            let expanded = session.annotationPanel == .allTools
+            SelectionTools(model: model, compact: availableWidth < 960, showsAllTools: expanded)
+                .padding(.horizontal, 7).padding(.vertical, 4)
+                .darkHUDSurface(Capsule(style: .circular))
+                .padding(.leading, expanded || compactBar ? 0 : 34)
+                .frame(maxWidth: .infinity, alignment: expanded || compactBar ? .center : .leading)
+                .transition(.opacity)
+        }
     }
 
     @ViewBuilder private var actionRow: some View {
@@ -2573,28 +2605,27 @@ struct CaptureBar: View {
 
     static func directToolGlyph(for tool: DrawingTool) -> ActionGlyph? {
         switch tool {
-        case .pen: .pen
         case .arrow: .arrow
         case .rect: .rect
         case .text: .text
-        case .mosaic: .mosaic
-        default: nil
+        default: tool.toolbarGlyph
         }
     }
 
-    static func annotateToggleGlyph(annotating: Bool) -> ActionGlyph {
-        annotating ? .chevronDown : .chevronUp
+    static func annotateToggleGlyph(expanded: Bool) -> ActionGlyph {
+        expanded ? .chevronDown : .chevronUp
     }
 
     @ViewBuilder private var directAnnotationStrip: some View {
         HStack(spacing: 1) {
-            ForEach(Self.directAnnotationTools(compact: compactBar, configured: settings.quickTools), id: \.self) { tool in
-                DirectToolButton(
-                    tool: tool,
-                    isActive: session.annotating && session.inlineEditor?.tool == tool,
-                    title: Self.directToolTooltip(for: tool, annotating: session.annotating)
-                ) {
-                    session.setAnnotating(true, tool: tool)
+            if let model = session.inlineEditor {
+                ForEach(Self.directAnnotationTools(compact: compactBar, configured: settings.quickTools), id: \.self) { tool in
+                    DirectToolButton(
+                        model: model, tool: tool, annotating: session.annotating,
+                        title: Self.directToolTooltip(for: tool, annotating: session.annotating)
+                    ) {
+                        session.toggleQuickTool(tool)
+                    }
                 }
             }
             annotateToggle
@@ -2607,6 +2638,9 @@ struct CaptureBar: View {
                 ? tr("⌘C 复制　O 文字　P 贴图　↩ 截图")
                 : tr("单击/↩ 截图　⌘C 复制　O 文字　P 贴图　空格 区域　Esc 取消")
         }
+        if session.annotationPanel == .quick {
+            return tr("[ / ] 粗细　⌘Z 撤销　E 展开全部工具　↩ 完成　Esc 取消")
+        }
         if session.annotating {
             return compactBar
                 ? tr("V/A/R/O/T 切换工具　E 收起工具　Esc 取消")
@@ -2618,13 +2652,14 @@ struct CaptureBar: View {
     }
 
     private var annotateToggle: some View {
-        CaptureBarExpandButton(
-            glyph: Self.annotateToggleGlyph(annotating: session.annotating),
-            title: session.annotating ? tr("收起标注工具　E") : tr("展开标注工具　E"),
-            active: session.annotating,
+        let expanded = session.annotationPanel == .allTools
+        return CaptureBarExpandButton(
+            glyph: Self.annotateToggleGlyph(expanded: expanded),
+            title: expanded ? tr("收起标注工具　E") : tr("展开标注工具　E"),
+            active: expanded,
             badge: !session.annotating && session.hasAnnotations
         ) {
-            session.setAnnotating(!session.annotating)
+            session.toggleAnnotationTools()
         }
     }
 
@@ -2983,9 +3018,11 @@ private struct CaptureBarExpandButton: View {
     }
 }
 
-private struct DirectToolButton: View {
+struct DirectToolButton: View {
+    @ObservedObject var model: EditorModel
     let tool: DrawingTool
-    let isActive: Bool
+    let annotating: Bool
+    private var isActive: Bool { annotating && model.tool == tool }
     let title: String
     let action: () -> Void
     @ViewState private var hovered = false

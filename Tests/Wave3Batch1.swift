@@ -1,6 +1,8 @@
 import AppKit
 import Foundation
 import ModaAppCore
+import ScreenCaptureKit
+import SwiftUI
 import Testing
 @testable import modaShot
 
@@ -279,14 +281,68 @@ struct Wave3Batch1Tests {
         #expect(CaptureBar.directToolTooltip(for: .pen, annotating: false) == tr("画笔（标注中 P）"))
         #expect(CaptureBar.directToolTooltip(for: .pen, annotating: true) == tr("画笔") + "　P")
         #expect(CaptureBar.directToolTooltip(for: .arrow, annotating: false) == tr("箭头") + "　A")
-        #expect(CaptureBar.annotateToggleGlyph(annotating: false) == .chevronUp)
-        #expect(CaptureBar.annotateToggleGlyph(annotating: true) == .chevronDown)
+        #expect(CaptureBar.annotateToggleGlyph(expanded: false) == .chevronUp)
+        #expect(CaptureBar.annotateToggleGlyph(expanded: true) == .chevronDown)
         #expect(CaptureBar.directToolGlyph(for: .pen) == .pen)
+        #expect(CaptureBar.directToolGlyph(for: .marker) == .marker)
         #expect(CaptureBar.directToolGlyph(for: .arrow) == .arrow)
         #expect(CaptureBar.directToolGlyph(for: .rect) == .rect)
         #expect(CaptureBar.directToolGlyph(for: .text) == .text)
         #expect(CaptureBar.directToolGlyph(for: .mosaic) == .mosaic)
         #expect(CaptureBar.directToolGlyph(for: .select) == nil)
+    }
+
+    @Test("Quick annotations show the chosen tool’s options until explicitly expanded or dismissed")
+    @MainActor func quickAnnotationOptions() async throws {
+        _ = NSApplication.shared
+        let content = try await SCShareableContent.currentProcess
+        let screen = try #require(NSScreen.main)
+        let display = try #require(content.displays.first { $0.displayID == screen.displayID })
+        let suite = "modaShot.quickOptions.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        let session = SelectionSession(mode: .shot, scope: .area, content: content, settings: settings) { _, _ in }
+        defer { session.abandon() }
+        let view = SelectionView(session: session, display: display, screen: screen)
+        session.activate(view)
+        view.selection = CGRect(x: 60, y: 60, width: 320, height: 180)
+        session.updateArea(view.selection)
+        let model = try #require(session.inlineEditor)
+        #expect(session.annotationPanel == .hidden)
+        for tool in ScreenshotSettings.customizableTools {
+            session.toggleQuickTool(tool)
+            #expect(session.annotationPanel == .quick)
+            #expect(model.activeTool == tool)
+            let compact = NSHostingView(rootView: CaptureBar(session: session, availableWidth: 616).fixedSize())
+            #expect(compact.fittingSize.width <= 616, "Quick options overflow for \(tool)")
+            session.toggleQuickTool(tool)
+            #expect(session.annotationPanel == .hidden)
+        }
+        let resting = NSHostingView(rootView: CaptureBar(session: session, availableWidth: 1120).fixedSize()).fittingSize
+        session.toggleQuickTool(.arrow)
+        let quick = NSHostingView(rootView: CaptureBar(session: session, availableWidth: 1120).fixedSize()).fittingSize
+        #expect(quick.width == resting.width && quick.height == CaptureBar.expandedHeight)
+        var ink = model.ink
+        for index in Ink.palette.indices {
+            ink.color = Ink.palette[index]
+            #expect(ink.paletteIndex == index)
+        }
+        ink.color = Ink.palette[5]
+        ink.arrow = .twoWay
+        model.updateInk(ink)
+        model.put(Mark(tool: .arrow, a: .zero, b: CGPoint(x: 100, y: 40), ink: model.newInk))
+        session.toggleAnnotationTools()
+        #expect(session.annotationPanel == .allTools)
+        #expect(model.selected?.ink.arrow == .twoWay && model.selected?.ink.paletteIndex == 5)
+        for width: CGFloat in [616, 960] {
+            let bar = NSHostingView(rootView: CaptureBar(session: session, availableWidth: width).fixedSize())
+            #expect(bar.fittingSize.width <= width)
+        }
+        session.toggleQuickTool(.arrow)
+        #expect(session.annotationPanel == .quick && model.selected?.ink.arrow == .twoWay)
+        session.toggleQuickTool(.arrow)
+        #expect(!session.annotating && model.tool == .select && model.edits.marks.count == 1)
     }
 
     @Test("All drawing tools default shadow off while rememberStyles persists explicit shadow on")
@@ -381,8 +437,13 @@ struct Wave3Batch1Tests {
         }
 
         let grid = CGRect(x: 0, y: 0, width: 24, height: 24)
-        for glyph in [ActionGlyph.copy, .save, .dragImage, .ocr, .pin, .edit, .pen, .rect, .mosaic, .scrollCapture] {
-            let bounds = glyph.path(in: grid).boundingRect
+        for glyph in [ActionGlyph.ocr, .liveText, .pin, .moreCircle, .recent, .save] {
+            #expect(glyph.path(in: grid).boundingRect == CGRect(x: 4, y: 4, width: 16, height: 16))
+        }
+        for glyph in [ActionGlyph.copy, .save, .dragImage, .ocr, .pin, .edit, .pen, .marker, .rect, .mosaic, .scrollCapture] {
+            let path = glyph.path(in: grid)
+            let fill = glyph.fillPath(in: grid)
+            let bounds = fill.isEmpty ? path.boundingRect : path.boundingRect.union(fill.boundingRect)
             #expect(!bounds.isEmpty, "Empty path for \(glyph)")
             #expect(bounds.minX >= 3.8 && bounds.maxX <= 20.2, "X out of bounds for \(glyph): \(bounds)")
             #expect(bounds.minY >= 3.8 && bounds.maxY <= 20.2, "Y out of bounds for \(glyph): \(bounds)")
@@ -426,8 +487,9 @@ struct Wave3Batch1Tests {
         for pt in emptyPoints {
             #expect(!mosaicFill.contains(pt), "Expected empty checkerboard cell at \(pt)")
         }
-        for glyph in ActionGlyph.allCases where glyph != .mosaic && glyph != .shadow {
-            #expect(glyph.fillPath(in: grid).isEmpty, "Expected empty fillPath for \(glyph)")
+        for glyph in ActionGlyph.allCases {
+            let filled = [ActionGlyph.mosaic, .shadow, .pen, .marker, .dragImage, .moreCircle].contains(glyph)
+            #expect(glyph.fillPath(in: grid).isEmpty == !filled, "Unexpected fill for \(glyph)")
         }
 
         let shadowFill = ActionGlyph.shadow.fillPath(in: grid)

@@ -74,7 +74,6 @@ struct ScreenshotDragButton: NSViewRepresentable {
     func updateNSView(_ button: Button, context: Context) {
         button.origin = origin
         button.isEnabled = context.environment.isEnabled
-        button.refreshThumbnailIfNeeded()
         button.setAccessibilityLabel(tr("拖出图片"))
         switch origin {
         case .editor:
@@ -92,7 +91,6 @@ struct ScreenshotDragButton: NSViewRepresentable {
         private weak var hiddenEditor: MainWindow?
         private var trackingAreaRef: NSTrackingArea?
         private var isHovered = false
-        private var cachedThumb: (sourceID: ObjectIdentifier, crop: CGRect, image: CGImage)?
 
         init(origin: Origin) {
             self.origin = origin
@@ -100,13 +98,10 @@ struct ScreenshotDragButton: NSViewRepresentable {
             isBordered = false
             imagePosition = .imageOnly
             switch origin {
-            case .editor:
-                image = nil
-                refreshThumbnailIfNeeded()
-            case .selection:
-                image = ActionGlyph.dragImage.image(size: 15.5)
-                contentTintColor = NSColor.white.withAlphaComponent(0.84)
+            case .editor: image = ActionGlyph.dragImage.editorToolbarImage
+            case .selection: image = ActionGlyph.dragImage.image(size: 18)
             }
+            updateHoverAppearance()
             target = self
             action = #selector(copyScreenshot)
         }
@@ -153,105 +148,18 @@ struct ScreenshotDragButton: NSViewRepresentable {
             needsDisplay = true
         }
 
-        func refreshThumbnailIfNeeded() {
-            guard case .editor(let editor) = origin else { return }
-            let src = editor.source
-            let srcBounds = CGRect(x: 0, y: 0, width: src.width, height: src.height)
-            let cropRect = editor.edits.crop.integral.intersection(srcBounds)
-            let sourceID = ObjectIdentifier(src)
-            if let cached = cachedThumb, cached.sourceID == sourceID, cached.crop == cropRect {
-                return
-            }
-            guard src.width >= 2, src.height >= 2,
-                cropRect.width >= 2, cropRect.height >= 2,
-                let cropped = src.cropping(to: cropRect)
-            else {
-                cachedThumb = nil
-                image = ActionGlyph.dragImage.image(size: 16, strokeWidthRatio: 1.9 / 24.0)
-                needsDisplay = true
-                return
-            }
-            let targetW = 48
-            let targetH = 36
-            if let ctx = Artwork.bitmap(targetW, targetH, colorSpace: src.colorSpace) {
-                let scale = max(CGFloat(targetW) / CGFloat(cropped.width), CGFloat(targetH) / CGFloat(cropped.height))
-                let drawW = CGFloat(cropped.width) * scale
-                let drawH = CGFloat(cropped.height) * scale
-                let drawRect = CGRect(
-                    x: (CGFloat(targetW) - drawW) / 2,
-                    y: (CGFloat(targetH) - drawH) / 2,
-                    width: drawW,
-                    height: drawH
-                )
-                ctx.interpolationQuality = .medium
-                ctx.draw(cropped, in: drawRect)
-                if let thumb = ctx.makeImage() {
-                    cachedThumb = (sourceID, cropRect, thumb)
-                    image = nil
-                    needsDisplay = true
-                    return
-                }
-            }
-            cachedThumb = nil
-            image = ActionGlyph.dragImage.image(size: 16, strokeWidthRatio: 1.9 / 24.0)
-            needsDisplay = true
-        }
-
         override func draw(_ dirtyRect: NSRect) {
-            guard let ctx = NSGraphicsContext.current?.cgContext else {
-                super.draw(dirtyRect)
-                return
+            if isEnabled && (isHighlighted || isHovered) {
+                let color: NSColor
+                switch origin {
+                case .selection: color = .white
+                case .editor: color = .labelColor
+                }
+                color.withAlphaComponent(isHighlighted ? 0.16 : 0.10).setFill()
+                let frame = NSRect(x: bounds.midX - 13, y: bounds.midY - 13, width: 26, height: 26)
+                NSBezierPath(ovalIn: frame).fill()
             }
-            switch origin {
-            case .selection:
-                let alpha: CGFloat = isHighlighted ? 0.16 : (isHovered && isEnabled ? 0.10 : 0)
-                if alpha > 0 {
-                    let pill = CGRect(x: (bounds.width - 26) / 2, y: (bounds.height - 26) / 2, width: 26, height: 26)
-                    ctx.saveGState()
-                    ctx.setFillColor(NSColor.white.withAlphaComponent(alpha).cgColor)
-                    ctx.addPath(CGPath(ellipseIn: pill, transform: nil))
-                    ctx.fillPath()
-                    ctx.restoreGState()
-                }
-                super.draw(dirtyRect)
-            case .editor:
-                let bgAlpha: CGFloat = isHighlighted ? 0.14 : (isHovered && isEnabled ? 0.08 : 0)
-                if bgAlpha > 0 {
-                    let bgRect = bounds.insetBy(dx: 1, dy: 1)
-                    ctx.saveGState()
-                    ctx.setFillColor(NSColor.labelColor.withAlphaComponent(bgAlpha).cgColor)
-                    ctx.addPath(CGPath(roundedRect: bgRect, cornerWidth: 7, cornerHeight: 7, transform: nil))
-                    ctx.fillPath()
-                    ctx.restoreGState()
-                }
-                if let thumb = cachedThumb?.image {
-                    let cardRect = CGRect(
-                        x: (bounds.width - 24) / 2,
-                        y: (bounds.height - 18) / 2,
-                        width: 24,
-                        height: 18
-                    )
-                    let cardPath = CGPath(roundedRect: cardRect, cornerWidth: 4, cornerHeight: 4, transform: nil)
-                    ctx.saveGState()
-                    if !isEnabled { ctx.setAlpha(0.4) }
-                    ctx.addPath(cardPath)
-                    ctx.clip()
-                    ctx.draw(thumb, in: cardRect)
-                    ctx.restoreGState()
-
-                    ctx.saveGState()
-                    if !isEnabled { ctx.setAlpha(0.4) }
-                    let strokeRect = cardRect.insetBy(dx: 0.375, dy: 0.375)
-                    let strokePath = CGPath(roundedRect: strokeRect, cornerWidth: 3.625, cornerHeight: 3.625, transform: nil)
-                    ctx.addPath(strokePath)
-                    ctx.setStrokeColor(NSColor.labelColor.withAlphaComponent(0.24).cgColor)
-                    ctx.setLineWidth(0.75)
-                    ctx.strokePath()
-                    ctx.restoreGState()
-                } else {
-                    super.draw(dirtyRect)
-                }
-            }
+            super.draw(dirtyRect)
         }
 
         @objc private func copyScreenshot() {
