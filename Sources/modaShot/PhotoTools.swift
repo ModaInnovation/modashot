@@ -78,10 +78,31 @@ enum TextScan {
     static let longImageAspect: CGFloat = 2.4
     static let maxLongImageEdge = 8192
 
-    static func makeRequest(codeMode: Bool = false, recognition: Recognition = .accurate) -> VNRecognizeTextRequest {
+    static func recognitionLanguages(for language: AppLanguage, codeMode: Bool = false) -> [String] {
+        if codeMode {
+            return ["en-US", "zh-Hans", "zh-Hant", "ja-JP"]
+        }
+        switch language {
+        case .japanese:
+            return ["ja-JP", "en-US", "zh-Hans", "zh-Hant"]
+        case .hungarian:
+            return ["en-US", "de-DE", "cs-CZ", "pl-PL", "zh-Hans", "zh-Hant", "ja-JP"]
+        case .english:
+            return ["en-US", "zh-Hans", "zh-Hant", "ja-JP"]
+        case .chinese, .system:
+            return ["zh-Hans", "zh-Hant", "en-US", "ja-JP"]
+        }
+    }
+
+    static func makeRequest(
+        codeMode: Bool = false,
+        recognition: Recognition = .accurate,
+        language: AppLanguage = ModaLocale.shared.language
+    ) -> VNRecognizeTextRequest {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = recognition == .fast ? .fast : .accurate
-        request.recognitionLanguages = codeMode ? ["en-US", "zh-Hans", "zh-Hant"] : ["zh-Hans", "zh-Hant", "en-US"]
+        request.recognitionLanguages = recognitionLanguages(for: language, codeMode: codeMode)
+        request.automaticallyDetectsLanguage = (recognition == .accurate)
         request.usesLanguageCorrection = !codeMode
         return request
     }

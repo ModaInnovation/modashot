@@ -1,4 +1,5 @@
 import AppKit
+import ModaAppCore
 import VisionKit
 
 enum LiveTextPhase: Equatable {
@@ -74,10 +75,27 @@ enum LiveTextSupport {
 }
 
 enum LiveTextAnalyzer {
-    static var configuration: ImageAnalyzer.Configuration {
+    static func locales(for language: AppLanguage) -> [String] {
+        switch language {
+        case .japanese:
+            return ["ja-JP", "en-US", "zh-Hans", "zh-Hant"]
+        case .hungarian:
+            return ["en-US", "de-DE", "zh-Hans", "zh-Hant", "ja-JP"]
+        case .english:
+            return ["en-US", "zh-Hans", "zh-Hant", "ja-JP"]
+        case .chinese, .system:
+            return ["zh-Hans", "zh-Hant", "en-US", "ja-JP"]
+        }
+    }
+
+    static func configuration(for language: AppLanguage = ModaLocale.shared.language) -> ImageAnalyzer.Configuration {
         var configuration = ImageAnalyzer.Configuration([.text, .machineReadableCode])
-        configuration.locales = ["zh-Hans", "zh-Hant", "en-US"]
+        configuration.locales = locales(for: language)
         return configuration
+    }
+
+    static var configuration: ImageAnalyzer.Configuration {
+        configuration(for: ModaLocale.shared.language)
     }
 
     private struct Entry {

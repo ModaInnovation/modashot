@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "Bekapcsolt mikrofonnál rögzíti a hangját a videókba.";
+"NSScreenCaptureUsageDescription" = "Kijelölt terület, ablak vagy kijelző rögzítése, valamint GIF-ek és videók készítése.";
+"图片" = "Kép";

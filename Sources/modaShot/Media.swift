@@ -44,9 +44,9 @@ enum CaptureName {
 
     // 仅转换完整的模板变量，保留用户输入的前后缀。
     static func template(_ value: String, in language: AppLanguage) -> String {
-        let english = language == .english
+        let useEnglishTokens = language != .chinese
         return zip(tokens, englishTokens).reduce(value) { result, pair in
-            result.replacingOccurrences(of: english ? pair.0 : pair.1, with: english ? pair.1 : pair.0)
+            result.replacingOccurrences(of: useEnglishTokens ? pair.0 : pair.1, with: useEnglishTokens ? pair.1 : pair.0)
         }
     }
 

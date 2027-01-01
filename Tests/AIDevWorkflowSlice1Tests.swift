@@ -819,7 +819,12 @@ struct AIDevWorkflowSlice1Tests {
             "拒绝不安全的路径遍历。", "仅支持本机图片文件。", "找不到指定的图片文件。",
             "指定路径不是有效的图片文件。", "无法读取该图片文件。",
         ]
-        for rel in ["Resources/en.lproj/Localizable.strings", "Resources/zh-Hans.lproj/Localizable.strings"] {
+        for rel in [
+            "Resources/en.lproj/Localizable.strings",
+            "Resources/zh-Hans.lproj/Localizable.strings",
+            "Resources/ja.lproj/Localizable.strings",
+            "Resources/hu.lproj/Localizable.strings",
+        ] {
             let url = root.appendingPathComponent(rel)
             let table = try #require(NSDictionary(contentsOf: url) as? [String: String])
             for key in required {

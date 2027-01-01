@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "マイクがオンのとき、動画に音声を録音します。";
+"NSScreenCaptureUsageDescription" = "選択範囲、ウインドウ、または画面全体をキャプチャし、GIF や動画を収録します。";
+"图片" = "画像";
