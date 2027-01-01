@@ -239,8 +239,10 @@ final class EditorModel: ObservableObject {
     @Published var reporting = false
     @Published var background = false
     @Published var inspectorVisible = false
-    @Published var zoom: CGFloat = 0
-    @Published var fitted: CGFloat = 1
+    // 倍率以屏幕像素计。0 表示随窗口缩放，画布布局再换算为点。
+    @Published private(set) var zoom: CGFloat = 0
+    @Published fileprivate(set) var fitted: CGFloat = 1
+    fileprivate var initialCenterPixel: CGPoint?
     @Published var message = ""
     @Published var busy = false
     @Published var liveTextActive = false
@@ -308,8 +310,24 @@ final class EditorModel: ObservableObject {
     var canUndo: Bool { !previous.isEmpty }
     var canRedo: Bool { !next.isEmpty }
     var isCropping: Bool { cropping != nil || tool == .crop }
-    var scale: CGFloat { zoom > 0 ? zoom : fitted }
-    func setZoom(_ factor: CGFloat) { zoom = factor == 0 ? 0 : min(6, max(0.03, factor)) }
+    var zoomFactor: CGFloat { zoom > 0 ? zoom : fitted }
+    var scale: CGFloat { canvas?.scale ?? zoomFactor }
+
+    func startScreenshotZoom(from preview: PreviewViewport?) {
+        if let preview {
+            guard !preview.isFitted else { return }
+            zoom = preview.zoom
+            initialCenterPixel = preview.centerPixel
+        } else if settings?.output.previewSize == OutputPreferences.actualPixels {
+            zoom = 1
+        }
+    }
+
+    func setZoom(_ factor: CGFloat, at anchor: CGPoint? = nil) {
+        let previous = scale
+        zoom = factor == 0 ? 0 : min(ImageZoom.maximum, max(ImageZoom.minimum(fit: fitted), factor))
+        canvas?.zoomChanged(from: previous, at: anchor)
+    }
     func notify(_ text: String) {
         messageTask?.cancel()
         message = text
@@ -589,8 +607,12 @@ final class EditorModel: ObservableObject {
 
 struct ImageCanvas: NSViewRepresentable {
     @ObservedObject var model: EditorModel
+    var smooth: Bool = true
     func makeNSView(context: Context) -> DrawingView { DrawingView(model: model) }
-    func updateNSView(_ view: DrawingView, context: Context) { view.refreshFromModel() }
+    func updateNSView(_ view: DrawingView, context: Context) {
+        view.smooth = smooth
+        view.refreshFromModel()
+    }
 }
 
 @MainActor
@@ -604,6 +626,10 @@ final class DrawingView: NSView, NSTextViewDelegate {
     private var original: Mark?
     private var start: CGPoint = .zero
     private var pan: CGPoint = .zero
+    var smooth = true {
+        didSet { if smooth != oldValue { needsDisplay = true } }
+    }
+    private var backingScale: CGFloat { window?.backingScaleFactor ?? 1 }
     private var panOrigin: CGPoint?
     private var spaceDown = false
     private var boxDrag: BoxDrag?
@@ -657,7 +683,7 @@ final class DrawingView: NSView, NSTextViewDelegate {
             return
         }
         window.makeFirstResponder(model.liveTextActive ? (model.liveText.host?.overlay ?? self) : self)
-        syncLiveTextOverlay()
+        refresh()
         let center = NotificationCenter.default
         windowObservers.append(
             center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) {
@@ -672,6 +698,10 @@ final class DrawingView: NSView, NSTextViewDelegate {
                     self.releaseEditorCaches()
                 }
             })
+    }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        refresh()
     }
     override func viewDidHide() {
         super.viewDidHide()
@@ -730,9 +760,9 @@ final class DrawingView: NSView, NSTextViewDelegate {
         let inset = min(24, max(12, bounds.width * 0.018))
         return max(0.01, min((bounds.width - 2 * inset) / size.width, (bounds.height - 2 * inset) / size.height, 2))
     }
-    private var scale: CGFloat {
+    fileprivate var scale: CGFloat {
         if capture != nil { return 1 / model.sourceScale }
-        return model.zoom == 0 ? fit : model.zoom
+        return model.zoom == 0 ? fit : model.zoom / backingScale
     }
     // 选区只改变可见范围。标注和撤销记录始终使用显示器左上角为原点的像素坐标。
     private var drawingBounds: CGRect {
@@ -742,7 +772,12 @@ final class DrawingView: NSView, NSTextViewDelegate {
     private var artworkRect: CGRect {
         let w = model.displayedEdits.output.width * scale
         let h = model.displayedEdits.output.height * scale
-        return CGRect(x: (bounds.width - w) / 2 + pan.x, y: (bounds.height - h) / 2 + pan.y, width: w, height: h)
+        var point = CGPoint(x: (bounds.width - w) / 2 + pan.x, y: (bounds.height - h) / 2 + pan.y)
+        if capture == nil, model.zoom == 1, window != nil {
+            let pixel = convertToBacking(point)
+            point = convertFromBacking(CGPoint(x: pixel.x.rounded(), y: pixel.y.rounded()))
+        }
+        return CGRect(origin: point, size: CGSize(width: w, height: h))
     }
     private var imageOffset: CGPoint {
         if capture != nil { return CGPoint(x: -frame.minX, y: -frame.minY) }
@@ -780,6 +815,15 @@ final class DrawingView: NSView, NSTextViewDelegate {
         let q = convert(event.locationInWindow, from: nil)
         return CGPoint(x: (q.x - imageOffset.x) / scale, y: (q.y - imageOffset.y) / scale)
     }
+    fileprivate func zoomChanged(from previous: CGFloat, at anchor: CGPoint?) {
+        guard capture == nil else { return }
+        let center = bounds.center
+        let anchor = anchor ?? center
+        let ratio = scale / previous
+        pan.x = pan.x * ratio + (anchor.x - center.x) * (1 - ratio)
+        pan.y = pan.y * ratio + (anchor.y - center.y) * (1 - ratio)
+        refresh()
+    }
     func refresh() {
         refresh(forceDisplay: true)
     }
@@ -792,21 +836,30 @@ final class DrawingView: NSView, NSTextViewDelegate {
             cachedTool = model.tool
             window?.invalidateCursorRects(for: self)
         }
+        if capture == nil { updateViewport() }
         if editing != nil { layoutTextOverlay() }
         let visual = CanvasVisualState(model)
         if forceDisplay || lastVisual != visual { needsDisplay = true }
         lastVisual = visual
-        guard capture == nil else { return }
+        syncLiveTextOverlay()
+    }
+    private func updateViewport() {
+        if let focus = model.initialCenterPixel, window != nil, bounds.width > 20, bounds.height > 20 {
+            let center = model.displayedEdits.output.center
+            pan = CGPoint(x: (center.x - focus.x) * scale, y: (center.y - focus.y) * scale)
+            model.initialCenterPixel = nil
+        }
         if model.zoom == 0 { pan = .zero }
         let maxX = max(0, (artworkRect.width - bounds.width) / 2 + 12)
         let maxY = max(0, (artworkRect.height - bounds.height) / 2 + 12)
         pan = pan.bounded(CGRect(x: -maxX, y: -maxY, width: 2 * maxX, height: 2 * maxY))
-        if model.fitted != fit && bounds.width > 20 {
+        if model.fitted != fit * backingScale && bounds.width > 20 {
             DispatchQueue.main.async { [weak self] in
-                if let self, self.model.fitted != self.fit { self.model.fitted = self.fit }
+                guard let self, self.model.canvas === self else { return }
+                let fitted = self.fit * self.backingScale
+                if self.model.fitted != fitted { self.model.fitted = fitted }
             }
         }
-        syncLiveTextOverlay()
     }
     func refreshCapture() {
         mosaicCache.removeAllObjects()
@@ -869,8 +922,10 @@ final class DrawingView: NSView, NSTextViewDelegate {
             }
         } else {
             ensureBaseRaster(for: artwork)
+            g.interpolationQuality = ImageZoom.interpolation(zoom: scale * backingScale, smooth: smooth)
             if let baseRaster {
                 g.drawUpright(baseRaster, in: CGRect(origin: .zero, size: artwork.edits.output.size))
+                g.interpolationQuality = draft == nil ? .high : .medium
                 g.saveGState()
                 artwork.clipMarks(in: g)
                 artwork.drawMarks(
@@ -1280,14 +1335,19 @@ final class DrawingView: NSView, NSTextViewDelegate {
         return false
     }
     override func magnify(with event: NSEvent) {
-        if capture == nil { model.setZoom(scale * (1 + event.magnification)) }
+        if capture == nil { zoomAroundPointer(event) }
+    }
+    private func zoomAroundPointer(_ event: NSEvent) {
+        let anchor = convert(event.locationInWindow, from: nil)
+        model.setZoom(scale * backingScale * ImageZoom.multiplier(for: event), at: anchor)
     }
     override func scrollWheel(with event: NSEvent) {
         guard capture == nil else { return }
         if event.modifierFlags.contains(.command) {
-            model.setZoom(scale * exp(-event.scrollingDeltaY * 0.012))
+            zoomAroundPointer(event)
         } else {
-            pan = pan.offset(event.scrollingDeltaX, event.scrollingDeltaY)
+            let step: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 12
+            pan = pan.offset(event.scrollingDeltaX * step, event.scrollingDeltaY * step)
             refresh()
         }
     }

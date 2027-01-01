@@ -84,7 +84,7 @@
 "控制最近捕捉中原图的保留时间和数量。" = "Control how long and how many originals stay in recent captures.";
 "画面" = "Screen";
 "设置格式、保存位置和文件名。" = "Set the format, save location and filename.";
-"设置浮窗的位置、大小和关闭行为。" = "Set the preview position, size and close behavior.";
+"选择 100% 时，浮窗和编辑器均按原始像素打开截图。" = "Choose 100% to open screenshots at actual pixel size in both the preview and editor.";
 "输出分辨率" = "Output Resolution";
 "配置打开编辑器时默认使用的工具和样式。" = "Configure the default tools and styles used when opening the editor.";
 "重置所有标注样式" = "Reset All Annotation Styles";
@@ -179,8 +179,7 @@
 "浮窗大小" = "Preview size";
 "预览缩放" = "Preview Zoom";
 "平滑插值" = "Smooth Interpolation";
-"适合浮窗" = "Fit to Preview";
-"捏合或按住 ⌘ 滚动缩放，⌘0 恢复 100%" = "Pinch or ⌘-scroll to zoom. Press ⌘0 for 100%.";
+"捏合或按住 ⌘ 滚动缩放，⌘1 恢复 100%，⌘0 适合窗口" = "Pinch or ⌘-scroll to zoom. Press ⌘1 for 100% or ⌘0 to fit.";
 "小" = "Small";
 "中" = "Medium";
 "大" = "Large";
@@ -659,7 +658,7 @@
 "复制并关闭（裁剪时应用）" = "Copy & Close (Apply Crop While Cropping)";
 "裁剪工具" = "Crop Tool";
 "复制 / 保存" = "Copy / Save";
-"缩放与适应窗口" = "Zoom and Fit to Window";
+"缩放、原始像素与适合窗口" = "Zoom, Actual Pixels and Fit to Window";
 "贴图窗口" = "Pinned Image";
 "关闭贴图" = "Close Pinned Image";
 "复制图片" = "Copy Image";
