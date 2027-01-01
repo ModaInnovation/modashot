@@ -3,9 +3,74 @@ import Carbon.HIToolbox
 import Testing
 @testable import modaShot
 
-@Suite("Floating preview zoom")
+@Suite("Screenshot preview and editor zoom")
 struct PreviewZoomTests {
     private let screenSize = CGSize(width: 1200, height: 900)
+
+    @Test("Screenshot zoom uses the destination display and keeps the preview focus during editing")
+    @MainActor func editorHandoff() throws {
+        _ = NSApplication.shared
+        let image = try #require(Artwork.bitmap(2400, 1600)?.makeImage())
+        let suite = "modaShot.editor.zoom.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ScreenshotSettings(defaults: defaults)
+        let model = EditorModel(Artwork(image), name: "Zoom", settings: settings) { _ in }
+        model.startScreenshotZoom(from: nil)
+        #expect(model.zoom == 0)
+        settings.output.previewSize = OutputPreferences.actualPixels
+        model.startScreenshotZoom(from: nil)
+        #expect(model.zoomFactor == 1)
+
+        var preview = PreviewViewport(pixels: model.edits.output.size, preference: 1, backingScale: 1, visible: screenSize)
+        preview.setZoom(2)
+        preview.pan(x: -120, y: 80)
+        model.startScreenshotZoom(from: preview)
+        let window = MainWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 360),
+                                styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.editor = model
+        let canvas = DrawingView(model: model)
+        window.contentView = canvas
+        canvas.refresh()
+        let frame = canvas.displayedArtworkRect
+        let pixel = CGPoint(x: (canvas.bounds.midX - frame.minX) / model.scale,
+                            y: (canvas.bounds.midY - frame.minY) / model.scale)
+        #expect(pixel.distance(to: preview.centerPixel) < 1)
+        #expect(model.zoomFactor == preview.zoom)
+        let anchor = CGPoint(x: 134, y: 116)
+        let previous = model.scale
+        model.setZoom(4, at: anchor)
+        let after = canvas.displayedArtworkRect
+        #expect(abs((anchor.x - frame.minX) / previous - (anchor.x - after.minX) / model.scale) < 0.01)
+        #expect(abs((anchor.y - frame.minY) / previous - (anchor.y - after.minY) / model.scale) < 0.01)
+
+        for (code, character, expected) in [(kVK_ANSI_1, "1", 1), (kVK_ANSI_0, "0", 0)] {
+            let key = try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: character, charactersIgnoringModifiers: character, isARepeat: false, keyCode: UInt16(code)))
+            #expect(window.performKeyEquivalent(with: key))
+            #expect(model.zoom == CGFloat(expected))
+            if expected == 1 {
+                #expect(canvas.displayedArtworkRect.width * window.backingScaleFactor == CGFloat(image.width))
+            } else {
+                #expect(canvas.bounds.contains(canvas.displayedArtworkRect))
+            }
+        }
+        #expect(!model.hasPendingEdits)
+    }
+
+    @Test("Fit shows a whole long screenshot while its initial preview scrolls along the long edge")
+    func longImageFit() {
+        var view = PreviewViewport(pixels: CGSize(width: 900, height: 12000), preference: 1,
+                                   backingScale: 2, visible: screenSize)
+        #expect(view.imageRect.height > view.size.height)
+        view.fit()
+        #expect(view.imageRect.height <= view.size.height)
+        view.setBackingScale(1)
+        #expect(view.imageRect.height <= view.size.height)
+    }
 
     @Test("Actual size maps one source pixel to one backing pixel and keeps small images centered")
     func actualSize() {
@@ -96,7 +161,7 @@ struct PreviewZoomTests {
         card.setZoom(4)
         let reset = try #require(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0,
-            context: nil, characters: "0", charactersIgnoringModifiers: "0", isARepeat: false, keyCode: UInt16(kVK_ANSI_0)))
+            context: nil, characters: "1", charactersIgnoringModifiers: "1", isARepeat: false, keyCode: UInt16(kVK_ANSI_1)))
         #expect(card.handleKeyEvent(reset))
         #expect(card.viewport.zoom == 1)
         for _ in 0..<100 where card.detail == nil { try await Task.sleep(for: .milliseconds(20)) }

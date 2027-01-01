@@ -465,11 +465,8 @@ final class PreviewPanel: NSPanel {
         if let card, event.type == .magnify || event.type == .scrollWheel {
             let location = event.locationInWindow
             let anchor = CGPoint(x: location.x, y: card.size.height - location.y)
-            if event.type == .magnify {
-                card.setZoom(card.viewport.zoom * (1 + event.magnification), at: anchor)
-            } else if event.modifierFlags.contains(.command) {
-                let step: CGFloat = event.hasPreciseScrollingDeltas ? 0.012 : 0.1
-                card.setZoom(card.viewport.zoom * exp(-event.scrollingDeltaY * step), at: anchor)
+            if event.type == .magnify || event.modifierFlags.contains(.command) {
+                card.setZoom(card.viewport.zoom * ImageZoom.multiplier(for: event), at: anchor)
             } else {
                 let step: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 12
                 card.pan(x: event.scrollingDeltaX * step, y: event.scrollingDeltaY * step)
@@ -643,6 +640,10 @@ final class PreviewCard: NSObject, ObservableObject {
     }
 
     func setZoom(_ value: CGFloat, at anchor: CGPoint? = nil) {
+        if value == 0 {
+            fitPreview()
+            return
+        }
         viewport.setZoom(value, at: anchor)
         updateDetail()
     }
@@ -742,12 +743,15 @@ final class PreviewCard: NSObject, ObservableObject {
     private func syncHoverHotKey() {
         let shouldRegister = panel != nil && hovering
         if shouldRegister && hoverHotKeys.isEmpty {
-            hoverHotKeys = Studio.shared.keys.registerTemporary([
+            let zoomKeys = ImageZoom.keys.map { key in
+                GlobalKeys.TemporaryHotKey(code: UInt32(key), modifiers: UInt32(cmdKey)) { [weak self] in
+                    guard let self, let value = ImageZoom.target(key: key, current: self.viewport.zoom) else { return }
+                    self.setZoom(value)
+                }
+            }
+            hoverHotKeys = Studio.shared.keys.registerTemporary(zoomKeys + [
                 .init(code: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey | optionKey)) { [weak self] in
                     self?.copyFilePath()
-                },
-                .init(code: UInt32(kVK_ANSI_0), modifiers: UInt32(cmdKey)) { [weak self] in
-                    self?.setZoom(1)
                 },
             ])
         } else if !shouldRegister && !hoverHotKeys.isEmpty {
@@ -758,8 +762,8 @@ final class PreviewCard: NSObject, ObservableObject {
     @discardableResult
     func handleKeyEvent(_ event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
-        if mods == .command && Int(event.keyCode) == kVK_ANSI_0 {
-            setZoom(1)
+        if mods == .command, let value = ImageZoom.target(key: Int(event.keyCode), current: viewport.zoom) {
+            setZoom(value)
             return true
         }
         guard mods == [.command, .option], Int(event.keyCode) == kVK_ANSI_C else { return false }
@@ -895,7 +899,7 @@ final class PreviewCard: NSObject, ObservableObject {
 
     func edit() {
         close()
-        Studio.shared.reopen(entry)
+        Studio.shared.reopen(entry, preview: viewport)
     }
     func pin() {
         guard let screen = panel?.screen ?? NSScreen.main else { return }
@@ -967,7 +971,7 @@ final class PreviewCard: NSObject, ObservableObject {
 struct PreviewView: View {
     @ObservedObject var card: PreviewCard
     @Environment(\.displayScale) private var displayScale
-    @AppStorage("previewSmoothInterpolation") private var smooth = true
+    @AppStorage(ImageZoom.smoothKey) private var smooth = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.colorScheme) private var colorScheme
@@ -1064,12 +1068,8 @@ struct PreviewView: View {
         .onDrag { card.dragProvider() }
     }
 
-    @ViewBuilder private var zoomOptions: some View {
-        Button(tr("适合浮窗")) { card.fitPreview() }
-        Divider()
-        ForEach(PreviewViewport.presets, id: \.self) { percent in
-            Button("\(percent)%") { card.setZoom(CGFloat(percent) / 100) }
-        }
+    private var zoomOptions: some View {
+        ImageZoomOptions { card.setZoom($0) }
     }
 
     private var zoomBar: some View {
@@ -1077,24 +1077,28 @@ struct PreviewView: View {
         let expanded = card.size.width >= 174
         return HStack(spacing: 0) {
             if expanded {
-                Button { card.setZoom(zoom / 1.25) } label: {
+                Button { card.setZoom(zoom / ImageZoom.step) } label: {
                     Image(systemName: "minus").frame(width: 22, height: 22)
                 }
                 .disabled(zoom <= card.viewport.minimum)
                 .accessibilityLabel(tr("缩小"))
             }
-            Menu { zoomOptions } label: {
-                Text(verbatim: "\(max(1, Int((zoom * 100).rounded())))%")
+            Menu {
+                zoomOptions
+                Divider()
+                Toggle(tr("平滑插值"), isOn: $smooth)
+            } label: {
+                Text(verbatim: ImageZoom.label(zoom))
                     .monospacedDigit().frame(width: 44, height: 22)
             }
             .menuStyle(.borderlessButton).menuIndicator(.hidden)
             .frame(width: 44, height: 22)
             .accessibilityLabel(tr("预览缩放"))
             if expanded {
-                Button { card.setZoom(zoom * 1.25) } label: {
+                Button { card.setZoom(zoom * ImageZoom.step) } label: {
                     Image(systemName: "plus").frame(width: 22, height: 22)
                 }
-                .disabled(zoom >= PreviewViewport.maximum)
+                .disabled(zoom >= ImageZoom.maximum)
                 .accessibilityLabel(tr("放大"))
             }
         }
@@ -1102,7 +1106,7 @@ struct PreviewView: View {
         .foregroundStyle(Theme.ink)
         .padding(.horizontal, 3)
         .previewGlassSurface(Capsule())
-        .help(tr("捏合或按住 ⌘ 滚动缩放，⌘0 恢复 100%"))
+        .help(tr("捏合或按住 ⌘ 滚动缩放，⌘1 恢复 100%，⌘0 适合窗口"))
     }
 
     @ViewBuilder private var moreActions: some View {

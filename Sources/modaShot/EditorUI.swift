@@ -642,12 +642,17 @@ struct Separator: View {
 
 struct EditorView: View {
     @ObservedObject var model: EditorModel
+    @AppStorage(ImageZoom.smoothKey) private var smooth = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         VStack(spacing: 0) {
             ZStack(alignment: .trailing) {
-                ImageCanvas(model: model)
+                ImageCanvas(model: model, smooth: smooth)
                     .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                    .contextMenu {
+                        Menu(tr("缩放比例与适合窗口")) { ImageZoomOptions { model.setZoom($0) } }
+                        Toggle(tr("平滑插值"), isOn: $smooth)
+                    }
                     .overlay(alignment: .bottom) { feedback.padding(.bottom, 18) }
                 if model.inspectorVisible {
                     Inspector(model: model).frame(width: 272).padding(.trailing, 14).padding(.vertical, 10)
@@ -937,23 +942,24 @@ struct EditorView: View {
     private var zoomBar: some View {
         HStack(spacing: 0) {
             ToolButton(symbol: "minus", title: tr("缩小　⌘−"), size: 11, buttonSize: 26) {
-                model.setZoom(model.scale / 1.25)
+                model.setZoom(model.zoomFactor / ImageZoom.step)
             }
+            .disabled(model.zoomFactor <= ImageZoom.minimum(fit: model.fitted))
             Menu {
-                Button(tr("适合窗口　⌘0")) { model.setZoom(0) }
+                ImageZoomOptions { model.setZoom($0) }
                 Divider()
-                ForEach([25, 50, 75, 100, 150, 200, 300], id: \.self) { n in
-                    Button("\(n)%") { model.setZoom(CGFloat(n) / 100) }
-                }
+                Toggle(tr("平滑插值"), isOn: $smooth)
             } label: {
-                Text("\(Int((model.scale*100).rounded()))%")
+                Text(verbatim: ImageZoom.label(model.zoomFactor))
                     .font(.system(size: 11.5, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(.primary)
-            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 42).help(tr("缩放比例与适合窗口"))
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 42)
+                .help(tr("捏合或按住 ⌘ 滚动缩放，⌘1 恢复 100%，⌘0 适合窗口"))
             ToolButton(symbol: "plus", title: tr("放大　⌘+"), size: 11, buttonSize: 26) {
-                model.setZoom(model.scale * 1.25)
+                model.setZoom(model.zoomFactor * ImageZoom.step)
             }
+            .disabled(model.zoomFactor >= ImageZoom.maximum)
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)

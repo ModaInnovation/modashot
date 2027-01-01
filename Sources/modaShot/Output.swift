@@ -21,7 +21,7 @@ struct OutputSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            ModaSettingsSection(tr("预览浮窗"), subtitle: tr("设置浮窗的位置、大小和关闭行为。")) {
+            ModaSettingsSection(tr("预览浮窗"), subtitle: tr("选择 100% 时，浮窗和编辑器均按原始像素打开截图。")) {
                 ModaSettingRow(tr("显示位置"), "rectangle.bottomthird.inset.filled") {
                     HStack(spacing: 10) {
                         positionPreview

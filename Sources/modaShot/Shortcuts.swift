@@ -570,7 +570,7 @@ enum ShortcutGuide {
                 item("liveText", tr("划词取字"), ["Esc"]),
                 item("copyPath", tr("复制文件路径"), ["⌥⌘C"]),
                 item("editorUndo", tr("撤销 / 重做"), ["⌘Z", "⇧⌘Z"]),
-                item("editorZoom", tr("缩放与适应窗口"), ["⌘+", "⌘-", "⌘0"]),
+                item("editorZoom", tr("缩放、原始像素与适合窗口"), ["⌘+", "⌘-", "⌘1", "⌘0"]),
             ]),
             ShortcutGuideGroup(id: "pinned", title: tr("贴图窗口"), symbol: "pin", items: [
                 item("pinClose", tr("关闭贴图"), ["Esc", "⌘W"]),

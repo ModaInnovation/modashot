@@ -42,6 +42,10 @@ final class MainWindow: NSWindow {
             return true
         }
         guard mods == .command else { return super.performKeyEquivalent(with: event) }
+        if let editor, let zoom = ImageZoom.target(key: Int(event.keyCode), current: editor.zoomFactor) {
+            editor.setZoom(zoom)
+            return true
+        }
         switch Int(event.keyCode) {
         case kVK_ANSI_C:
             if editor?.copyLiveTextSelection() == true { return true }
@@ -61,10 +65,6 @@ final class MainWindow: NSWindow {
         case kVK_ANSI_V: Studio.shared.paste()
         case kVK_ANSI_O: Studio.shared.openFile()
         case kVK_ANSI_Z: editor?.undo()
-        case kVK_ANSI_0: editor?.setZoom(0)
-        case kVK_ANSI_1: editor?.setZoom(1)
-        case kVK_ANSI_Equal: if let editor { editor.setZoom(editor.scale * 1.25) }
-        case kVK_ANSI_Minus: if let editor { editor.setZoom(editor.scale / 1.25) }
         case kVK_ANSI_W: performClose(nil)
         case kVK_ANSI_Q: NSApp.terminate(nil)
         default: return super.performKeyEquivalent(with: event)
@@ -1083,7 +1083,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     var lastScreenshot: Recent? { history.first { $0.screenshot != nil } }
 
-    func reopen(_ entry: Recent, reframe: Bool = false, clipFormat: Mode? = nil) {
+    func reopen(_ entry: Recent, reframe: Bool = false, clipFormat: Mode? = nil, preview: PreviewViewport? = nil) {
         if clipPreview?.entry.id == entry.id {
             guard clipPreview?.model.progress == nil else { return }
             clipPreview?.close()
@@ -1114,6 +1114,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
                         }
                     }
                     editor.sourceScale = photo.scale
+                    if photo.isCapture || preview != nil { editor.startScreenshotZoom(from: preview) }
                     editor.seedPersistedFile(photo.savedFile, edits: art.edits)
                     editor.tool = settings.firstTool
                     editor.format = settings.format.type

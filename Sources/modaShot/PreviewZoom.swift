@@ -1,5 +1,56 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
+
+enum ImageZoom {
+    static let smoothKey = "previewSmoothInterpolation"
+    static let presets = [25, 50, 75, 100, 150, 200, 300, 400, 800]
+    static let maximum: CGFloat = 8
+    static let step: CGFloat = 1.25
+    static let keys = [kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_Equal, kVK_ANSI_Minus]
+
+    static func minimum(fit: CGFloat) -> CGFloat { min(0.03, fit) }
+
+    static func target(key: Int, current: CGFloat) -> CGFloat? {
+        switch key {
+        case kVK_ANSI_0: return 0
+        case kVK_ANSI_1: return 1
+        case kVK_ANSI_Equal: return current * step
+        case kVK_ANSI_Minus: return current / step
+        default: return nil
+        }
+    }
+
+    static func multiplier(for event: NSEvent) -> CGFloat {
+        if event.type == .magnify { return max(0.01, 1 + event.magnification) }
+        let rate: CGFloat = event.hasPreciseScrollingDeltas ? 0.012 : 0.1
+        return exp(-event.scrollingDeltaY * rate)
+    }
+
+    static func label(_ zoom: CGFloat) -> String {
+        "\(max(1, Int((zoom * 100).rounded())))%"
+    }
+
+    static func interpolation(zoom: CGFloat, smooth: Bool) -> CGInterpolationQuality {
+        smooth && zoom != 1 ? .high : .none
+    }
+}
+
+struct ImageZoomOptions: View {
+    let select: (CGFloat) -> Void
+
+    var body: some View {
+        Button(tr("适合窗口　⌘0")) { select(0) }
+        Divider()
+        ForEach(ImageZoom.presets, id: \.self) { percent in
+            Button {
+                select(CGFloat(percent) / 100)
+            } label: {
+                Text(verbatim: percent == 100 ? "100%　⌘1" : "\(percent)%")
+            }
+        }
+    }
+}
 
 // 原点在浮窗左上角。zoom 是每个源像素占用的屏幕像素数，窗口尺寸和偏移量使用点。
 struct PreviewViewport {
@@ -10,9 +61,6 @@ struct PreviewViewport {
     private(set) var zoom: CGFloat = 1
     private(set) var isFitted = true
     private var origin = CGPoint.zero
-
-    static let presets = [50, 100, 200, 400, 800]
-    static let maximum: CGFloat = 8
 
     init(pixels: CGSize, preference: Int, backingScale: CGFloat, visible: CGSize) {
         self.pixels = pixels
@@ -36,24 +84,28 @@ struct PreviewViewport {
                 let height = max(width < 150 ? 178 : 80, (pixels.height * scale).rounded())
                 size = CGSize(width: width, height: height)
             }
-            fit()
+            // 长图首次预览沿短边铺满，手动选择「适合窗口」时显示整张图。
+            switch longAxis {
+            case .vertical: zoom = min(ImageZoom.maximum, size.width / pixels.width * backingScale)
+            case .horizontal: zoom = min(ImageZoom.maximum, size.height / pixels.height * backingScale)
+            case nil: zoom = fittedZoom
+            }
+            constrain()
         }
     }
 
     private var fittedZoom: CGFloat {
         let x = size.width / pixels.width
         let y = size.height / pixels.height
-        let scale: CGFloat
-        switch longAxis {
-        case .vertical: scale = x
-        case .horizontal: scale = y
-        case nil: scale = min(x, y)
-        }
-        return min(Self.maximum, scale * backingScale)
+        return min(ImageZoom.maximum, min(x, y) * backingScale)
     }
 
-    var minimum: CGFloat { min(0.25, fittedZoom) }
+    var minimum: CGFloat { ImageZoom.minimum(fit: fittedZoom) }
     private var pointsPerPixel: CGFloat { zoom / backingScale }
+    var centerPixel: CGPoint {
+        CGPoint(x: (size.width / 2 - imageRect.minX) / pointsPerPixel,
+                y: (size.height / 2 - imageRect.minY) / pointsPerPixel)
+    }
     var imageRect: CGRect {
         CGRect(x: (origin.x * backingScale).rounded() / backingScale,
                y: (origin.y * backingScale).rounded() / backingScale,
@@ -83,7 +135,7 @@ struct PreviewViewport {
     mutating func setZoom(_ value: CGFloat, at anchor: CGPoint? = nil) {
         let old = pointsPerPixel
         isFitted = false
-        zoom = min(Self.maximum, max(minimum, value))
+        zoom = min(ImageZoom.maximum, max(minimum, value))
         rescale(from: old, at: anchor ?? CGRect(origin: .zero, size: size).center)
     }
 
@@ -91,7 +143,7 @@ struct PreviewViewport {
         guard value != backingScale, value > 0 else { return }
         let old = pointsPerPixel
         backingScale = value
-        if isFitted { zoom = fittedZoom }
+        if isFitted { zoom = min(ImageZoom.maximum, old * value) }
         rescale(from: old, at: CGRect(origin: .zero, size: size).center)
     }
 
@@ -141,7 +193,7 @@ struct PreviewDetail: Sendable {
     func draw(in context: CGContext, viewport: PreviewViewport, smooth: Bool) {
         let visible = viewport.visiblePixels
         guard let part = image.cropping(to: visible.offsetBy(dx: -area.minX, dy: -area.minY)) else { return }
-        context.interpolationQuality = smooth && viewport.zoom != 1 ? .high : .none
+        context.interpolationQuality = ImageZoom.interpolation(zoom: viewport.zoom, smooth: smooth)
         context.drawUpright(part, in: viewport.destination(for: visible))
     }
 }
