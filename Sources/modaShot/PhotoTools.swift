@@ -82,14 +82,13 @@ enum TextScan {
         if codeMode {
             return ["en-US", "zh-Hans", "zh-Hant", "ja-JP"]
         }
+        // Keep a CJK language first so Apple Vision does not drop mixed CJK+English lines.
         switch language {
         case .japanese:
-            return ["ja-JP", "en-US", "zh-Hans", "zh-Hant"]
+            return ["ja-JP", "zh-Hans", "zh-Hant", "en-US"]
         case .hungarian:
-            return ["en-US", "de-DE", "cs-CZ", "pl-PL", "zh-Hans", "zh-Hant", "ja-JP"]
-        case .english:
-            return ["en-US", "zh-Hans", "zh-Hant", "ja-JP"]
-        case .chinese, .system:
+            return ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "de-DE", "cs-CZ", "pl-PL"]
+        case .chinese, .english, .system:
             return ["zh-Hans", "zh-Hant", "en-US", "ja-JP"]
         }
     }

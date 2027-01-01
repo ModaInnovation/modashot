@@ -1,8 +1,10 @@
+import AppKit
 import Foundation
 import ModaAppCore
 import ModaDiagnostics
 import ModaUpdate
 import Testing
+import Vision
 @testable import modaShot
 
 private func repoRoot() -> URL {
@@ -158,17 +160,29 @@ struct MultilingualTests {
     }
 
     @Test("OCR and Live Text adapt recognition languages and auto-detection per interface language")
-    func ocrAndLiveTextLanguages() {
+    @MainActor
+    func ocrAndLiveTextLanguages() throws {
         let jaAccurate = TextScan.makeRequest(codeMode: false, recognition: .accurate, language: .japanese)
         #expect(jaAccurate.recognitionLanguages.first == "ja-JP")
         #expect(jaAccurate.automaticallyDetectsLanguage)
         #expect(jaAccurate.usesLanguageCorrection)
 
         let huAccurate = TextScan.makeRequest(codeMode: false, recognition: .accurate, language: .hungarian)
-        #expect(huAccurate.recognitionLanguages.first == "en-US")
+        #expect(huAccurate.recognitionLanguages.first == "zh-Hans")
+        #expect(huAccurate.recognitionLanguages.contains("en-US"))
+        #expect(huAccurate.recognitionLanguages.contains("ja-JP"))
         #expect(huAccurate.recognitionLanguages.contains("de-DE"))
         #expect(huAccurate.automaticallyDetectsLanguage)
         #expect(huAccurate.usesLanguageCorrection)
+
+        let enAccurate = TextScan.makeRequest(codeMode: false, recognition: .accurate, language: .english)
+        #expect(enAccurate.recognitionLanguages.first == "zh-Hans")
+        #expect(enAccurate.recognitionLanguages.contains("ja-JP"))
+        #expect(enAccurate.automaticallyDetectsLanguage)
+
+        let zhAccurate = TextScan.makeRequest(codeMode: false, recognition: .accurate, language: .chinese)
+        #expect(zhAccurate.recognitionLanguages.first == "zh-Hans")
+        #expect(zhAccurate.recognitionLanguages.contains("ja-JP"))
 
         let fast = TextScan.makeRequest(codeMode: false, recognition: .fast, language: .japanese)
         #expect(!fast.automaticallyDetectsLanguage)
@@ -180,7 +194,40 @@ struct MultilingualTests {
         let jaLive = LiveTextAnalyzer.configuration(for: .japanese)
         #expect(jaLive.locales.first == "ja-JP")
         let huLive = LiveTextAnalyzer.configuration(for: .hungarian)
-        #expect(huLive.locales.first == "en-US")
+        #expect(huLive.locales.first == "zh-Hans")
+        #expect(huLive.locales.contains("en-US"))
+        #expect(huLive.locales.contains("ja-JP"))
         #expect(huLive.locales.contains("de-DE"))
+        let enLive = LiveTextAnalyzer.configuration(for: .english)
+        #expect(enLive.locales.first == "zh-Hans")
+        #expect(enLive.locales.contains("ja-JP"))
+
+        // Real Vision regression: mixed CJK + email stays readable under .english and .hungarian.
+        let ctx = try #require(Artwork.bitmap(800, 320))
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: 800, height: 320))
+        NSGraphicsContext.saveGraphicsState()
+        ctx.translateBy(x: 0, y: 320)
+        ctx.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        for (text, y, size) in [("本地识别  modaShot", 40, CGFloat(44)), ("hello@example.com", 140, CGFloat(36))] {
+            NSAttributedString(
+                string: text,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: size, weight: .medium),
+                    .foregroundColor: NSColor.black,
+                ]
+            ).draw(at: CGPoint(x: 40, y: y))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        let image = try #require(ctx.makeImage())
+
+        for lang in [AppLanguage.english, .hungarian] {
+            let req = TextScan.makeRequest(codeMode: false, recognition: .accurate, language: lang)
+            try VNImageRequestHandler(cgImage: image).perform([req])
+            let recognized = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+            #expect(recognized.contains { $0.contains("本地") }, "Expected CJK text recognized for \(lang.rawValue), got \(recognized)")
+            #expect(recognized.contains { $0.contains("hello@example.com") }, "Expected email recognized for \(lang.rawValue), got \(recognized)")
+        }
     }
 }

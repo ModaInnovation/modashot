@@ -78,12 +78,10 @@ enum LiveTextAnalyzer {
     static func locales(for language: AppLanguage) -> [String] {
         switch language {
         case .japanese:
-            return ["ja-JP", "en-US", "zh-Hans", "zh-Hant"]
+            return ["ja-JP", "zh-Hans", "zh-Hant", "en-US"]
         case .hungarian:
-            return ["en-US", "de-DE", "zh-Hans", "zh-Hant", "ja-JP"]
-        case .english:
-            return ["en-US", "zh-Hans", "zh-Hant", "ja-JP"]
-        case .chinese, .system:
+            return ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "de-DE"]
+        case .chinese, .english, .system:
             return ["zh-Hans", "zh-Hant", "en-US", "ja-JP"]
         }
     }
