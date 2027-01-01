@@ -1258,7 +1258,7 @@ final class Studio: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }
         if action.destination == .editor { reopen(entry) }
         if action.showsPreview {
-            let card = PreviewCard(entry, image: image, settings: settings)
+            let card = PreviewCard(entry, image: image, settings: settings, screen: screen)
             card.pasteboard = pasteboard
             previews.append(card)
             card.closeAll = { [weak self] in self?.closePreviews() }

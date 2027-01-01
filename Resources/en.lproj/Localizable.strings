@@ -177,6 +177,10 @@
 "左下角" = "Bottom Left";
 "右下角" = "Bottom Right";
 "浮窗大小" = "Preview size";
+"预览缩放" = "Preview Zoom";
+"平滑插值" = "Smooth Interpolation";
+"适合浮窗" = "Fit to Preview";
+"捏合或按住 ⌘ 滚动缩放，⌘0 恢复 100%" = "Pinch or ⌘-scroll to zoom. Press ⌘0 for 100%.";
 "小" = "Small";
 "中" = "Medium";
 "大" = "Large";

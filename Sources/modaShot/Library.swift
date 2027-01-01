@@ -461,6 +461,23 @@ enum LongImage {
 final class PreviewPanel: NSPanel {
     weak var card: PreviewCard?
     override var canBecomeKey: Bool { true }
+    override func sendEvent(_ event: NSEvent) {
+        if let card, event.type == .magnify || event.type == .scrollWheel {
+            let location = event.locationInWindow
+            let anchor = CGPoint(x: location.x, y: card.size.height - location.y)
+            if event.type == .magnify {
+                card.setZoom(card.viewport.zoom * (1 + event.magnification), at: anchor)
+            } else if event.modifierFlags.contains(.command) {
+                let step: CGFloat = event.hasPreciseScrollingDeltas ? 0.012 : 0.1
+                card.setZoom(card.viewport.zoom * exp(-event.scrollingDeltaY * step), at: anchor)
+            } else {
+                let step: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 12
+                card.pan(x: event.scrollingDeltaX * step, y: event.scrollingDeltaY * step)
+            }
+            return
+        }
+        super.sendEvent(event)
+    }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if let card, card.handleKeyEvent(event) { return true }
         return super.performKeyEquivalent(with: event)
@@ -471,7 +488,7 @@ final class PreviewPanel: NSPanel {
     }
 }
 
-// 预览卡只常驻缩略图。全分辨率像素在磁盘 PNG 就绪后释放，复制/拖出/保存/编辑时再按需加载。
+// 磁盘 PNG 就绪后释放原图，缩放查看和输出操作按需加载。
 final class PreviewRaster: @unchecked Sendable {
     private let lock = NSLock()
     private var full: CGImage?
@@ -533,7 +550,11 @@ final class PreviewCard: NSObject, ObservableObject {
     let image: CGImage
     let sourceWidth: Int
     let sourceHeight: Int
-    let size: CGSize
+    var size: CGSize { viewport.size }
+    @Published private(set) var viewport: PreviewViewport
+    @Published private(set) var detail: PreviewDetail?
+    private var detailLoad: Task<Void, Never>?
+    private var detailTrim: Task<Void, Never>?
     let alwaysShowTools: Bool
     private let onLeft: Bool
     private let duration: Int
@@ -547,7 +568,7 @@ final class PreviewCard: NSObject, ObservableObject {
     @Published private(set) var hovering = false
     @Published private(set) var working = false
     @Published private(set) var notice: Result?
-    let longAxis: Axis?
+    var longAxis: Axis? { viewport.longAxis }
     @Published private(set) var tiles: [CGImage] = []
     private(set) var panel: NSPanel?
     private(set) var persistedFile: URL?
@@ -563,7 +584,7 @@ final class PreviewCard: NSObject, ObservableObject {
     var residentFullPixels: Int { raster.residentFullPixels }
     var holdsFullRaster: Bool { raster.holdsFullRaster }
 
-    init(_ entry: Recent, image: CGImage, settings: ScreenshotSettings) {
+    init(_ entry: Recent, image: CGImage, settings: ScreenshotSettings, screen: NSScreen? = nil) {
         self.entry = entry
         let photo: PhotoEntry? = {
             if case .image(let photo) = entry.media { return photo }
@@ -580,28 +601,21 @@ final class PreviewCard: NSObject, ObservableObject {
         alwaysShowTools = settings.alwaysShowTools
         dismissAfterAction = settings.dismissAfterAction
         saveType = settings.format.type
-        let width = CGFloat(image.width)
-        let height = CGFloat(image.height)
-        let factor: CGFloat = settings.output.previewSize == 0 ? 0.75 : settings.output.previewSize == 2 ? 1.3 : 1
-        let scale = factor * min(264 / width, 216 / height)
-        longAxis = LongImage.axis(CGSize(width: width, height: height))
+        let displayScreen = screen ?? NSScreen.main
+        let viewport = PreviewViewport(
+            pixels: CGSize(width: image.width, height: image.height), preference: settings.output.previewSize,
+            backingScale: displayScreen?.backingScaleFactor ?? 1,
+            visible: displayScreen?.visibleFrame.size ?? CGSize(width: 1024, height: 768))
+        self.viewport = viewport
+        if !viewport.isFitted || viewport.zoom >= 1 { detail = PreviewDetail(image) }
         copyScale = settings.output.copyAtOne ? entry.scale : 1
         saveScale = settings.output.saveAtOne ? entry.scale : 1
         persistedFile = entry.screenshot?.persistedFile(for: copyScale)
-        switch longAxis {
-        case .vertical: size = CGSize(width: (200 * factor).rounded(), height: (300 * factor).rounded())
-        case .horizontal: size = CGSize(width: (264 * factor).rounded(), height: (110 * factor).rounded())
-        default:
-            // 极窄的截图也要为操作栏留出一个按钮的宽度。
-            let previewWidth = max(86, (width * scale).rounded())
-            let minimumHeight: CGFloat = previewWidth < 150 ? 178 : 64
-            size = CGSize(width: previewWidth, height: max(minimumHeight, (height * scale).rounded()))
-        }
         super.init()
         raster.releaseIfFileReady()
         scheduleRasterRelease()
         if let longAxis {
-            let cross = Int(longAxis == .vertical ? size.width : size.height) * 2
+            let cross = min(800, Int(longAxis == .vertical ? size.width : size.height) * 2)
             // 分块只短暂读取全图，完成后预览卡只保留缩小后的条带。
             Task { [weak self] in
                 let tiles = await Task.detached(priority: .userInitiated) {
@@ -626,6 +640,77 @@ final class PreviewCard: NSObject, ObservableObject {
 
     func fullResolutionImage() throws -> CGImage {
         try raster.loadFull()
+    }
+
+    func setZoom(_ value: CGFloat, at anchor: CGPoint? = nil) {
+        viewport.setZoom(value, at: anchor)
+        updateDetail()
+    }
+
+    func pan(x: CGFloat, y: CGFloat) {
+        viewport.pan(x: x, y: y)
+        updateDetail()
+    }
+
+    func backingScaleChanged(_ scale: CGFloat) {
+        viewport.setBackingScale(scale)
+        updateDetail()
+    }
+
+    func fitPreview() {
+        viewport.fit()
+        clearDetail()
+        updateDetail()
+    }
+
+    private func clearDetail() {
+        detailLoad?.cancel()
+        detailLoad = nil
+        detailTrim?.cancel()
+        detailTrim = nil
+        detail = nil
+    }
+
+    private func updateDetail() {
+        detailTrim?.cancel()
+        // 缩回浮窗后仍达到原始尺寸时，也要使用原图。
+        guard !viewport.isFitted || viewport.zoom >= 1, detailLoad == nil else { return }
+        if let detail, detail.area.contains(viewport.visiblePixels) {
+            compactIdlePreview()
+            return
+        }
+        if image.width == sourceWidth && image.height == sourceHeight {
+            detail = PreviewDetail(image)
+            return
+        }
+        detailLoad = Task { [weak self, raster] in
+            defer { if !Task.isCancelled { self?.detailLoad = nil } }
+            do {
+                let image = try await Task.detached(priority: .userInitiated) { try raster.loadFull() }.value
+                guard let self, !Task.isCancelled else { return }
+                self.detail = PreviewDetail(image)
+                self.compactIdlePreview()
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.viewport.fit()
+                self.clearDetail()
+                Studio.shared.error(error)
+            }
+        }
+    }
+
+    private func compactIdlePreview() {
+        guard !hovering, let detail else { return }
+        let visible = viewport.visiblePixels
+        guard detail.area.contains(visible), detail.area != visible else { return }
+        detailTrim?.cancel()
+        detailTrim = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            let cropped = await Task.detached(priority: .utility) { detail.compacted(to: visible) }.value
+            guard !Task.isCancelled else { return }
+            self?.detail = cropped
+        }
     }
 
     @discardableResult
@@ -661,6 +746,9 @@ final class PreviewCard: NSObject, ObservableObject {
                 .init(code: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey | optionKey)) { [weak self] in
                     self?.copyFilePath()
                 },
+                .init(code: UInt32(kVK_ANSI_0), modifiers: UInt32(cmdKey)) { [weak self] in
+                    self?.setZoom(1)
+                },
             ])
         } else if !shouldRegister && !hoverHotKeys.isEmpty {
             Studio.shared.keys.unregisterTemporary(hoverHotKeys)
@@ -670,6 +758,10 @@ final class PreviewCard: NSObject, ObservableObject {
     @discardableResult
     func handleKeyEvent(_ event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if mods == .command && Int(event.keyCode) == kVK_ANSI_0 {
+            setZoom(1)
+            return true
+        }
         guard mods == [.command, .option], Int(event.keyCode) == kVK_ANSI_C else { return false }
         copyFilePath()
         return true
@@ -740,23 +832,27 @@ final class PreviewCard: NSObject, ObservableObject {
             return self.handleKeyEvent(event) ? nil : event
         }
         hovering = window.frame.contains(NSEvent.mouseLocation)
+        compactIdlePreview()
         syncHoverHotKey()
         schedule()
     }
 
     @objc func mouseEntered(_ event: NSEvent) {
         hovering = true
+        detailTrim?.cancel()
         syncHoverHotKey()
         schedule()
     }
 
     @objc func mouseExited(_ event: NSEvent) {
         hovering = false
+        compactIdlePreview()
         syncHoverHotKey()
         schedule()
     }
 
     func close() {
+        clearDetail()
         rasterRelease?.cancel()
         rasterRelease = nil
         scanTask?.cancel()
@@ -870,6 +966,8 @@ final class PreviewCard: NSObject, ObservableObject {
 
 struct PreviewView: View {
     @ObservedObject var card: PreviewCard
+    @Environment(\.displayScale) private var displayScale
+    @AppStorage("previewSmoothInterpolation") private var smooth = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.colorScheme) private var colorScheme
@@ -891,9 +989,12 @@ struct PreviewView: View {
             .help(tr("点按标注，拖出图片"))
             .accessibilityHint(tr("点按标注，拖出图片"))
             .frame(width: card.size.width, height: card.size.height)
+            .onChange(of: displayScale) { _, scale in card.backingScaleChanged(scale) }
             .background(Color(nsColor: Theme.workspace))
             .overlay(alignment: .top) {
-                if card.longAxis != nil {
+                if showingTools {
+                    zoomBar.padding(.top, vertical && card.size.width < 124 ? 37 : 8)
+                } else if card.longAxis != nil {
                     Text(verbatim: "\(card.sourceWidth) × \(card.sourceHeight)")
                         .font(.caption.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
                         .foregroundStyle(Theme.ink)
@@ -952,34 +1053,62 @@ struct PreviewView: View {
             .environment(\.appearsActive, true)
     }
 
-    @ViewBuilder private var picture: some View {
-        if let axis = card.longAxis {
-            let vertical = axis == .vertical
-            let layout = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
-            ScrollView(vertical ? .vertical : .horizontal) {
-                layout {
-                    ForEach(card.tiles.indices, id: \.self) { index in
-                        Image(decorative: card.tiles[index], scale: 1).resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: vertical ? card.size.width : nil, height: vertical ? nil : card.size.height)
-                    }
-                }
+    private var picture: some View {
+        Button(action: card.edit) {
+            PreviewPicture(viewport: card.viewport, thumbnail: card.image, tiles: card.tiles,
+                           detail: card.detail, smooth: smooth)
+                .frame(width: card.size.width, height: card.size.height)
                 .contentShape(Rectangle())
-                .onTapGesture(perform: card.edit)
-                .onDrag { card.dragProvider() }
-                .accessibilityElement().accessibilityLabel(tr("打开截图并标注")).accessibilityAddTraits(.isButton)
-                .accessibilityAction { card.edit() }
-            }
-        } else {
-            Button(action: card.edit) {
-                Image(decorative: card.image, scale: 1).resizable().interpolation(.high).scaledToFit()
-                    .frame(width: card.size.width, height: card.size.height).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel(tr("打开截图并标注"))
-                .onDrag { card.dragProvider() }
+        }
+        .buttonStyle(.plain).accessibilityLabel(tr("打开截图并标注"))
+        .onDrag { card.dragProvider() }
+    }
+
+    @ViewBuilder private var zoomOptions: some View {
+        Button(tr("适合浮窗")) { card.fitPreview() }
+        Divider()
+        ForEach(PreviewViewport.presets, id: \.self) { percent in
+            Button("\(percent)%") { card.setZoom(CGFloat(percent) / 100) }
         }
     }
 
+    private var zoomBar: some View {
+        let zoom = card.viewport.zoom
+        let expanded = card.size.width >= 174
+        return HStack(spacing: 0) {
+            if expanded {
+                Button { card.setZoom(zoom / 1.25) } label: {
+                    Image(systemName: "minus").frame(width: 22, height: 22)
+                }
+                .disabled(zoom <= card.viewport.minimum)
+                .accessibilityLabel(tr("缩小"))
+            }
+            Menu { zoomOptions } label: {
+                Text(verbatim: "\(max(1, Int((zoom * 100).rounded())))%")
+                    .monospacedDigit().frame(width: 44, height: 22)
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden)
+            .frame(width: 44, height: 22)
+            .accessibilityLabel(tr("预览缩放"))
+            if expanded {
+                Button { card.setZoom(zoom * 1.25) } label: {
+                    Image(systemName: "plus").frame(width: 22, height: 22)
+                }
+                .disabled(zoom >= PreviewViewport.maximum)
+                .accessibilityLabel(tr("放大"))
+            }
+        }
+        .buttonStyle(.plain).font(.system(size: 11, weight: .medium))
+        .foregroundStyle(Theme.ink)
+        .padding(.horizontal, 3)
+        .previewGlassSurface(Capsule())
+        .help(tr("捏合或按住 ⌘ 滚动缩放，⌘0 恢复 100%"))
+    }
+
     @ViewBuilder private var moreActions: some View {
+        Menu(tr("预览缩放")) { zoomOptions }
+        Toggle(tr("平滑插值"), isOn: $smooth)
+        Divider()
         Group {
             if recall.id == card.entry.id {
                 Button(tr("调整截图范围")) { Studio.shared.reopen(card.entry, reframe: true) }

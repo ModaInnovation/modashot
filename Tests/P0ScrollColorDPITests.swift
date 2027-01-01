@@ -501,6 +501,9 @@ struct P0ScrollColorDPITests {
         photo.scale = 2
         let card = PreviewCard(Recent(media: .image(photo)), image: image, settings: settings)
         #expect(!card.holdsFullRaster)
+        card.setZoom(4)
+        card.pan(x: -20, y: -40)
+        defer { card.close() }
         let provider = card.dragProvider(in: directory)
         let editor = EditorModel(Artwork(image), name: photo.name, settings: settings) { _ in }
         editor.sourceScale = 2
