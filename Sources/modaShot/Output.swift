@@ -4,6 +4,7 @@ import ModaDesign
 import SwiftUI
 
 struct OutputPreferences: Codable, Equatable {
+    static let actualPixels = 3
     var copyAtOne = false
     var saveAtOne = false
     var previewSize = 1
@@ -29,7 +30,10 @@ struct OutputSettings: View {
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("浮窗大小"), "aspectratio") {
-                    ModaSegmentedPicker(tr("浮窗大小"), selection: $settings.output.previewSize, options: [0, 1, 2]) { [tr("小"), tr("中"), tr("大")][$0] }
+                    ModaSegmentedPicker(
+                        tr("浮窗大小"), selection: $settings.output.previewSize,
+                        options: [OutputPreferences.actualPixels, 0, 1, 2]
+                    ) { [tr("小"), tr("中"), tr("大"), "100%"][$0] }
                 }
                 ModaSettingsDivider()
                 ModaSettingRow(tr("连续截图时堆叠浮窗"), "square.stack") {
