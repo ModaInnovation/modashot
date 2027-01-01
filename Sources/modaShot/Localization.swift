@@ -6,6 +6,12 @@ typealias AppLanguage = ModaLanguage
 typealias AppLocale = ModaLocale
 
 enum ModaShotLocalization {
+    static let supportedLanguages: [ModaLanguage] = [.chinese, .english, .japanese, .hungarian]
+
+    static func configureSupportedLanguages(_ locale: ModaLocale = .shared) {
+        locale.configureSupportedLanguages(supportedLanguages)
+    }
+
     static let bundle: Bundle = {
         if Bundle.main.url(forResource: "en", withExtension: "lproj") != nil {
             return .main

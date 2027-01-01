@@ -613,11 +613,16 @@ struct Wave3BSlice2Tests {
         #expect(fm.fileExists(atPath: xferTempFile.path))
     }
 
-    @Test("EN/ZH catalogs cover Slice 2 keys without duplicates and ModaKit 0.8.1 is pinned")
+    @Test("EN/ZH/JA/HU catalogs cover Slice 2 keys without duplicates and ModaKit 0.9.0 is pinned")
     func localizationParityAndModaKitPin() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let required = ["自动遮挡密钥", "未识别到密钥或敏感令牌", "已遮挡 %ld 处敏感内容，请核对结果", "撤销", "重做"]
-        for rel in ["Resources/en.lproj/Localizable.strings", "Resources/zh-Hans.lproj/Localizable.strings"] {
+        for rel in [
+            "Resources/en.lproj/Localizable.strings",
+            "Resources/zh-Hans.lproj/Localizable.strings",
+            "Resources/ja.lproj/Localizable.strings",
+            "Resources/hu.lproj/Localizable.strings",
+        ] {
             let url = root.appendingPathComponent(rel)
             let table = try #require(NSDictionary(contentsOf: url) as? [String: String])
             for key in required {
@@ -637,9 +642,9 @@ struct Wave3BSlice2Tests {
         }
 
         let pkg = try String(contentsOf: root.appendingPathComponent("Package.swift"), encoding: .utf8)
-        #expect(pkg.contains(#"exact: "0.8.1""#))
+        #expect(pkg.contains(#"exact: "0.9.0""#))
         let resolved = try String(contentsOf: root.appendingPathComponent("Package.resolved"), encoding: .utf8)
-        #expect(resolved.contains(#""version" : "0.8.1""#))
+        #expect(resolved.contains(#""version" : "0.9.0""#))
     }
 
     @Test("Blind review regressions: Unicode UTF-8/UTF-16 spans, maxTimeout race, empty screens, and crop+border round-trip")

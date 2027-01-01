@@ -2,6 +2,7 @@ import AppKit
 import ModaDesign
 
 ModaTheme.registerBrandFont()
+ModaShotLocalization.configureSupportedLanguages()
 
 let application = NSApplication.shared
 application.setActivationPolicy(.accessory)
