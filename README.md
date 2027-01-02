@@ -51,7 +51,8 @@ Built-in macOS screenshot tools stop at basic capture, while full-featured comme
 - **30-second reframe & restore**: Reframe a frozen area capture within 30 seconds, or restore a discarded capture that had annotations or stitched content within 30 seconds.
 - **Multi-area batch capture (up to 6 regions)**: Take up to six shots from a single frozen screen (`B` while selecting, or **Capture Multiple Areas**). Annotate each region independently, reorder them, save separate files, or stitch them into a vertical column, horizontal row, or numbered grid.
 - **4-direction scrolling capture**: Stitch vertically (down/up) or horizontally (right/left) across long chats, docs, or spreadsheets. Watch the live stitched preview grow beside your selection, get directional guidance if you scroll past the match point, undo steps (`⌘Z`), fine-tune seams by 1 px, or hover/click the speed-controlled **Auto-Scroll** zone (requires Accessibility permission).
-- **Flexible delivery & floating preview**: Send captures to the floating preview (bottom-left or bottom-right, stackable, S/M/L size), clipboard, editor, or folder. Export as **PNG**, **JPEG**, or **HEIC** with custom filename templates (`{type}`, `{date}`, `{time}`, `{ms}`), optional 1× export for Retina displays, and copy as image, file, or **file path**.
+- **Flexible delivery & floating preview**: Send captures to the floating preview (bottom-left or bottom-right, stackable, S/M/L/100% size), clipboard, editor, or folder. Export as **PNG**, **JPEG**, or **HEIC** with custom filename templates (`{type}`, `{date}`, `{time}`, `{ms}`), optional 1× export for Retina displays, and copy as image, file, or **file path**.
+- **Actual-pixel viewing & zoom up to 800%**: Set **Settings → Output → Preview size** to 100% to open screenshots at actual pixel size in both the floating preview and the editor. Pinch or `⌘`-scroll to zoom around the pointer, and scroll to pan. Opening a zoomed preview in the editor keeps its zoom and position. Turn off **Smooth Interpolation** in the zoom menu to inspect individual pixels.
 - **Drag and drop** the floating preview or drag the image-and-pointer icon in the selection bar or editor toolbar. A thumbnail follows the pointer. The file includes annotations, crops, and redactions. The editor uses its current format. The selection bar, floating preview, and batch window use the default image format (PNG, JPEG, or HEIC).
   - Dragging from the selection bar immediately copies the screenshot and ends capture. You can paste it with ⌘V even if you cancel the drag.
   - The editor hides during the drag, closes on a successful drop, and returns if you cancel or the destination rejects the drop. Click the icon to copy the file.
@@ -66,7 +67,7 @@ Built-in macOS screenshot tools stop at basic capture, while full-featured comme
 
 ### On-Device OCR, QR Codes & Pinned Screenshots
 
-- **On-device Vision OCR & Code Mode**: Extract text from any selection or hovered window (`⌃⇧O` or `O`) with spatial row/column layout preservation (tab-separating wide horizontal gaps). Enable **OCR Code Mode** to prioritize English recognition and disable language correction so code, logs, and paths stay intact.
+- **On-device Vision OCR & Code Mode**: Extract text from any selection or hovered window (`⌃⇧O` or `O`) with spatial row/column layout preservation (tab-separating wide horizontal gaps). Text language is detected automatically, with recognition priorities adjusted for the Japanese and Hungarian interfaces. Enable **OCR Code Mode** to prioritize English recognition and disable language correction so code, logs, and paths stay intact.
 - **QR code reader**: Decode QR payloads directly from a selection (`Q`).
 - **Pin above windows**: Keep screenshots floating above other windows across Spaces and full-screen apps (`⌃⇧P` or `P`). Zoom with scroll wheel or `+`/`-`/`0`, double-click to reset to 100%, adjust opacity, copy image or file path, save, or reopen in the Editor.
 
@@ -121,10 +122,14 @@ Default global shortcuts use <kbd>⌃</kbd> + <kbd>⇧</kbd> so they work alongs
 | `⌘C` / `⌘S` / `⌥⌘C` / `↩` | Copy image / Save / Copy file path / Confirm default action |
 | `⌥ + Arrows` / `⇧⌥ + Arrows` | Expand or shrink selection edges |
 
+| In the Floating Preview or Editor | Action |
+| :--- | :--- |
+| `⌘1` / `⌘0` | Zoom to 100% (actual pixels) / Fit to window |
+
 ## Requirements & Installation
 
 - **System requirements**: **macOS 15 (Sequoia) or later** on **Apple Silicon** (M1 or newer).
-- **Language**: English and Simplified Chinese (`en`, `zh-Hans`).
+- **Languages**: English, Simplified Chinese, Japanese, and Hungarian (`en`, `zh-Hans`, `ja`, `hu`). Follows the system language by default; change it in **Settings → General → Language**.
 
 ### Standalone Download
 
